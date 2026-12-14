@@ -443,13 +443,13 @@ one character is a difference.
 The other reverse paths (`/extract` through `extractor/extractor.py`,
 `dashboards/reverse.py`, and `extractor/reverse_local.py`) do the same since
 issue #361: `isStringAttribute="true"` becomes `is_string_attribute: true`
-and each bound on that column stays the wire string; numeric columns are
-unchanged. All four paths share one test,
-`vcfcf_core.dashboards.loader.is_string_attribute` (exactly `"true"`;
-`importer.compare` re-exports it). Before #361 those three paths dropped the
-flag and read `"0"` as `0.0`, so the string match changed silently. They
-still drop a column's `isProperty="true"` (all three; it renders `false`),
-which `import-local` keeps.
+and each bound on that column stays the wire string, and `isProperty="true"`
+becomes `is_property: true` (582 of the 605 string attribute columns in
+`reference/references` carry both); numeric columns are unchanged. All four
+paths share one test, `vcfcf_core.dashboards.loader.is_string_attribute`
+(exactly `"true"`; `importer.compare` re-exports it). Before #361 those three
+paths dropped both flags and read `"0"` as `0.0`, so the column re-rendered
+as a metric with numeric bounds and nothing reported it.
 
 ## SDK pak owning SubjectType (not changed)
 

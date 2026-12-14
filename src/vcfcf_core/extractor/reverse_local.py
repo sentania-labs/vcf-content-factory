@@ -389,6 +389,11 @@ def _parse_column_value_dict(value_elem) -> Optional[dict]:
     string_attr = is_string_attribute(props.get("isStringAttribute"))
     if string_attr:
         col["is_string_attribute"] = True
+    # A property column (isProperty="true", 582 of the 605 string attribute
+    # columns in reference/) stays one, as import-local keeps it
+    # (importer/views.py); dropped, it renders isProperty="false".
+    if props.get("isProperty") == "true":
+        col["is_property"] = True
 
     for bound_key, yaml_key in (
         ("yellowBound", "yellow_bound"),

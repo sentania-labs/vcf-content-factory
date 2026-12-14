@@ -575,6 +575,8 @@ def _parse_column_value_to_dataclass(value_elem) -> Optional[ViewColumn]:
         orange_bound=orange,
         red_bound=red,
         ascending_range=ascending,
+        # isProperty="true" kept as import-local keeps it (importer/views.py).
+        is_property=(props.get("isProperty") == "true"),
         is_string_attribute=string_attr,
         subject=col_subject,
     )
