@@ -200,7 +200,16 @@ jobs:
       - name: Run the install.ps1 tests
         # Only the ps1 test files: the materialization file imports helpers from
         # tests/test_install_materialization.py, which only has to be present.
-        run: python -m pytest -m "" --override-ini="addopts=" -v --tb=short tests/test_install_ps1_materialization.py tests/test_install_ps1_tls_and_advisories.py tests/test_install_alert_subtype.py
+        # The list is explicit, so a new test file that drives install.ps1
+        # must be added here or its PowerShell never runs on Windows
+        # PowerShell 5.1 (RULE-018; review of #378/#369, 2026-12-14).
+        run: >-
+          python -m pytest -m "" --override-ini="addopts=" -v --tb=short
+          tests/test_install_ps1_materialization.py
+          tests/test_install_ps1_tls_and_advisories.py
+          tests/test_install_alert_subtype.py
+          tests/test_install_dashboard_delete_verify.py
+          tests/test_install_report_feature_floors.py
 
   sdk-compat:
     # Compile matrix (issues #211, #252, RULE-019: every Tier 2 pak works on
