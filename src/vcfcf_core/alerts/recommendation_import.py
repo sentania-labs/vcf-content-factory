@@ -108,10 +108,11 @@ def recommendation_import_problems(result, sent: int) -> List[str]:
     RECOMMENDATION_DEFINITIONS summary (at least one) with ``state``
     FINISHED, ``failed == 0`` and ``imported + skipped == total == sent``.
     ``failed: 0`` alone proves nothing: the bare-key failure reports it under
-    a FAILED summary state. ``skipped`` is accepted because what the importer
-    reports for re-imported, unchanged text is not measured; a skip is
-    surfaced by :func:`recommendation_import_skipped`, and presence is
-    decided by reading each key back, not by these counters.
+    a FAILED summary state. ``skipped`` was not observed on 8.18.7 or 9.0.2
+    (five ``force=true`` imports, new, identical and changed, all reported
+    ``imported == total``); it is accepted because 9.1.1 and ``force=false``
+    are unmeasured. A skip is surfaced by :func:`recommendation_import_skipped`,
+    and presence is decided by reading each key back, not by these counters.
     """
     if not isinstance(result, dict):
         return [f"the import returned no readable result ({result!r})"]

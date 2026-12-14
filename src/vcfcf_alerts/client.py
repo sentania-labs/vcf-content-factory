@@ -19,8 +19,8 @@ Recommendations (issue #346, recommendation_sync_wire_format.md):
   POST   /api/content/operations/import   recommendationdefs.xml (creates
                                           under the factory key; REST POST
                                           cannot, it assigns its own id)
-  GET    /api/recommendations?id=...      verify presence (the by-key GET's
-                                          answers are not measured)
+  GET    /api/recommendations/{key}       presence: 200 present, 404 absent
+                                          (measured); anything else an error
   DELETE /api/recommendations/{key}       never with force=true
 """
 from __future__ import annotations
@@ -139,32 +139,30 @@ class VCFOpsAlertsClient(VCFOpsClient):
             )
         return r.json()
 
-    def recommendations_present(self, keys) -> set:
-        """The subset of ``keys`` present on the instance, from the list
-        endpoint filtered by id (``GET /api/recommendations?id=..``,
-        repeatable). The list form is the measured one; what
-        ``GET /api/recommendations/{key}`` answers for a missing key is not
-        recorded (the spec documents only 200). Only ids in the response
-        that were asked for count, so a server that ignored the filter
-        still gives the right answer. Raises on any non-200."""
-        keys = list(keys)
-        if not keys:
-            return set()
-        r = self._request("GET", "/api/recommendations", params={"id": keys})
+    def get_recommendation(self, key: str) -> Optional[dict]:
+        """GET one recommendation by key: the body on 200, None on 404.
+
+        Measured on 8.18.7 and 9.0.2 (recommendation_sync_wire_format.md
+        §Presence check): a present key answers 200, and a key that never
+        existed, was just deleted, or is bare answers 404 "No such
+        Recommendation". Any other status raises, naming it; it is never read
+        as absent. (The list form ignores an unknown parameter and returns
+        every recommendation, so it is not used for presence.)"""
+        r = self._request("GET", f"/api/recommendations/{quote(key, safe='')}")
+        if r.status_code == 404:
+            return None
         if r.status_code != 200:
             raise VCFOpsAlertsError(
-                f"list recommendations failed ({r.status_code}): {r.text}"
+                f"read recommendation {key} answered {r.status_code}, neither 200 "
+                f"(present) nor 404 (absent): {r.text}"
             )
-        body = r.json() or {}
-        found = {item.get("id") for item in (body.get("recommendations") or [])
-                 if isinstance(item, dict)}
-        return {k for k in keys if k in found}
+        return r.json()
 
     def delete_recommendation(self, key: str) -> Tuple[str, str]:
         """DELETE one recommendation, never forced.
 
         Returns ``("deleted", "")`` on 200/204 (204 also answers an unknown
-        key, so callers re-read with :meth:`recommendations_present`), or ``("referenced", text)`` on
+        key, so callers re-read with :meth:`get_recommendation`), or ``("referenced", text)`` on
         the 500 "is referenced by Alert Definition(s)": another alert still
         uses it. ``force=true`` would delete it anyway and leave a dangling id
         in every alert's map, failing that alert's next PUT, so it is never

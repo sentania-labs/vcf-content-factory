@@ -68,7 +68,7 @@ class FakeOps:
     """The Suite API endpoints alert sync touches, with recorded bodies."""
 
     def __init__(self, *, import_summary=None, alerts=None, recs=None,
-                 readback_override=None, referenced=(), bykey_missing_status=404):
+                 readback_override=None, referenced=(), bykey_status=None):
         self.headers = {}
         self.calls = []          # (method, path, body)
         self.alerts = {a["id"]: a for a in (alerts or [])}
@@ -76,9 +76,9 @@ class FakeOps:
         self.import_summary = import_summary    # None: import as sent
         self.readback_override = readback_override
         self.referenced = set(referenced)
-        # What GET /api/recommendations/{key} answers for a missing key: not
-        # measured (the spec documents only 200), so tests try 500 too.
-        self.bykey_missing_status = bykey_missing_status
+        # Force GET /api/recommendations/{key} to answer this status (an
+        # unexpected answer; measured answers are 200 present, 404 absent).
+        self.bykey_status = bykey_status
         self.imported_zip = None
         self._import_end = 0
         self._last_import = None
@@ -115,9 +115,11 @@ class FakeOps:
         if path.startswith("/api/recommendations/"):
             key = path.rsplit("/", 1)[1]
             if method == "GET":
+                if self.bykey_status is not None:
+                    return _Resp(self.bykey_status, {"message": "Internal Server error, cause unknown."})
                 if key in self.recs:
                     return _Resp(200, {"id": key, "description": self.recs[key]})
-                return _Resp(self.bykey_missing_status, {"message": "not found"})
+                return _Resp(404, {"message": f"No such Recommendation - {key}."})
             if method == "DELETE":
                 if key in self.referenced:
                     return _Resp(500, text=json.dumps({"moreInformation": [{
@@ -317,7 +319,8 @@ def test_import_zip_shape_and_verify(repo, monkeypatch, capsys):
         assert json.loads(z.read("configuration.json")) == {"recommendations": 2, "type": "CUSTOM"}
         xml = z.read("recommendationdefs.xml").decode()
     assert f'key="{K1}"' in xml and f'key="{K2}"' in xml and "<alertContent>" in xml
-    assert ("GET", "/api/recommendations", None) in fake.calls
+    gets = [p for m, p, _ in fake.calls if m == "GET" and p.startswith("/api/recommendations/")]
+    assert sorted(gets) == sorted([f"/api/recommendations/{K1}", f"/api/recommendations/{K2}"])
     assert f"imported  {K1}  {R1}" in out and f"imported  {K2}  {R2}" in out
 
 
@@ -333,7 +336,7 @@ def test_verify_404_after_import_is_an_error(repo, monkeypatch, capsys):
     fake._do_import = lose_it
     rc = _run_sync(monkeypatch, fake)
     err = capsys.readouterr().err
-    assert rc == 1 and "does not list it" in err
+    assert rc == 1 and "answers 404" in err
     assert fake.sent("POST", "/api/alertdefinitions") == []
 
 
@@ -606,7 +609,7 @@ def test_b1_skipped_but_absent_is_an_error(repo, monkeypatch, capsys):
     fake = FakeOps(import_summary=_skipped_summary(1))
     rc = _run_sync(monkeypatch, fake)
     err = capsys.readouterr().err
-    assert rc == 1 and "does not list it" in err
+    assert rc == 1 and "answers 404" in err
     assert fake.sent("POST", "/api/alertdefinitions") == []
 
 
@@ -618,24 +621,39 @@ def test_b1_failed_counter_and_shortfall_are_errors():
     assert rip({"state": "FINISHED", "operationSummaries": [dict(base, skipped=0)]}, 2)
 
 
-def test_w1_sync_verify_ignores_bykey_get(repo, monkeypatch, capsys):
+def test_w1_bykey_500_after_import_is_an_error_naming_the_status(repo, monkeypatch, capsys):
+    """Only 200 and 404 are measured answers; a 500 is neither present nor
+    absent and is reported as an error naming it."""
     _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
-    fake = FakeOps(bykey_missing_status=500)
+    fake = FakeOps(bykey_status=500)
     rc = _run_sync(monkeypatch, fake)
-    assert rc == 0, capsys.readouterr().err
-    assert not [p for m, p, _ in fake.calls if m == "GET" and p.startswith("/api/recommendations/")]
+    err = capsys.readouterr().err
+    assert rc == 1 and "answered 500" in err
+    assert fake.sent("POST", "/api/alertdefinitions") == []
 
 
-def test_w1_delete_with_bykey_500_for_missing_key_succeeds(repo, monkeypatch, capsys):
+def test_w1_delete_404_after_delete_is_success(repo, monkeypatch, capsys):
     existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
                 "states": [{"recommendationPriorityMap": {K1: 1}}]}
-    fake = FakeOps(alerts=[existing], recs={K1: "a"}, bykey_missing_status=500)
+    fake = FakeOps(alerts=[existing], recs={K1: "a"})
     monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
                         classmethod(lambda cls, **kw: _client(fake)))
     rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert"])
     out, err = capsys.readouterr()
     assert rc == 0, err
     assert K1 not in fake.recs and f"deleted   {K1}" in out
+
+
+def test_w1_delete_500_on_reread_is_an_error_not_gone(repo, monkeypatch, capsys):
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a"}, bykey_status=500)
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert"])
+    out, err = capsys.readouterr()
+    assert rc == 1 and "answered 500" in err
+    assert f"deleted   {K1}" not in out
 
 
 def _validate(capsys):

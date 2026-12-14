@@ -114,24 +114,27 @@ def _install_recommendations(client, recs) -> Tuple[List[SyncEvent], Set[str]]:
         return events, keys
     skipped = recommendation_import_skipped(result)
     if skipped:
-        # Unmeasured for recommendations: a re-import of unchanged text may
-        # report skipped. Present is decided by the read-back below.
+        # Never observed on 8.18.7 or 9.0.2 (force=true re-imports, changed
+        # or not, report imported); tolerated because 9.1.1 and force=false
+        # are unmeasured. Present is decided by the read-back below.
         events.append(SyncEvent(
             "warn", "import", "recommendation import",
             f"{skipped} of {len(recs)} skipped by the importer: present if the "
             f"read-back finds them, but their text may not have been updated"))
-    try:
-        present = client.recommendations_present(sorted(keys))
-    except VCFOpsAlertsError as exc:
-        events.append(SyncEvent("failed", "import", "recommendation read-back", str(exc)))
-        return events, keys
     missing: Set[str] = set()
     for r in recs:
-        if r.id not in present:
+        try:
+            found = client.get_recommendation(r.id)
+        except VCFOpsAlertsError as exc:
+            # Not 200 and not 404: an error, never taken as present or absent.
+            events.append(SyncEvent("failed", "recommendation", r.name, str(exc), ident=r.id))
+            missing.add(r.id)
+            continue
+        if found is None:
             events.append(SyncEvent(
                 "failed", "recommendation", r.name,
-                "the import finished, but GET /api/recommendations?id= does not "
-                "list it", ident=r.id))
+                "the import finished, but GET /api/recommendations/"
+                f"{r.id} answers 404", ident=r.id))
             missing.add(r.id)
         else:
             events.append(SyncEvent("ok", "recommendation", r.name, "present on the instance",
@@ -285,7 +288,7 @@ def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) 
                                         f"kept: another alert still references it ({text})",
                                         ident=key, action="kept"))
                 continue
-            if key in client.recommendations_present([key]):
+            if client.get_recommendation(key) is not None:
                 events.append(SyncEvent("failed", "recommendation", key,
                                         "DELETE answered success but it is still on the instance",
                                         ident=key))
