@@ -1984,9 +1984,15 @@ and to PROVENANCE.md (`tests/managementpacks/test_sdk_known_jars.py`,
 leg's classpath and the pak, so an SDK jar dropped there (renamed or not)
 went around the rule above. `sdk_builder._check_project_lib_jars` reads
 each such jar's entries: one carrying a class under
-`com/integrien/alive/common/adapter3/`, or one that cannot be read as a
-zip, is refused in a release run (`SdkJarRejected`; a validate-sdk error)
-and gets one boxed warning in a hand build, which goes on. It runs in
+`com/integrien/alive/common/adapter3/` (also under a multi-release
+`META-INF/versions/<N>/` directory, which `javac --release N` reads), or one
+that cannot be read as a zip, is a problem. It also follows
+each jar's manifest `Class-Path`, transitively, resolved against the jar's
+directory as javac does, and checks every file it reaches outside `lib/`
+the same way (an entry that does not exist is skipped, as javac skips
+it). Any problem is refused in a release run (`SdkJarRejected`; a
+validate-sdk error) and gets one boxed warning in a hand build, which goes
+on. It runs in
 build-sdk beside the known-jar check and in validate-sdk whether or not an
 SDK jar is present. A vendor jar with no class under that prefix is not
 affected. Tests: `tests/managementpacks/test_sdk_lib_sdk_classes.py`.

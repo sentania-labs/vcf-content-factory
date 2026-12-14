@@ -1507,30 +1507,95 @@ def _check_sdk_jars(what: str, primary: Optional[Path], compat: List[Path],
 _SDK_CLASS_PREFIX = "com/integrien/alive/common/adapter3/"
 
 
+# A multi-release jar can carry the SDK classes only under
+# META-INF/versions/<N>/, which javac --release N reads (review W1).
+_MR_VERSIONS_PREFIX = re.compile(r"^META-INF/versions/\d+/")
+
+
+def _sdk_class_hits(names: List[str]) -> List[str]:
+    """Entry names that are SDK classes, a multi-release versioned copy included."""
+    return [n for n in names
+            if _MR_VERSIONS_PREFIX.sub("", n).startswith(_SDK_CLASS_PREFIX)
+            and n.endswith(".class")]
+
+
+def _manifest_class_path(zf: "zipfile.ZipFile", jar: Path) -> List[Path]:
+    """The files a jar's manifest Class-Path names, resolved against the
+    jar's directory as javac resolves them (review N3). Continuation lines
+    are joined; entries with a non-file URL scheme are ignored (javac reads
+    only local files)."""
+    import urllib.parse
+    try:
+        raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+    except KeyError:
+        return []
+    lines: List[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith(" ") and lines:
+            lines[-1] += line[1:]
+        else:
+            lines.append(line)
+    out: List[Path] = []
+    for line in lines:
+        key, sep, value = line.partition(":")
+        if not sep or key.strip().lower() != "class-path":
+            continue
+        for entry in value.split():
+            url = urllib.parse.urlparse(entry)
+            if url.scheme and url.scheme != "file":
+                continue
+            out.append(jar.parent / urllib.parse.unquote(url.path))
+    return out
+
+
 def _project_lib_sdk_problems(project_dir: Path) -> List[str]:
     """One problem per project lib/*.jar that carries SDK classes
-    (_SDK_CLASS_PREFIX) or cannot be read to check."""
+    (_SDK_CLASS_PREFIX, a multi-release versioned copy included) or cannot
+    be read to check, and per file outside lib/ that a lib jar's manifest
+    Class-Path reaches (javac follows it, transitively) and that carries
+    them or cannot be read. A Class-Path entry that does not exist is
+    skipped, as javac skips it."""
     lib = project_dir / "lib"
     if not lib.is_dir():
         return []
     problems: List[str] = []
-    for jar in sorted(lib.glob("*.jar")):
-        try:
-            with zipfile.ZipFile(jar) as zf:
-                hits = [n for n in zf.namelist()
-                        if n.startswith(_SDK_CLASS_PREFIX) and n.endswith(".class")]
-        except (OSError, zipfile.BadZipFile) as exc:
-            problems.append(f"the project lib/ jar {jar} cannot be read to "
-                            f"check it for SDK classes ({exc})")
-            continue
+    lib_jars = sorted(lib.glob("*.jar"))
+    seen = {os.path.realpath(j) for j in lib_jars}
+    # (path, the lib jar whose Class-Path reached it, or None for a lib jar)
+    queue: List[Tuple[Path, Optional[Path]]] = [(j, None) for j in lib_jars]
+    while queue:
+        jar, via = queue.pop(0)
+        where = (f"the project lib/ jar {jar}" if via is None else
+                 f"{jar}, reached through the manifest Class-Path of {via}")
+        if jar.is_dir() and via is not None:
+            hits = sorted(str(c.relative_to(jar)) for c in
+                          (jar / _SDK_CLASS_PREFIX).rglob("*.class")) \
+                if (jar / _SDK_CLASS_PREFIX).is_dir() else []
+            more: List[Path] = []
+        else:
+            try:
+                with zipfile.ZipFile(jar) as zf:
+                    hits = _sdk_class_hits(zf.namelist())
+                    more = _manifest_class_path(zf, jar)
+            except (OSError, zipfile.BadZipFile) as exc:
+                problems.append(f"{where} cannot be read to check it for SDK "
+                                f"classes ({exc})")
+                continue
+        for ref in more:
+            key = os.path.realpath(ref)
+            if key in seen or not ref.exists():
+                continue
+            seen.add(key)
+            queue.append((ref, via or jar))
         if hits:
             problems.append(
-                f"the project lib/ jar {jar} contains {len(hits)} SDK class(es) "
-                f"under {_SDK_CLASS_PREFIX} (e.g. {hits[0]}). Every lib/ jar is "
-                f"compiled against, bundled into the pak and put on every "
-                f"compatibility leg, so it would stand in for the checked SDK "
-                f"jars. Remove it from lib/; the SDK jar comes only from "
-                f"--sdk-jar / VCFCF_SDK_JAR and --sdk-compat-jar.")
+                f"{where} contains {len(hits)} SDK class(es) under "
+                f"{_SDK_CLASS_PREFIX} (e.g. {hits[0]}). Every lib/ jar, and "
+                f"every file its manifest Class-Path names, is compiled "
+                f"against (and a lib/ jar bundled into the pak and put on every "
+                f"compatibility leg), so it would stand in for the checked SDK "
+                f"jars. Remove it; the SDK jar comes only from --sdk-jar / "
+                f"VCFCF_SDK_JAR and --sdk-compat-jar.")
     return problems
 
 
