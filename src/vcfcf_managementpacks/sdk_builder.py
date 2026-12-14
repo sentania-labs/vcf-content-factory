@@ -1499,6 +1499,133 @@ def _check_sdk_jars(what: str, primary: Optional[Path], compat: List[Path],
     return problems
 
 
+# SDK classes in a project's lib/ jar (#350). Every project lib/*.jar joins
+# the primary compile classpath, every compat leg's classpath and the pak, so
+# an SDK jar there (renamed or not) bypasses the known-jar rule above. The
+# rule's split applies: a release build refuses, a hand build warns and goes
+# on. "SDK jar" is read from the contents, not the name.
+_SDK_CLASS_PREFIX = "com/integrien/alive/common/adapter3/"
+
+
+# A multi-release jar can carry the SDK classes only under
+# META-INF/versions/<N>/, which javac --release N reads (review W1).
+_MR_VERSIONS_PREFIX = re.compile(r"^META-INF/versions/\d+/")
+
+
+def _sdk_class_hits(names: List[str]) -> List[str]:
+    """Entry names that are SDK classes, a multi-release versioned copy included."""
+    return [n for n in names
+            if _MR_VERSIONS_PREFIX.sub("", n).startswith(_SDK_CLASS_PREFIX)
+            and n.endswith(".class")]
+
+
+def _manifest_class_path(zf: "zipfile.ZipFile", jar: Path) -> List[Path]:
+    """The files a jar's manifest Class-Path names, resolved against the
+    jar's directory as javac resolves them (review N3). Continuation lines
+    are joined; entries with a non-file URL scheme are ignored (javac reads
+    only local files)."""
+    import urllib.parse
+    try:
+        raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+    except KeyError:
+        return []
+    lines: List[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith(" ") and lines:
+            lines[-1] += line[1:]
+        else:
+            lines.append(line)
+    out: List[Path] = []
+    for line in lines:
+        key, sep, value = line.partition(":")
+        if not sep or key.strip().lower() != "class-path":
+            continue
+        for entry in value.split():
+            url = urllib.parse.urlparse(entry)
+            if url.scheme and url.scheme != "file":
+                continue
+            out.append(jar.parent / urllib.parse.unquote(url.path))
+    return out
+
+
+def _project_lib_sdk_problems(project_dir: Path) -> List[str]:
+    """One problem per project lib/*.jar that carries SDK classes
+    (_SDK_CLASS_PREFIX, a multi-release versioned copy included) or cannot
+    be read to check, and per file outside lib/ that a lib jar's manifest
+    Class-Path reaches (javac follows it, transitively) and that carries
+    them or cannot be read. A Class-Path entry that does not exist is
+    skipped, as javac skips it."""
+    lib = project_dir / "lib"
+    if not lib.is_dir():
+        return []
+    problems: List[str] = []
+    lib_jars = sorted(lib.glob("*.jar"))
+    seen = {os.path.realpath(j) for j in lib_jars}
+    # (path, the lib jar whose Class-Path reached it, or None for a lib jar)
+    queue: List[Tuple[Path, Optional[Path]]] = [(j, None) for j in lib_jars]
+    while queue:
+        jar, via = queue.pop(0)
+        where = (f"the project lib/ jar {jar}" if via is None else
+                 f"{jar}, reached through the manifest Class-Path of {via}")
+        if jar.is_dir() and via is not None:
+            hits = sorted(str(c.relative_to(jar)) for c in
+                          (jar / _SDK_CLASS_PREFIX).rglob("*.class")) \
+                if (jar / _SDK_CLASS_PREFIX).is_dir() else []
+            more: List[Path] = []
+        else:
+            try:
+                with zipfile.ZipFile(jar) as zf:
+                    hits = _sdk_class_hits(zf.namelist())
+                    more = _manifest_class_path(zf, jar)
+            except (OSError, zipfile.BadZipFile) as exc:
+                problems.append(f"{where} cannot be read to check it for SDK "
+                                f"classes ({exc})")
+                continue
+        for ref in more:
+            key = os.path.realpath(ref)
+            if key in seen or not ref.exists():
+                continue
+            seen.add(key)
+            queue.append((ref, via or jar))
+        if hits:
+            problems.append(
+                f"{where} contains {len(hits)} SDK class(es) under "
+                f"{_SDK_CLASS_PREFIX} (e.g. {hits[0]}). Every lib/ jar, and "
+                f"every file its manifest Class-Path names, is compiled "
+                f"against (and a lib/ jar bundled into the pak and put on every "
+                f"compatibility leg), so it would stand in for the checked SDK "
+                f"jars. Remove it; the SDK jar comes only from --sdk-jar / "
+                f"VCFCF_SDK_JAR and --sdk-compat-jar.")
+    return problems
+
+
+def _check_project_lib_jars(what: str, project_dir: Path) -> List[str]:
+    """Apply the #350 rule to project_dir/lib/*.jar: in a release build any
+    problem raises SdkJarRejected, with no override; otherwise each is
+    printed in one boxed warning and the run goes on. Returns the problems."""
+    problems = _project_lib_sdk_problems(project_dir)
+    if not problems:
+        return problems
+    if _sdk_jar_release_mode():
+        raise SdkJarRejected(
+            f"{what}: a release build (--release, --require-sdk-compat or "
+            f"{_SDK_COMPAT_REQUIRED_ENV}=1) refuses a project lib/ jar that "
+            f"carries SDK classes, and there is no override (#350):\n"
+            + "".join(f"  - {p}\n" for p in problems))
+    bar = "  " + "=" * 72
+    print(
+        f"{bar}\n"
+        f"  WARNING: PROJECT lib/ JAR A RELEASE BUILD WOULD REFUSE: {what}\n"
+        + "".join(f"    - {p}\n" for p in problems)
+        + f"    This run continues, compiling against and bundling it.\n"
+        f"    A release build (--release, --require-sdk-compat or "
+        f"{_SDK_COMPAT_REQUIRED_ENV}=1) refuses it (#350).\n"
+        f"{bar}",
+        file=sys.stderr,
+    )
+    return problems
+
+
 def _check_run_sdk_jars(what: str, check_primary: bool = True) -> List[str]:
     """_check_sdk_jars on this run's primary compile jar and compat jars.
 
@@ -5205,6 +5332,8 @@ def build_sdk_pak(project_dir: Path, output_dir: Optional[Path] = None,
     # Step 2a: known SDK jars only on a release build; a hand build warns
     # (#343). Before the framework compile, which uses the primary jar too.
     _check_run_sdk_jars("build-sdk")
+    # Same split for SDK classes in a project lib/ jar (#350).
+    _check_project_lib_jars("build-sdk", project_dir)
 
     # Step 2b: ensure vcfcf-adapter-base.jar exists (compile from source if
     # running from the sdk-buildkit tarball where no pre-built jar ships)
@@ -6339,6 +6468,12 @@ def validate_sdk_project(project_dir: Path) -> List[str]:
             _check_run_sdk_jars("validate-sdk")
         except SdkJarRejected as exc:
             errors.append(str(exc))
+    # SDK classes in a project lib/ jar (#350): the same split, and it needs
+    # no SDK jar or JDK to check.
+    try:
+        _check_project_lib_jars("validate-sdk", project_dir)
+    except SdkJarRejected as exc:
+        errors.append(str(exc))
     if javac and _sdk_jar_present and not errors:
         try:
             _ensure_framework_jar()

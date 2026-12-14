@@ -141,15 +141,12 @@ _FILTER_VALUE = re.compile(r"(ViewDef/SubjectType\{[^}]*\}(?:~\d+)?@filter\[\d+\
 _COND_VALUE = re.compile(r"(SymptomDefinition/State/Condition\[\d+\])@value")
 
 
-def is_string_attribute(value) -> bool:
-    """Whether a column's wire ``isStringAttribute`` value marks a string
-    attribute column: exactly ``"true"`` (a ``"True"`` or a missing value is
-    not). The importer's wire-side test: ``views`` sets the YAML's
-    ``is_string_attribute: true`` from it (and so writes the column's bounds
-    as strings), and :func:`string_attribute_bound` applies it to the flat
-    form for accounting and the comparison. The view loader then reads the
-    YAML flag (``dashboards.loader.numeric_bound``)."""
-    return value == "true"
+# The wire-side string-attribute test, defined once beside the view loader
+# (issue #361) so /extract, reverse_local and dashboards.reverse share it:
+# ``views`` sets the YAML's ``is_string_attribute: true`` from it (and so
+# writes the column's bounds as strings), and :func:`string_attribute_bound`
+# applies it to the flat form for accounting and the comparison.
+from ..dashboards.loader import is_string_attribute  # noqa: E402,F401
 
 
 def string_attribute_bound(path: str, leaves: Leaves) -> bool:

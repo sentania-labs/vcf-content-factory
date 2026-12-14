@@ -37,12 +37,19 @@ Public API (online, requires VCFOpsClient)
   WalkResult.sm_failed    # list[str]: SM names that failed to enable
   WalkResult.metric_gaps  # list[MetricGap]: OOTB metrics not defaultMonitored
   WalkResult.metric_enabled # list[MetricGap]: metrics that were auto-enabled
-  WalkResult.messages     # list[(level, str)]: "OK"|"WARN"|"ERROR" + message
+  WalkResult.skipped_kinds # list[SkippedKind]: built-in metric checks skipped
+                          # because the adapter kind is not installed (#347)
+  WalkResult.messages     # list[(level, str)]: "OK"|"WARN"|"SKIP"|"ERROR" + message
+
+  report_walk(walk, label) -> int
+      # print the messages (ERROR and SKIP to stderr) and return the sync's
+      # rc for the walk: 1 on an error or a skip, else 0
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from vcfcf_core.common import dep_walker as _core
 from vcfcf_core.common.dep_walker import (  # noqa: F401  (used by walk_and_check)
@@ -74,6 +81,17 @@ class MetricGap:
 
 
 @dataclass
+class SkippedKind:
+    """Built-in metric checks (and enables) skipped because the target has
+    no such adapter kind installed (issue #347). ``metric_keys`` are
+    ``resource_kind/metric_key``; ``content`` names the views, dashboards and
+    super metrics that reference them."""
+    adapter_kind: str
+    metric_keys: List[str] = field(default_factory=list)
+    content: List[str] = field(default_factory=list)
+
+
+@dataclass
 class WalkResult:
     ok: bool = True
     sm_enabled: List[str] = field(default_factory=list)
@@ -81,6 +99,7 @@ class WalkResult:
     sm_failed: List[str] = field(default_factory=list)
     metric_gaps: List[MetricGap] = field(default_factory=list)
     metric_enabled: List[MetricGap] = field(default_factory=list)
+    skipped_kinds: List[SkippedKind] = field(default_factory=list)
     messages: List[Tuple[str, str]] = field(default_factory=list)
 
     def _msg(self, level: str, text: str) -> None:
@@ -115,6 +134,37 @@ def _fetch_describe(client: "VCFOpsClient", adapter_kind: str, resource_kind: st
     # "resourceTypeAttributes" regardless of what the OpenAPI spec says.
     items = body.get("resourceTypeAttributes") or body.get("stat-key") or []
     return {item["key"]: item.get("defaultMonitored", True) for item in items}
+
+
+def _installed_adapter_kinds(client: "VCFOpsClient") -> Optional[Set[str]]:
+    """The target's adapter-kind keys (GET /api/adapterkinds), or None when
+    the list cannot be read. None never means "not installed"."""
+    try:
+        from vcfcf_dashboards.client import list_adapter_kind_keys
+        return set(list_adapter_kind_keys(client))
+    except Exception:  # noqa: BLE001  unreadable is reported as unknown
+        return None
+
+
+def report_walk(walk: "WalkResult", label: str = "sync") -> int:
+    """Print a walk's messages (ERROR and SKIP to stderr, the rest to stdout)
+    and return the rc the walk adds to the sync: 1 when it found an error or
+    skipped a check (issue #347: a skip is never a silent success), else 0.
+    """
+    for level, msg in walk.messages:
+        stream = sys.stderr if level in ("ERROR", "SKIP") else sys.stdout
+        print(f"DEP-{level}  {msg}", file=stream)
+    if not walk.ok:
+        print(f"{label} incomplete: dependency check found errors (see DEP-ERROR above)",
+              file=sys.stderr)
+        return 1
+    if walk.skipped_kinds:
+        kinds = ", ".join(s.adapter_kind for s in walk.skipped_kinds)
+        print(f"{label} incomplete: built-in metric checks skipped for adapter "
+              f"kind(s) not installed on the target: {kinds} (see DEP-SKIP above); "
+              f"everything else was checked", file=sys.stderr)
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -407,8 +457,12 @@ def walk_and_check(
 
     # Deduplicate metric refs by (adapter_kind, resource_kind, metric_key)
     metric_by_key: dict = {}  # (ak, rk, mk) -> [sources]
+    owners_by_key: dict = {}  # (ak, rk, mk) -> [owning content object]
     for ref in metric_refs_all:
         k = (ref.adapter_kind, ref.resource_kind, ref.metric_key)
+        owner = getattr(ref, "owner", "") or ref.source
+        if owner not in owners_by_key.setdefault(k, []):
+            owners_by_key[k].append(owner)
         if k not in metric_by_key:
             metric_by_key[k] = [ref.source]
         else:
@@ -426,12 +480,12 @@ def walk_and_check(
         ak_rk_to_keys[pair][mk] = sources
 
     gaps: List[MetricGap] = []
-    describe_errors: List[str] = []
+    describe_failed: List[Tuple[str, str]] = []
 
     for (ak, rk), key_sources in ak_rk_to_keys.items():
         describe = _fetch_describe(client, ak, rk)
         if describe is None:
-            describe_errors.append(f"{ak}/{rk}")
+            describe_failed.append((ak, rk))
             continue
         for mk, sources in key_sources.items():
             monitored = describe.get(mk)
@@ -448,16 +502,52 @@ def walk_and_check(
                     sources=sources,
                 ))
 
-    if describe_errors:
-        result._msg("ERROR",
-            "OOTB metric check: describe endpoint unreachable for "
-            + ", ".join(describe_errors)
-            + ", sync marked incomplete (use --skip-metric-check to override)"
-        )
-        return result
+    # A failed describe is isolated to its own (adapter, resource) pair
+    # (issue #347): the other kinds are still checked and enabled below. One
+    # whose adapter kind the target does not have installed is a reported
+    # skip; any other failure (or an adapter-kind list that cannot be read)
+    # stays an ERROR, since nothing says the check could not have run.
+    describe_errors: List[str] = []
+    if describe_failed:
+        installed = _installed_adapter_kinds(client)
+        missing: Dict[str, SkippedKind] = {}
+        for ak, rk in describe_failed:
+            if installed is None or ak in installed:
+                describe_errors.append(f"{ak}/{rk}")
+                continue
+            skip = missing.setdefault(ak, SkippedKind(adapter_kind=ak))
+            for mk in ak_rk_to_keys[(ak, rk)]:
+                skip.metric_keys.append(f"{rk}/{mk}")
+                for obj in owners_by_key[(ak, rk, mk)]:
+                    if obj not in skip.content:
+                        skip.content.append(obj)
+        for skip in missing.values():
+            result.skipped_kinds.append(skip)
+            result._msg("SKIP",
+                f"OOTB metric check: adapter kind '{skip.adapter_kind}' is not installed "
+                f"on the target; {len(skip.metric_keys)} built-in metric(s) not checked "
+                f"or enabled: {', '.join(skip.metric_keys)}. Content that uses them: "
+                f"{'; '.join(skip.content)}. A dashboard or view bound to a resource "
+                f"kind of an adapter that is not installed does not finish loading "
+                f"until that adapter is installed; re-sync after installing it."
+            )
+        if describe_errors:
+            result._msg("ERROR",
+                "OOTB metric check: describe endpoint unreachable for "
+                + ", ".join(describe_errors)
+                + (" (the target's adapter-kind list could not be read either, so "
+                   "this is not known to be an adapter that is not installed)"
+                   if installed is None else "")
+                + "; those metrics were not checked or enabled, the rest were, "
+                "sync marked incomplete (use --skip-metric-check to override)"
+            )
 
     if not gaps:
-        result._msg("OK", "OOTB metric check: all referenced metrics are defaultMonitored=true")
+        if not describe_failed:
+            result._msg("OK", "OOTB metric check: all referenced metrics are defaultMonitored=true")
+        elif ak_rk_to_keys.keys() - set(describe_failed):
+            result._msg("OK", "OOTB metric check: every other referenced metric is "
+                              "defaultMonitored=true")
         return result
 
     # We have gaps. Either auto-enable or warn.
