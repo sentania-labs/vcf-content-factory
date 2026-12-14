@@ -3042,6 +3042,10 @@ function Invoke-DashboardAction {
 }
 
 function Get-AllDashboards {
+    # -Strict: throw instead of Write-Fail, for the listing taken after a
+    # delete, where an unreadable answer makes that delete unverifiable
+    # rather than ending the run (issue #378).
+    param([switch]$Strict)
     $result = Invoke-DashboardAction -FormFields @{
         mainAction           = "getDashboardList"
         secureToken          = $script:CsrfToken
@@ -3072,8 +3076,10 @@ function Get-AllDashboards {
         }
     }
     if ($null -eq $dashboards) {
-        Write-Fail ("Dashboard list failed: the UI API response carried no " +
+        $why = ("Dashboard list failed: the UI API response carried no " +
             "'dashboards' field; refusing to treat that as an empty dashboard list")
+        if ($Strict) { throw $why }
+        Write-Fail $why
     }
     return @($dashboards | Where-Object { $_ })
 }
@@ -4043,38 +4049,200 @@ function Uninstall-Alerts($Ctx) {
 # Per-type uninstall functions (called by the registry loop)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Verified dashboard delete (issue #378)
+#
+# The UI deleteTab answers HTTP 200 whether or not it deleted anything: on
+# 9.1.1 only the owner's delete deletes, and a non-owner's (the built-in admin
+# account included) is a 200 no-op.  So the uninstall re-lists and reports
+# each dashboard deleted, still listed, or not verified, and a survivor fails
+# the run (exit 2).  Same rule and texts as install.py's _uninstall_dashboards
+# (and the factory's vcfcf_dashboards.ui_client), re-stated because this
+# script ships standalone; tests/test_install_dashboard_delete_verify.py pins
+# them together.  If one side changes, change both.
+# ---------------------------------------------------------------------------
+$script:SameIdCopyNote = ("a copy under the same id owned by another account also produces this: when " +
+    "two owners hold one id, each account lists only the other's copy, so deleting " +
+    "the session's own copy leaves its listing unchanged. A DASHBOARDS content " +
+    "export, or a listing as the owner, settles it")
+
+function Format-PyRepr {
+    param([string]$Value)
+    # Python repr() of a printable str, for the messages install.py prints
+    # with !r: backslashes doubled; single quotes unless the value holds a
+    # single quote and no double quote; otherwise a single quote is escaped.
+    $v = $Value -replace '\\', '\\'
+    if ($Value.Contains("'") -and -not $Value.Contains('"')) { return '"' + $v + '"' }
+    return "'" + ($v -replace "'", "\'") + "'"
+}
+
+function Get-SessionUserName {
+    # The /api/auth/currentuser account name (username, else userName), the
+    # identity a listed dashboard owner is compared with; $null when it cannot
+    # be read.  Never throws, never exits.
+    try {
+        $resp = Invoke-Api -Method GET -Path "/api/auth/currentuser"
+        if ((Get-StatusCode $resp) -ne 200) { return $null }
+        foreach ($key in @("username", "userName")) {
+            $name = Get-PropValue $resp $key
+            if ($name -is [string] -and $name.Trim()) { return $name }
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Get-DashboardDeleteBlockers {
+    param($Entry, $SessionUser)
+    # install.py _dashboard_delete_blockers: the listed owner differing from
+    # the session user (case-insensitive).  That list has at most one entry,
+    # so this returns it as one string, or "" when either is unknown.
+    $owner = ([string](Get-PropValue $Entry "owner")).Trim()
+    if (-not $owner -or -not $SessionUser -or
+        $owner.ToLowerInvariant() -eq ([string]$SessionUser).Trim().ToLowerInvariant()) {
+        return ""
+    }
+    return ("listed owner $(Format-PyRepr $owner) differs from session user " +
+        "$(Format-PyRepr ([string]$SessionUser)); on 9.1.1 only the owner's delete deletes " +
+        "(8.18.7 and 9.0.2 not measured)")
+}
+
+function Invoke-VerifiedDashboardDelete {
+    param([object[]]$Dashboards, [object[]]$Before)
+    # install.py _delete_dashboards_verified: delete, re-list, and say per id
+    # what happened.  Ids compare case-insensitively.  A delete call that
+    # throws propagates.  Only Deleted is success.
+    $result = @{
+        Deleted      = [System.Collections.Generic.List[object]]::new()
+        Remaining    = [System.Collections.Generic.List[object]]::new()
+        Unlisted     = [System.Collections.Generic.List[object]]::new()
+        Unverifiable = [System.Collections.Generic.List[object]]::new()
+        Note         = ""
+    }
+    if ($null -eq $Dashboards -or $Dashboards.Count -eq 0) { return $result }
+    $beforeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($d in $Before) {
+        $id = [string](Get-PropValue $d "id")
+        if ($id) { $null = $beforeIds.Add($id.ToLowerInvariant()) }
+    }
+    $targetIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($t in $Dashboards) { $null = $targetIds.Add(([string]$t.id).ToLowerInvariant()) }
+    Remove-Dashboards -Dashboards $Dashboards
+    $listed = [System.Collections.Generic.List[object]]::new()
+    foreach ($t in $Dashboards) {
+        if ($beforeIds.Contains(([string]$t.id).ToLowerInvariant())) { $listed.Add($t) } else { $result.Unlisted.Add($t) }
+    }
+    try {
+        $afterList = @(Get-AllDashboards -Strict)
+    } catch {
+        foreach ($t in $listed) { $result.Unverifiable.Add($t) }
+        $result.Note = "the listing after the delete could not be read: $($_.Exception.Message)"
+        return $result
+    }
+    $after = @{}
+    foreach ($d in $afterList) {
+        $id = [string](Get-PropValue $d "id")
+        if ($id) { $after[$id.ToLowerInvariant()] = $d }
+    }
+    $vanished = 0
+    foreach ($id in $beforeIds) {
+        if (-not $targetIds.Contains($id) -and -not $after.ContainsKey($id)) { $vanished++ }
+    }
+    if ($vanished -gt 0) {
+        foreach ($t in $listed) { $result.Unverifiable.Add($t) }
+        $result.Note = ("the listing after the delete lost $vanished dashboard(s) " +
+            "that were not targets, so it cannot be trusted")
+        return $result
+    }
+    foreach ($t in $listed) {
+        $key = ([string]$t.id).ToLowerInvariant()
+        if ($after.ContainsKey($key)) { $result.Remaining.Add($after[$key]) } else { $result.Deleted.Add($t) }
+    }
+    return $result
+}
+
 function Uninstall-Dashboards($Ctx) {
+    # Delete the bundle's dashboards by id and verify each by re-listing
+    # (issue #378).  A dashboard still listed after the delete, or one whose
+    # delete cannot be verified, is a failure (exit 2), never "Deleted".
     $names  = $Ctx.Names
-    $allDash = Get-AllDashboards
-    $dashByName = @{}
+    $allDash = @(Get-AllDashboards)
+    $idsByName = @{}
     foreach ($d in $allDash) {
         # Get-PropValue, not dot-access: these are ConvertFrom-Json objects
         # from the UI API, and a thumbnail missing either member is a
         # PropertyNotFoundException that aborts the uninstall partway (#116).
         $dname = Get-PropValue $d "name"
         $did = Get-PropValue $d "id"
-        if ($dname -and $did) { $dashByName[$dname] = $did }
+        if ($dname -and $did) {
+            if (-not $idsByName.ContainsKey($dname)) {
+                $idsByName[$dname] = [System.Collections.Generic.List[string]]::new()
+            }
+            $idsByName[$dname].Add([string]$did)
+        }
     }
     $toDelete = [System.Collections.Generic.List[object]]::new()
     foreach ($name in $names) {
-        if ($dashByName.ContainsKey($name)) {
-            $toDelete.Add(@{ id = $dashByName[$name]; name = $name })
-        } else {
+        if (-not $idsByName.ContainsKey($name)) {
             Write-Warn "Dashboard not found (already removed?): $name"
             $Ctx.Warnings.Add("Dashboard not found: $name")
+            continue
         }
-    }
-    if ($toDelete.Count -gt 0) {
-        try {
-            Remove-Dashboards -Dashboards $toDelete
-            foreach ($d in $toDelete) { Write-Ok "Deleted: $($d.name)" }
-        } catch {
-            $warn = "Dashboard batch delete failed: $_"
+        $ids = $idsByName[$name]
+        if ($ids.Count -gt 1) {
+            # A name-keyed import leaves same-named copies; deleting one of
+            # them would leave the other behind under a "Deleted" line.
+            $warn = ("Dashboard '$name': $($ids.Count) dashboards carry this name " +
+                "($($ids -join ', ')); none deleted. Delete them by id in the VCF " +
+                "Operations UI (Manage Dashboards), signed in as each one's owner")
             Write-Warn $warn
             $Ctx.Warnings.Add($warn)
+            continue
         }
+        $toDelete.Add(@{ id = $ids[0]; name = $name })
+    }
+    if ($toDelete.Count -eq 0) { return }
+    $sessionUser = Get-SessionUserName
+    try {
+        $res = Invoke-VerifiedDashboardDelete -Dashboards $toDelete.ToArray() -Before $allDash
+    } catch {
+        $warn = "Dashboard batch delete failed: $_"
+        Write-Warn $warn
+        $Ctx.Warnings.Add($warn)
+        return
+    }
+    foreach ($d in $res.Deleted) { Write-Ok "Deleted (gone from the listing): $($d.name)" }
+    foreach ($e in $res.Remaining) {
+        $eOwner = [string](Get-PropValue $e "owner")
+        $why = [string](Get-DashboardDeleteBlockers -Entry $e -SessionUser $sessionUser)
+        if ($why) {
+            $cause = "; likely cause: $why. Run the uninstall signed in as $(Format-PyRepr $eOwner)"
+        } elseif ($null -eq $sessionUser) {
+            $cause = ("; cause unknown: the session user could not be read " +
+                "(/api/auth/currentuser), so the listed owner was not compared")
+        } else {
+            $cause = ("; cause unknown: the listed owner is the session user " +
+                "$(Format-PyRepr ([string]$sessionUser)), whose delete deletes on 9.1.1")
+        }
+        $ownerShown = if ($eOwner) { $eOwner } else { "-" }
+        $warn = ("Dashboard NOT DELETED: '$(Get-PropValue $e 'name')' ($(Get-PropValue $e 'id'), " +
+            "owner=$ownerShown) still listed after the delete (the server " +
+            "answered 200)$cause; $($script:SameIdCopyNote)")
+        Write-Warn $warn
+        $Ctx.Warnings.Add($warn)
+    }
+    foreach ($t in @($res.Unverifiable) + @($res.Unlisted)) {
+        $reason = if ($res.Note) { $res.Note } else { "not listed before the delete" }
+        $warn = "Dashboard delete NOT VERIFIED: '$($t.name)' ($($t.id)): $reason"
+        Write-Warn $warn
+        $Ctx.Warnings.Add($warn)
     }
 }
+
+# An uninstall warning that says the item was already absent (every
+# "<Type> not found: <name>" line the uninstall functions add).
+$script:NotFoundPattern = '^(?:Symptom|Alert|Dashboard|View|Report|Super metric|Custom group) not found: '
 
 function Uninstall-Views($Ctx) {
     $names = $Ctx.Names
@@ -4507,8 +4675,11 @@ function Invoke-Uninstall {
 
     Write-Host ""
     if ($allWarnings.Count -gt 0) {
-        $notFound     = @($allWarnings | Where-Object { $_ -like "*not found*" })
-        $realFailures = @($allWarnings | Where-Object { $_ -notlike "*not found*" })
+        # By the "<Type> not found: " prefix, never a substring: a failure line
+        # quoting a content name that contains "not found" must not read as
+        # already absent and exit 0 (issue #378; install.py _NOT_FOUND_RE).
+        $notFound     = @($allWarnings | Where-Object { $_ -cmatch $script:NotFoundPattern })
+        $realFailures = @($allWarnings | Where-Object { $_ -cnotmatch $script:NotFoundPattern })
         if ($realFailures.Count -gt 0) {
             Write-Host "Done with errors ($($realFailures.Count) delete failure(s)):"
             foreach ($w in $realFailures) { Write-Host "  WARN  $w" }

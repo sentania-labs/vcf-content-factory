@@ -1133,7 +1133,12 @@ class UIClient:
             self._csrf_token = None
 
     def list_dashboards(self) -> List[Dict[str, Any]]:
-        """Return all dashboards visible to the authenticated user."""
+        """Return all dashboards visible to the authenticated user.
+
+        Strict (issue #378): an answer that is not JSON or carries no
+        ``dashboards`` list raises :class:`RuntimeError`, never reads as
+        empty, because the delete is verified by this listing and an empty
+        list read from a broken answer would "prove" every delete."""
         assert self._session and self._csrf_token
         resp = self._session.post(
             f"https://{self._host}/ui/dashboard.action",
@@ -1145,10 +1150,14 @@ class UIClient:
             },
         )
         resp.raise_for_status()
-        return resp.json().get("dashboards") or []
+        return _dashboards_from_list_answer(resp)
 
     def delete_dashboards(self, dashboards: List[Tuple[str, str]]) -> None:
-        """Delete dashboards by (uuid, name) tuples."""
+        """Delete dashboards by (uuid, name) tuples.
+
+        HTTP 200 is not a delete: only the owner's ``deleteTab`` deletes,
+        and a non-owner's answers 200 and deletes nothing (9.1.1). Call
+        :func:`_delete_dashboards_verified`, which re-lists."""
         assert self._session and self._csrf_token
         tab_ids = [{"tabId": uid, "tabName": name} for uid, name in dashboards]
         resp = self._session.post(
@@ -2830,30 +2839,187 @@ def _install_reports(ctx: Dict) -> None:
     # admin UI session via the SPA Ext.Direct path. Run --uninstall as admin.
 
 
+# ---------------------------------------------------------------------------
+# Verified dashboard delete (issue #378)
+#
+# The UI deleteTab answers HTTP 200 whether or not it deleted anything: on
+# 9.1.1 only the owner's delete deletes, and a non-owner's (the built-in
+# admin account included) is a 200 no-op. So the uninstall re-lists and
+# reports each dashboard deleted, still listed, or not verified, and a
+# survivor fails the run (exit 2). The factory's
+# vcfcf_dashboards.ui_client (delete_dashboards_verified,
+# dashboard_delete_blockers, SAME_ID_COPY_NOTE) and the bundle-uninstall
+# handler's messages, deliberately re-stated rather than imported: this
+# template ships standalone. tests/test_install_dashboard_delete_verify.py
+# pins the two together. Lesson: knowledge/lessons/ui-delete-200-is-not-a-delete.md.
+# ---------------------------------------------------------------------------
+
+#: Same text as vcfcf_dashboards.ui_client.SAME_ID_COPY_NOTE.
+_SAME_ID_COPY_NOTE = (
+    "a copy under the same id owned by another account also produces this: when "
+    "two owners hold one id, each account lists only the other's copy, so deleting "
+    "the session's own copy leaves its listing unchanged. A DASHBOARDS content "
+    "export, or a listing as the owner, settles it")
+
+
+def _dashboards_from_list_answer(resp) -> List[Dict[str, Any]]:
+    """The ``dashboards`` list of a ``getDashboardList`` answer, strictly
+    (vcfcf_dashboards.ui_client._dashboards_from_body). Raises RuntimeError
+    when the body is not JSON, not an object, or has no ``dashboards`` list."""
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(f"getDashboardList answered non-JSON: {exc}") from None
+    if not isinstance(body, dict) or "dashboards" not in body:
+        raise RuntimeError("getDashboardList answer has no 'dashboards' key")
+    if not isinstance(body["dashboards"], list):
+        raise RuntimeError("getDashboardList 'dashboards' is not a list")
+    return body["dashboards"]
+
+
+def _dashboard_delete_blockers(entry: Dict[str, Any], session_user) -> List[str]:
+    """Same rule and text as vcfcf_dashboards.ui_client.dashboard_delete_blockers:
+    the listed owner differing from the session user (case-insensitive), the
+    one measured reason a deleteTab is ignored. [] when either is unknown."""
+    owner = str(entry.get("owner") or "").strip()
+    if not (owner and session_user and owner.lower() != session_user.strip().lower()):
+        return []
+    return [f"listed owner {owner!r} differs from session user {session_user!r}; on "
+            f"9.1.1 only the owner's delete deletes (8.18.7 and 9.0.2 not measured)"]
+
+
+def _session_user_name(client) -> Optional[str]:
+    """The ``/api/auth/currentuser`` account name (``username``, else
+    ``userName``), the identity a listed dashboard ``owner`` is compared
+    with; None when it cannot be read. Never raises, never exits."""
+    try:
+        r = client._req("GET", "/api/auth/currentuser")
+        if r.status_code != 200:
+            return None
+        body = r.json()
+        if isinstance(body, dict):
+            for key in ("username", "userName"):
+                name = body.get(key)
+                if isinstance(name, str) and name.strip():
+                    return name
+    except Exception:  # noqa: BLE001 - reported as unknown by the caller
+        return None
+    return None
+
+
+def _delete_dashboards_verified(ui_client, dashboards: List[Tuple[str, str]],
+                                before: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Delete *dashboards*, re-list, and say per id what happened (same rule
+    as VCFOpsUIClient.delete_dashboards_verified). *before* is the strict
+    listing taken before the delete. Returns ``deleted`` [(id, name)],
+    ``remaining`` [listing entry], ``unlisted`` [(id, name)] (not listed
+    before: its absence proves nothing), ``unverifiable`` [(id, name)] and
+    ``note`` (why the after-listing is not trusted). A delete call that
+    raises propagates. Only ``deleted`` is success."""
+    result: Dict[str, Any] = {"deleted": [], "remaining": [], "unlisted": [],
+                              "unverifiable": [], "note": ""}
+    if not dashboards:
+        return result
+    before_ids = {str(d.get("id") or "").lower() for d in before if d.get("id")}
+    target_ids = {str(uid).lower() for uid, _ in dashboards}
+    ui_client.delete_dashboards(list(dashboards))
+    listed = [(uid, name) for uid, name in dashboards if str(uid).lower() in before_ids]
+    result["unlisted"] = [(uid, name) for uid, name in dashboards
+                          if str(uid).lower() not in before_ids]
+    try:
+        after_list = ui_client.list_dashboards()
+    except Exception as exc:  # noqa: BLE001 - every listed target is then unverifiable
+        result["unverifiable"] = listed
+        result["note"] = f"the listing after the delete could not be read: {exc}"
+        return result
+    after = {str(d.get("id") or "").lower(): d for d in after_list if d.get("id")}
+    vanished = sorted(before_ids - target_ids - set(after))
+    if vanished:
+        result["unverifiable"] = listed
+        result["note"] = (f"the listing after the delete lost {len(vanished)} dashboard(s) "
+                          f"that were not targets, so it cannot be trusted")
+        return result
+    for uid, name in listed:
+        entry = after.get(str(uid).lower())
+        if entry is None:
+            result["deleted"].append((uid, name))
+        else:
+            result["remaining"].append(entry)
+    return result
+
+
+#: An uninstall warning that says the item was already absent (every
+#: ``<Type> not found: <name>`` line the uninstall functions append).
+_NOT_FOUND_RE = re.compile(
+    r"^(?:Symptom|Alert|Dashboard|View|Report|Super metric|Custom group) not found: ")
+
+
 def _uninstall_dashboards(ctx: Dict) -> None:
+    """Delete the bundle's dashboards by id and verify each by re-listing
+    (issue #378). A dashboard still listed after the delete, or one whose
+    delete cannot be verified, is a failure (exit 2), never "Deleted"."""
     ui_client = ctx["ui_client"]
     names: List[str] = ctx["names"]
     warnings = ctx["warnings"]
-    all_dashboards = ui_client.list_dashboards()
-    dash_by_name: Dict[str, str] = {
-        d["name"]: d["id"] for d in all_dashboards if d.get("name") and d.get("id")
-    }
+    try:
+        all_dashboards = ui_client.list_dashboards()
+    except Exception as exc:  # noqa: BLE001
+        _die(f"Dashboard list failed: {exc}; refusing to treat that as an empty "
+             f"dashboard list")
+    by_name: Dict[str, List[str]] = {}
+    for d in all_dashboards:
+        if d.get("name") and d.get("id"):
+            by_name.setdefault(d["name"], []).append(str(d["id"]))
     to_delete: List[Tuple[str, str]] = []
     for name in names:
-        if name in dash_by_name:
-            to_delete.append((dash_by_name[name], name))
-        else:
+        ids = by_name.get(name) or []
+        if not ids:
             _warn(f"Dashboard not found (already removed?): {name}")
             warnings.append(f"Dashboard not found: {name}")
-    if to_delete:
-        try:
-            ui_client.delete_dashboards(to_delete)
-            for _, name in to_delete:
-                _ok(f"Deleted: {name}")
-        except Exception as exc:
-            warn = f"Dashboard batch delete failed: {exc}"
+            continue
+        if len(ids) > 1:
+            # A name-keyed import leaves same-named copies; deleting one of
+            # them would leave the other behind under a "Deleted" line.
+            warn = (f"Dashboard '{name}': {len(ids)} dashboards carry this name "
+                    f"({', '.join(ids)}); none deleted. Delete them by id in the VCF "
+                    f"Operations UI (Manage Dashboards), signed in as each one's owner")
             _warn(warn)
             warnings.append(warn)
+            continue
+        to_delete.append((ids[0], name))
+    if not to_delete:
+        return
+    session_user = _session_user_name(ctx["client"]) if ctx.get("client") else None
+    try:
+        res = _delete_dashboards_verified(ui_client, to_delete, all_dashboards)
+    except Exception as exc:  # noqa: BLE001
+        warn = f"Dashboard batch delete failed: {exc}"
+        _warn(warn)
+        warnings.append(warn)
+        return
+    for _, name in res["deleted"]:
+        _ok(f"Deleted (gone from the listing): {name}")
+    for e in res["remaining"]:
+        why = _dashboard_delete_blockers(e, session_user)
+        if why:
+            cause = (f"; likely cause: {'; '.join(why)}. Run the uninstall signed in as "
+                     f"{e.get('owner')!r}")
+        elif session_user is None:
+            cause = ("; cause unknown: the session user could not be read "
+                     "(/api/auth/currentuser), so the listed owner was not compared")
+        else:
+            cause = (f"; cause unknown: the listed owner is the session user "
+                     f"{session_user!r}, whose delete deletes on 9.1.1")
+        warn = (f"Dashboard NOT DELETED: '{e.get('name')}' ({e.get('id')}, "
+                f"owner={e.get('owner') or '-'}) still listed after the delete (the server "
+                f"answered 200){cause}; {_SAME_ID_COPY_NOTE}")
+        _warn(warn)
+        warnings.append(warn)
+    for uid, name in res["unverifiable"] + res["unlisted"]:
+        warn = (f"Dashboard delete NOT VERIFIED: '{name}' ({uid}): "
+                + (res["note"] or "not listed before the delete"))
+        _warn(warn)
+        warnings.append(warn)
 
 
 def _uninstall_views(ctx: Dict) -> None:
@@ -3479,8 +3645,11 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
 
     print()
     if warnings_all:
-        not_found = [w for w in warnings_all if "not found" in w]
-        real_failures = [w for w in warnings_all if "not found" not in w]
+        # By the "<Type> not found: " prefix, never a substring: a failure
+        # line quoting a content name that contains "not found" must not
+        # read as already absent and exit 0 (issue #378).
+        not_found = [w for w in warnings_all if _NOT_FOUND_RE.match(w)]
+        real_failures = [w for w in warnings_all if not _NOT_FOUND_RE.match(w)]
         if real_failures:
             print(f"Done with errors ({len(real_failures)} delete failure(s)):")
             for w in real_failures:

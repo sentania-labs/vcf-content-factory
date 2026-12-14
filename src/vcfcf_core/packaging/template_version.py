@@ -17,6 +17,15 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2026-12-14-1  install.py / install.ps1: a dashboard uninstall re-lists after
+                the UI delete (which answers HTTP 200 whether or not it
+                deleted anything) and reports each dashboard deleted, still
+                listed (with the listed owner as the likely cause) or not
+                verified; any but deleted fails the run (exit 2). A name
+                matching several dashboards deletes none of them; the
+                already-absent class is keyed on its "<Type> not found: "
+                prefix (issue #378). Every dist zip built before this is
+                stale: rebuild every bundles/ manifest (content-packager)
   2026-11-13-1  install.py / install.ps1: on a FINISHED import, a DASHBOARDS
                 summary whose imported + skipped + failed is below total is
                 an ERROR (exit 2) and the run ends on "DASHBOARDS were not
@@ -70,4 +79,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2026-11-13-1"
+CURRENT_TEMPLATE_VERSION = "2026-12-14-1"

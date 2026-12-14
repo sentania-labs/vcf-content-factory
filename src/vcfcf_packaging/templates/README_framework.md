@@ -175,6 +175,13 @@ user's UI session can delete them.  Re-run with `--user admin`
 Report definitions are deleted via the Ext.Direct UI session endpoint
 (same mechanism as dashboards and views). The `admin` account is required.
 
+**Dashboard deletes are verified.**  The UI delete call answers success
+whether or not it removed anything (a dashboard owned by another account
+is left in place), so the uninstaller lists the dashboards again afterwards.
+A dashboard still listed is reported as `NOT DELETED`, with its listed
+owner, and the run exits 2.  Sign in as that owner and run the uninstall
+again, or delete it in the UI as its owner.
+
 ---
 
 ## Source
