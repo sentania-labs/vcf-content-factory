@@ -56,7 +56,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional
 
 import yaml
 import yaml.constructor
@@ -536,6 +536,25 @@ def _build_dashboard_index(dashboards_dir: Path) -> dict[str, str]:
     return index
 
 
+class RefIndex(NamedTuple):
+    """The ``{name: id}`` indexes a report's View and Dashboard sections
+    resolve against, built once by :func:`build_ref_index`."""
+    views: Dict[str, str]
+    dashboards: Dict[str, str]
+
+
+def build_ref_index(views_dir: str | Path, dashboards_dir: str | Path) -> RefIndex:
+    """Scan ``views_dir`` and ``dashboards_dir`` once (issue #359).
+
+    Pass the result to :func:`load_file` as ``ref_index`` when loading
+    several reports against the same directories; :func:`load_dir` and the
+    bundle loader do. It is a snapshot: build it after any id is minted into
+    a view or dashboard it should see.
+    """
+    return RefIndex(_build_view_index(Path(views_dir)),
+                    _build_dashboard_index(Path(dashboards_dir)))
+
+
 def load_file(
     path: str | Path,
     views_dir: str | Path,
@@ -543,6 +562,7 @@ def load_file(
     enforce_framework_prefix: bool = True,
     *,
     on_missing_id: Optional[IdMinter] = None,
+    ref_index: Optional[RefIndex] = None,
 ) -> "ReportDef":
     """Load and validate a single report definition YAML file.
 
@@ -555,6 +575,9 @@ def load_file(
         views_dir:      Directory containing view definition YAMLs.
         dashboards_dir: Directory containing dashboard definition YAMLs.
         on_missing_id:  Callback minting an id for a YAML that has none.
+        ref_index:      A :func:`build_ref_index` result for ``views_dir`` and
+                        ``dashboards_dir``; None scans both directories for
+                        this call alone.
 
     Returns:
         A validated ReportDef.
@@ -590,8 +613,9 @@ def load_file(
         ))
 
     # Build view and dashboard indexes for cross-reference resolution
-    view_index = _build_view_index(views_dir)
-    dashboard_index = _build_dashboard_index(dashboards_dir)
+    if ref_index is None:
+        ref_index = build_ref_index(views_dir, dashboards_dir)
+    view_index, dashboard_index = ref_index.views, ref_index.dashboards
 
     # sections
     sections: List[Section] = []
@@ -746,10 +770,15 @@ def load_dir(
         return []
     out: List[ReportDef] = []
     seen: dict[str, Path] = {}
-    for p in sorted(directory.rglob("*.y*ml")):
+    paths = sorted(directory.rglob("*.y*ml"))
+    # One scan of each directory for the whole call (issue #359): reports
+    # never mint into views or dashboards, so the snapshot stays current.
+    ref_index = build_ref_index(views_dir, dashboards_dir) if paths else None
+    for p in paths:
         rd = load_file(
             p, views_dir=views_dir, dashboards_dir=dashboards_dir,
             enforce_framework_prefix=enforce_framework_prefix, on_missing_id=on_missing_id,
+            ref_index=ref_index,
         )
         if rd.name in seen:
             raise ReportValidationError(

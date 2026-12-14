@@ -1,0 +1,7 @@
+name: "[VCF CF] VM CPU Verify No CPU Limit"
+description: |
+  <p>Verify that no CPU limit (MHz cap) is configured on the VM. A CPU
+  limit can cause artificial CPU-ready queuing even when the host has
+  spare capacity. Remove or raise the limit if it is constraining
+  performance.</p>
+adapter_kind: VMWARE

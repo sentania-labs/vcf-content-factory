@@ -11,9 +11,11 @@ This module drives the sync/uninstall workflow:
    - If the bundle has YAML paths for that type AND a handler is available:
      call handler.sync() / handler.delete().
    - If no handler is available for a type that has entries: WARN and skip.
-5. WARN for manifest content sync never installs (recommendations,
-   builtin_metric_enables, unknown keys that list entries), so nothing a
-   manifest declares is dropped silently.
+5. WARN for manifest content sync never installs (builtin_metric_enables,
+   recommendations in a bundle with no alerts, unknown keys that list
+   entries), so nothing a manifest declares is dropped silently. A bundle's
+   recommendations install with its alerts: the alerts handler imports them
+   first and attaches them (issue #346).
 
 Exit code contract:
     0, all items OK (or no items to process)
@@ -58,7 +60,8 @@ SYNC_CONTENT_TYPES = ("supermetrics", "customgroups", "views", "dashboards",
 #: Manifest content the loader reads but bundle sync does not install.
 #: Named with the reason so a sync never drops them silently (#232).
 UNSYNCED_CONTENT_TYPES = {
-    "recommendations": "bundle sync has no recommendations handler",
+    "recommendations": "bundle sync installs recommendations with the bundle's "
+                       "alerts, and this bundle has none",
     "builtin_metric_enables": "bundle sync does not enable built-in metrics",
 }
 
@@ -98,6 +101,8 @@ def _unsynced_manifest_content(bundle: Bundle, bundle_path: str | Path) -> List[
     """
     msgs: List[str] = []
     for key, reason in UNSYNCED_CONTENT_TYPES.items():
+        if key == "recommendations" and getattr(bundle, "alerts", None):
+            continue  # installed by the alerts handler (issue #346)
         n = len(getattr(bundle, key, None) or [])
         if n:
             msgs.append(f"'{key}': {n} entr{'y' if n == 1 else 'ies'} NOT installed ({reason})")
@@ -333,8 +338,13 @@ def sync_bundle(
             with import_allowlist(str(getattr(bundle, "source_path", None) or bundle_path),
                                   getattr(bundle, "stock_id_allowlist", None) or []):
                 if callable(sync_loaded):
+                    # The alerts handler installs the bundle's
+                    # recommendations before the alerts that attach them.
+                    extra = ({"recommendations": list(getattr(bundle, "recommendations", None) or [])}
+                             if content_type == "alerts" else {})
                     result = sync_loaded(
-                        list(getattr(bundle, content_type, None) or []), yaml_paths, session
+                        list(getattr(bundle, content_type, None) or []), yaml_paths, session,
+                        **extra,
                     )
                 else:
                     result = handler.sync(yaml_paths, session)
@@ -506,8 +516,12 @@ def uninstall_bundle(
             names = yaml_paths
 
         print(f"\n  [{content_type}] deleting {len(names)} item(s)...")
+        # The alerts handler deletes the bundle's recommendations after the
+        # alerts that used them (issue #346).
+        extra = ({"recommendations": list(getattr(bundle, "recommendations", None) or [])}
+                 if content_type == "alerts" else {})
         try:
-            result = handler.delete(names, session, force=force)
+            result = handler.delete(names, session, force=force, **extra)
         except Exception as exc:  # noqa: BLE001
             _print_fail(f"{content_type}: unexpected error: {exc}")
             any_failure = True

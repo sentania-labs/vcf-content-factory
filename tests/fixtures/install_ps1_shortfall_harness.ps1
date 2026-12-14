@@ -46,7 +46,9 @@ $want = @(
     "Get-ImportCheck", "Invoke-WidgetFloorPreflight",
     "Install-Dashboard", "Install-Supermetrics", "Install-Reports", "Get-SmGhostStateSkipCount",
     "Get-AllSkippedSummaries", "Get-DashboardAdvisoryNames",
-    "Get-BoundedNames", "Get-ViewAdvisoryNames", "Get-DashboardIdNames")
+    "Get-BoundedNames", "Get-ViewAdvisoryNames", "Get-DashboardIdNames",
+    # issue #369: Install-Reports asks whether the bundle's reports set a floored feature
+    "Test-ReportsHaveFeatures")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
