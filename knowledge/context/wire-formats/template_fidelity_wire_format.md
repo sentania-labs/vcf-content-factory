@@ -140,7 +140,8 @@ error. A report without the key is never changed.
 | same, oldest line `9.0` | read as 9.0.0, below 9.0.2 | omitted | fails |
 | same, oldest line 9.1.1 | 9.1.1 | shipped with it | shipped with it |
 | live sync (`vcfcf_reports sync`, bundle sync) | the instance version | below 9.0.2, or unreadable: omitted | 8.18.7 or below: refused before anything is sent (bundle sync: before any type imports); 8.18.8 to 9.0.1 or unreadable: warning, imported |
-| content bundles, distribution installers | none declared | shipped with it | shipped with it |
+| content bundle zip, drag-drop `Reports.zip` | none declared | shipped with it | shipped with it |
+| distribution installers (`install.py`, `install.ps1`, template 2026-12-14-1) | the instance version | below 9.0.2, or unreadable: omitted, `FEATURE OMITTED` printed and listed in the attention trailer | 8.18.7 or below: refused before anything is imported (exit 1); 8.18.8 to 9.0.1 or unreadable: warning, imported |
 
 The `9.0` row is conservative: the platform line includes builds below the
 proven 9.0.2. The pak layout of `import-local` checks the pak floor too, so
@@ -155,15 +156,26 @@ wanted (the `TARGET` line names the value). Code:
 `vcfcf_reports.client.plan_report_import`. Tests:
 `tests/test_report_feature_floors.py`.
 
-**Not covered.** The distribution installers (`install.py`, `install.ps1`)
-import the report XML the release builder rendered with no target, so a
-bundle report carrying `font_color` is lost on an 8.18.7 instance whatever
-its `feature_fallback`. Version-aware variants there are an installer
-template change (every distribution zip goes stale): a follow-up, issue
-#369. A content
+**Distribution installers (issue #369).** The release builder still renders
+the report XML with no target, so the zip's `content/reports_content.xml`
+(and the drag-drop `Reports.zip`) carries `<FontColor>`. The bundle.json
+`reports` entry now also carries, per item that sets a floored feature,
+`features: {font_color: {sections: [<index>...], fallback: omit|null}}`, and
+`feature_floors: {font_color: {floor, refused, wire, wire_path}}` written
+from `REPORT_FEATURE_MEASURED` (`vcfcf_core.packaging.assembly._build_reports_entry`;
+a bundle whose reports set no floored feature gets the entry unchanged).
+`install.py` / `install.ps1` read the instance version and apply the live
+sync rule above to that XML: they remove the `wire_path` element from each
+opted-in report (and a `ContentFormatting` the removal empties, so the result
+is byte-identical to the factory's render of the variant), refuse before any
+import, or warn. The version numbers live only in bundle.json; neither
+template restates them. Tests: `tests/test_install_report_feature_floors.py`
+(parity with `apply_feature_fallback` + `feature_import_check` on every
+measured and unmeasured version, both templates). The drag-drop
+`Reports.zip` cannot adapt and still carries the element. A content
 import sends every report in one `content.xml`; whether the 8.18.7 schema
 check then refuses the whole batch or the one template is unmeasured, which
-is why live sync refuses rather than warns.
+is why live sync and the installers refuse rather than warn.
 
 ## Built-in (product-shipped) views and dashboards by id
 

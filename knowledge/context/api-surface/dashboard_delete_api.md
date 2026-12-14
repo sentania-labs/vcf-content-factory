@@ -234,8 +234,10 @@ globalDate={"dateRange":"last6Hour"}
   and 9.0.2 is not measured. `delete-dashboard`, `cleanup-legacy-prefix
   --apply` and the dashboards bundle-uninstall handler re-list with a
   strict listing (an unreadable answer raises, never reads as empty) and
-  check each id is gone (`VCFOpsUIClient.delete_dashboards_verified`); the
-  distribution installer template does not yet. Records:
+  check each id is gone (`VCFOpsUIClient.delete_dashboards_verified`); so
+  do the distribution installers since template 2026-12-14-1 (issue #378:
+  `install.py` `_uninstall_dashboards`, `install.ps1` `Uninstall-Dashboards`,
+  a survivor or an unverifiable delete exits 2). Records:
   `investigations/2026-11-18-dashboard-import-by-name-and-delete-noop.md`,
   `investigations/dashboard_delete_non_owner_2026-11-18.md`. Lesson: `knowledge/lessons/ui-delete-200-is-not-a-delete.md`.
 - **Verification limit** (9.1.1, `investigations/dashboard_delete_non_owner_2026-11-18.md` Q5): when another owner

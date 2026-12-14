@@ -45,7 +45,9 @@ parsed, not that it took effect. After any delete through the UI session:
 
 `delete-dashboard`, `cleanup-legacy-prefix --apply` and the dashboards
 bundle-uninstall handler now do this
-(`VCFOpsUIClient.delete_dashboards_verified`). The distribution installer
-template (`src/vcfcf_packaging/templates/install.py`) is not yet verified:
-it still reports a dashboard deleted on the 200. A non-owner removal path
+(`VCFOpsUIClient.delete_dashboards_verified`). The distribution installers
+(`src/vcfcf_packaging/templates/install.py` and `install.ps1`) verify the
+same way since template version `2026-12-14-1` (#378): they re-list after
+the delete, report a survivor as `NOT DELETED` with its listed owner, and
+exit 2. A non-owner removal path
 exists (`discardDashboards`) and is documented, not implemented.

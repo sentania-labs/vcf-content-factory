@@ -64,7 +64,9 @@ $want = @(
     "Get-ImportCountFindings", "ConvertTo-WholeCount", "Get-ImportShortfallMessage", "Get-ImportUninterpretableMessage", "Add-ImportShortfalls", "Get-LostImportLines",
     "Invoke-WidgetFloorPreflight", "Get-DashboardWidgetPairs", "Get-OpsVersion",
     "ConvertFrom-ReleaseName", "ConvertTo-VersionTuple", "Compare-VersionTuple",
-    "Format-VersionTuple", "Get-ImportCheck")
+    "Format-VersionTuple", "Get-ImportCheck",
+    # issue #369: the report feature preflight Invoke-Install runs
+    "Invoke-ReportFeaturePreflight", "Test-ReportsHaveFeatures")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {

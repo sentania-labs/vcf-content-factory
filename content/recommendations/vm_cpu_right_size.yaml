@@ -1,0 +1,6 @@
+name: "[VCF CF] VM CPU Right-Size the VM"
+description: |
+  <p>Consider right-sizing the VM. If CPU demand consistently exceeds safe
+  thresholds, add vCPUs or redistribute workload to another VM to bring
+  utilization within acceptable bounds.</p>
+adapter_kind: VMWARE

@@ -53,6 +53,10 @@ from typing import Mapping, Optional
 
 from ..alerts.render import render_alert_content_xml, rendered_id_collisions
 from ..dashboards.render import render_dashboards_bundle_json, render_views_xml
+from ..reports.loader import (
+    REPORT_FEATURE_MEASURED, REPORT_FEATURE_MIN_OPS_VERSION, REPORT_FEATURE_WIRE,
+    REPORT_FEATURE_WIRE_PATH,
+)
 from ..reports.render import render_report_xml
 from ..supermetrics.crossref import resolve_sm_formula, sm_name_to_uuid_map
 from .loader import (
@@ -269,6 +273,63 @@ def _build_reports_dropin_zip(reports_xml: str) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _version_str(v) -> str:
+    """A version tuple as at least three dotted parts (9.0.2, 8.18.7)."""
+    parts = list(v) + [0] * (3 - len(v))
+    return ".".join(str(p) for p in parts)
+
+
+def _build_reports_entry(reports: list) -> dict:
+    """The bundle.json ``reports`` entry.
+
+    The report XML is rendered with no target version (a bundle declares
+    none), so a report carrying a floored feature (CoverPage ``font_color``)
+    ships the element. The installers decide at install time, by the
+    instance's version, with the same rule as live sync (issue #369); this
+    entry hands them what they need, from the one measured table
+    (``vcfcf_core.reports.loader.REPORT_FEATURE_MEASURED``):
+
+    - per item that sets a floored feature, ``features``: ``{feature:
+      {"sections": [section index, ...], "fallback": "omit" | null}}``
+      (``fallback``: the report's ``feature_fallback`` value);
+    - ``feature_floors``, for each feature any item sets: ``floor`` (the
+      lowest build proven to import it), ``refused`` (builds measured to
+      refuse it), ``wire`` (the element, for messages) and ``wire_path``
+      (below ``Section``, the element an omission removes).
+
+    A bundle whose reports set no floored feature gets the entry exactly as
+    before (``file`` and ``items`` with ``uuid`` and ``name``).
+    """
+    items = []
+    used: set = set()
+    for rd in reports:
+        item: dict = {"uuid": rd.id, "name": rd.name}
+        features: dict = {}
+        for index, feature in rd.features_used():
+            entry = features.setdefault(feature, {
+                "sections": [],
+                "fallback": (rd.feature_fallback or {}).get(feature),
+            })
+            entry["sections"].append(index)
+            used.add(feature)
+        if features:
+            item["features"] = features
+        items.append(item)
+    entry: dict = {"file": "content/reports_content.xml", "items": items}
+    if used:
+        entry["feature_floors"] = {
+            feature: {
+                "floor": _version_str(REPORT_FEATURE_MIN_OPS_VERSION[feature]),
+                "refused": [_version_str(v) for v in
+                            REPORT_FEATURE_MEASURED[feature].get("refused") or ()],
+                "wire": REPORT_FEATURE_WIRE[feature],
+                "wire_path": REPORT_FEATURE_WIRE_PATH[feature],
+            }
+            for feature in sorted(used)
+        }
+    return entry
+
+
 def _build_content_block(bundle: Bundle) -> dict:
     """The ``content`` block of bundle.json: one entry per content type
     present, ``file`` relative to the bundle's own subdirectory and the
@@ -306,10 +367,7 @@ def _build_content_block(bundle: Bundle) -> dict:
             "items": [{"name": a.name} for a in bundle.alerts],
         }
     if bundle.reports:
-        content["reports"] = {
-            "file": "content/reports_content.xml",
-            "items": [{"uuid": rd.id, "name": rd.name} for rd in bundle.reports],
-        }
+        content["reports"] = _build_reports_entry(bundle.reports)
     if bundle.builtin_metric_enables:
         content["builtin_metric_enables"] = {
             "file": "content/builtin_metric_enables.json",
@@ -343,6 +401,8 @@ def _build_bundle_json(bundle: Bundle, display_name: str) -> str:
       }
     items[].name is the uninstall contract; items[].uuid is present for
     types that carry UUIDs (supermetrics, views, dashboards, reports).
+    A reports entry whose reports set a floored feature also carries
+    items[].features and feature_floors (``_build_reports_entry``, #369).
     """
     manifest: dict = {
         "name": bundle.name,
