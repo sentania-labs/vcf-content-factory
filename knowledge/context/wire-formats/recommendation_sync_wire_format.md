@@ -376,10 +376,18 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   This stands in for the stock-id guard, whose baseline has no
   recommendation ids (follow-up: add them).
 - **Delete** (`vcfcf_alerts delete`, and bundle uninstall through the alerts
-  handler): alert, then each attached key that a factory recommendation file
-  (or the bundle's manifest) defines, unforced, each re-read by key to
-  confirm a 404; other keys are kept and named. A non-404 answer on that
-  re-read is reported as an error, not taken as "gone".
+  handler): alert, then each attached key (any state) that a factory
+  recommendation file (or the bundle's manifest) defines, unforced, each
+  re-read by key to confirm a 404; other keys are kept and named. A non-404
+  answer on that re-read is reported as an error, not taken as "gone".
+  Bundle uninstall then also deletes every remaining key the manifest lists,
+  attached or not and whether or not its alert was found, because bundle
+  sync installs all of them; each is reported deleted, kept (a 500 "is
+  referenced by", naming the alerts) or already absent (404 before the
+  DELETE), and only a real failure counts as one. `vcfcf_alerts delete`
+  (one alert by name) touches only the keys that alert carried: it has no
+  manifest, and every other factory recommendation belongs to some other
+  alert's YAML.
 - **Every state.** The alert-definition schema allows one state per
   severity, each with its own `recommendationPriorityMap`. The collision
   guard, the `detached` report and delete read the keys of all states; the

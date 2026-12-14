@@ -489,7 +489,7 @@ def test_delete_order_and_no_force(repo, monkeypatch, capsys):
     # the UI recommendation is not the factory's and is not touched.
     assert K1 not in fake.recs and K2 in fake.recs and UI_KEY in fake.recs
     assert f"deleted   {K1}" in out
-    assert "another alert still references it" in out
+    assert "kept: another alert still uses it (referenced by Other)" in out
     assert "not a recommendation the factory defines" in out
 
 
@@ -864,3 +864,72 @@ def test_bundle_uninstall_removes_recommendation_in_later_state(repo, monkeypatc
     result = AlertsHandler().delete([str(p)], object(), recommendations=recs)
     assert all(i.status == "ok" for i in result.items), result.items
     assert K2 not in fake.recs
+
+
+# ---------------------------------------------------------------------------
+# Bundle uninstall mirrors bundle install (Codex review of PR #388, round 2)
+# ---------------------------------------------------------------------------
+
+def _uninstall(repo, monkeypatch, fake, alert_paths):
+    recs = load_recommendations(repo / "content" / "recommendations")
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().delete([str(p) for p in alert_paths], object(),
+                                    recommendations=recs)
+    return {i.name: (i.status, i.message) for i in result.items}
+
+
+def test_uninstall_removes_unattached_manifest_recommendation(repo, monkeypatch):
+    """Two manifest recommendations, one attached: both go."""
+    p = _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a", K2: "b"})
+    items = _uninstall(repo, monkeypatch, fake, [p])
+    assert all(st == "ok" for st, _ in items.values()), items
+    assert K1 not in fake.recs and K2 not in fake.recs
+    assert items[f"recommendation {K2}"] == ("ok", "deleted")
+    assert all("force" not in q for m, q, _ in fake.calls if m == "DELETE")
+
+
+def test_uninstall_with_alert_already_gone_still_removes_recommendations(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    fake = FakeOps(recs={K1: "a", K2: "b"})
+    items = _uninstall(repo, monkeypatch, fake, [p])
+    assert items["[VCF CF] Probe Alert"][0] == "skipped"
+    assert K1 not in fake.recs and K2 not in fake.recs
+    assert items[f"recommendation {K1}"] == ("ok", "deleted")
+
+
+def test_uninstall_keeps_manifest_recommendation_used_elsewhere(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a", K2: "b"}, referenced={K2})
+    items = _uninstall(repo, monkeypatch, fake, [p])
+    assert K2 in fake.recs
+    st, msg = items[f"recommendation {K2}"]
+    assert st == "ok" and msg.startswith("kept") and "Other" in msg
+
+
+def test_uninstall_reports_already_absent_recommendation(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    fake = FakeOps(recs={K1: "a"})
+    items = _uninstall(repo, monkeypatch, fake, [p])
+    assert items[f"recommendation {K2}"] == ("ok", "already absent")
+    assert ("DELETE", f"/api/recommendations/{K2}", None) not in fake.calls
+
+
+def test_uninstall_survivor_is_a_failure(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    fake = FakeOps(recs={K1: "a", K2: "b"})
+    orig = fake._route
+
+    def sticky(method, path, kw):
+        if method == "DELETE" and path.startswith("/api/recommendations/"):
+            fake.calls.append((method, path, None))
+            return _Resp(204)
+        return orig(method, path, kw)
+    fake._route = sticky
+    items = _uninstall(repo, monkeypatch, fake, [p])
+    assert items[f"recommendation {K1}"][0] == "failed"

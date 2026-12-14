@@ -21,7 +21,7 @@ from vcfcf_packaging.handler import (
 
 from .client import VCFOpsAlertsClient, VCFOpsAlertsError
 from .loader import AlertDef, AlertValidationError, load_file, load_recommendations
-from .sync import delete_alert_and_recommendations, sync_alerts
+from .sync import delete_alert_and_recommendations, delete_recommendation, sync_alerts
 
 #: Where the path-only sync entry point reads recommendations from.
 DEFAULT_RECOMMENDATION_DIR = "content/recommendations"
@@ -115,7 +115,17 @@ class AlertsHandler(ContentHandler):
         bundle's, whose keys are the ones this delete may remove; None loads
         content/recommendations. ``force`` (skip the cross-bundle check) is
         never passed on to a recommendation delete.
+
+        With ``recommendations`` given (bundle uninstall), every key the
+        manifest lists is then removed too, whether or not an alert carried
+        it, because bundle sync installs every one of them: the delete
+        mirrors the install, and does not depend on finding the alerts.
+        Each is reported deleted, kept (still referenced) or already absent.
+        Without it, only keys attached to the deleted alerts are touched:
+        content/recommendations is every factory recommendation, not this
+        delete's own.
         """
+        sweep_manifest = recommendations is not None
         result = DeleteResult(content_type=self.content_type)
         if recommendations is None:
             try:
@@ -133,6 +143,7 @@ class AlertsHandler(ContentHandler):
             )
             return result
 
+        handled: set = set()
         for name in names:
             path = Path(name)
             if path.suffix in (".yaml", ".yml") and path.is_file():
@@ -155,11 +166,23 @@ class AlertsHandler(ContentHandler):
                     ItemResult(name=name, status="skipped", message="not found on instance"))
                 continue
             for e in delete_alert_and_recommendations(client, ad, owned):
+                if e.kind == "recommendation":
+                    handled.add(e.ident)
                 label = name if e.kind == "alert" else f"{name}: recommendation {e.ident}"
-                status = {"ok": "ok", "info": "ok"}.get(e.status, "failed")
-                result.items.append(ItemResult(name=label, status=status,
-                                               message=e.message or e.action))
+                result.items.append(_item(label, e))
+
+        if sweep_manifest:
+            for key in sorted(owned - handled):
+                e = delete_recommendation(client, key, check_absent=True)
+                result.items.append(_item(f"recommendation {key}", e))
         return result
+
+
+def _item(label: str, e) -> ItemResult:
+    """A delete event as an item: deleted, kept and already absent are ok
+    (the message says which); anything else failed."""
+    status = "ok" if e.status in ("ok", "info") else "failed"
+    return ItemResult(name=label, status=status, message=e.message or e.action)
 
 
 HANDLER = AlertsHandler()

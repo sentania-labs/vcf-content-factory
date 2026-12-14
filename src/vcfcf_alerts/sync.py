@@ -25,6 +25,7 @@ unforced; a 500 "is referenced by" means another alert still uses it.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -264,10 +265,44 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
     return events
 
 
+_REFERENCED_BY = re.compile(r"is referenced by Alert Definition\(s\)\s*\[\s*(.*?)\s*\]")
+
+
+def delete_recommendation(client, key: str, *, check_absent: bool = False) -> SyncEvent:
+    """Delete one factory recommendation, unforced, and say what happened.
+
+    action ``deleted`` (DELETE answered and the by-key GET now answers 404),
+    ``kept`` (500 "is referenced by": another alert still uses it, not an
+    error; the alerts it names are quoted) or ``absent`` (``check_absent``
+    and the by-key GET already answered 404 before the DELETE). Anything
+    else is ``failed``: a survivor after DELETE, or a status that is neither
+    200 nor 404 on the GET. Never ``force``: it leaves a dangling id in every
+    alert that uses the key.
+    """
+    try:
+        if check_absent and client.get_recommendation(key) is None:
+            return SyncEvent("info", "recommendation", key, "already absent",
+                             ident=key, action="absent")
+        outcome, text = client.delete_recommendation(key)
+        if outcome == "referenced":
+            m = _REFERENCED_BY.search(text or "")
+            who = f"referenced by {m.group(1)}" if m and m.group(1) else f"server: {text}"
+            return SyncEvent("info", "recommendation", key,
+                             f"kept: another alert still uses it ({who})",
+                             ident=key, action="kept")
+        if client.get_recommendation(key) is not None:
+            return SyncEvent("failed", "recommendation", key,
+                             "DELETE answered success but it is still on the instance",
+                             ident=key)
+    except VCFOpsAlertsError as exc:
+        return SyncEvent("failed", "recommendation", key, str(exc), ident=key)
+    return SyncEvent("ok", "recommendation", key, "", ident=key, action="deleted")
+
+
 def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) -> List[SyncEvent]:
     """Delete ``alert`` (an instance alert body with ``id`` and ``states``),
-    then each recommendation it had attached whose key is in ``owned_keys``
-    (the factory's), unforced, re-reading each to confirm it is gone.
+    then each recommendation it had attached (any state) whose key is in
+    ``owned_keys`` (the factory's), via :func:`delete_recommendation`.
     Recommendations the factory does not define are kept."""
     events: List[SyncEvent] = []
     name, aid = alert.get("name", "?"), alert["id"]
@@ -284,22 +319,7 @@ def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) 
                                     "kept: not a recommendation the factory defines",
                                     ident=key, action="kept"))
             continue
-        try:
-            outcome, text = client.delete_recommendation(key)
-            if outcome == "referenced":
-                events.append(SyncEvent("info", "recommendation", key,
-                                        f"kept: another alert still references it ({text})",
-                                        ident=key, action="kept"))
-                continue
-            if client.get_recommendation(key) is not None:
-                events.append(SyncEvent("failed", "recommendation", key,
-                                        "DELETE answered success but it is still on the instance",
-                                        ident=key))
-                continue
-        except VCFOpsAlertsError as exc:
-            events.append(SyncEvent("failed", "recommendation", key, str(exc), ident=key))
-            continue
-        events.append(SyncEvent("ok", "recommendation", key, "", ident=key, action="deleted"))
+        events.append(delete_recommendation(client, key))
     return events
 
 
