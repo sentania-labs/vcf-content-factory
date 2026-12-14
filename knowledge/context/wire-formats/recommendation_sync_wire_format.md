@@ -10,7 +10,9 @@ REST and content-zip sync paths were not measured; they are now.
 and devel `devel` (VCF Operations 9.0.2, build 25431135), 2026-12-14, with
 throwaway `[VCF CF] PROBE 346 ...` objects, all deleted and re-listed gone.
 **Not measured on 9.1.1:** `devel_9_1` answered 503 Service Unavailable on
-every call (auth and the unauthenticated node status) throughout the session.
+every call (auth and the unauthenticated node status) throughout the session,
+and again at the follow-up (`/api/versions/current` and
+`/api/deployment/node/status` both 503, 2026-12-14 16:26 CST).
 Every behaviour below was identical on 8.18.7 and 9.0.2, including the error
 texts; 9.1.1 is expected to match but that is inferred.
 
@@ -184,6 +186,25 @@ Measured, 8.18.7 and 9.0.2:
   `imported == total`.**
 - **Re-import updates in place**, same key, new text; recommendations not in
   the zip are untouched; attachments on every alert are kept.
+- **Re-import counters: `imported` counts every recommendation written, changed
+  or not; `skipped` stays 0** (follow-up 2026-12-14, 8.18.7 and 9.0.2,
+  identical on both). One zip with two `df` probe recommendations, then:
+
+  | Import | Zip | `state` | `total` | `imported` | `skipped` | `failed` | top `state` / `errorCode` | messages |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 | new, both keys absent | FINISHED | 2 | 2 | 0 | 0 | FINISHED / NONE | none |
+  | 2 | byte-identical to 1 | FINISHED | 2 | 2 | 0 | 0 | FINISHED / NONE | none |
+  | 3 | byte-identical to 1 | FINISHED | 2 | 2 | 0 | 0 | FINISHED / NONE | none |
+  | 4 | one text changed, one unchanged | FINISHED | 2 | 2 | 0 | 0 | FINISHED / NONE | none |
+  | 5 | byte-identical to 4 | FINISHED | 2 | 2 | 0 | 0 | FINISHED / NONE | none |
+
+  The changed text was stored after import 4 (read back by `GET`). So
+  `state == FINISHED and imported == total` holds on every successful sync,
+  first or repeat, and is the right acceptance test; it cannot tell "changed"
+  from "unchanged" (as for other content types, `vcfops-api` skill gotcha 7).
+  The failing case reads `state FAILED, imported 0, failed 0` (bare key,
+  above). All imports used `force=true`; `force=false` was not measured for
+  recommendations.
 - **A deleted key can be re-created at once** by re-import (9.0.2; no
   tombstone block like the symptom one in `alert_fidelity_wire_format.md`
   was seen, immediately after delete).
@@ -222,6 +243,38 @@ Cluster" and `AlertDefinition-bc860829-...` for "[VCF CF] VM CPU Utilization
 Alert", neither with recommendations attached), so switching alerts to the zip
 path would double every one of them, and the symptoms would face the same id
 split. Keep alerts and symptoms on REST.
+
+## Presence check: `GET /api/recommendations/{id}` vs the list (follow-up 2026-12-14)
+
+The spec documents only 200 for `GET /api/recommendations/{id}`. Measured on
+8.18.7 and 9.0.2 (identical, except that the 8.18.7 error body has no `"type"`
+key):
+
+| Key | `GET /api/recommendations/{key}` | `GET /api/recommendations?id={key}` |
+|---|---|---|
+| `df` key created by zip | 200 `{"id":"<key>","description":"..."}` | 200 `{"recommendations":[{"id":"<key>","description":"..."}]}` |
+| `ud` key assigned by REST `POST` | 200, same shape | 200, the one entry |
+| never existed (`Recommendation-df-VMWARE-..._never`) | 404 `{"type":"Error","message":"No such Recommendation - <key>.","httpStatusCode":404,"apiErrorCode":404}` | 200 `{"recommendations":[]}` |
+| deleted (unforced `DELETE` 204) just before | 404, same message | 200 `{"recommendations":[]}` |
+| bare (`probe346c902bare`) | 404, same message | 200 `{"recommendations":[]}` |
+
+List form details:
+
+- The parameter is **`id`** (the only id parameter in `operations-api.json`;
+  type array). Repeat it for several keys:
+  `?id=<present>&id=<missing>` returned only the present entry.
+- A comma-joined value (`?id=<k1>,<k2>`) returned `[]` even with both present:
+  it is read as one id. Do not join.
+- **An unrecognised parameter name is ignored and returns every
+  recommendation** (`?recommendationId=<missing>`: 200 with 811 entries on
+  8.18.7, 1,120 on 9.0.2). A typo in the name makes a missing key look
+  present unless the caller matches ids in the result.
+
+**Use `GET /api/recommendations/{key}`: 200 means present, 404 means absent,
+anything else is an error to report.** It has no failure mode that looks like
+presence. If a batch read is wanted, `GET /api/recommendations` with repeated
+`id=` parameters works, but the caller must look for each key's exact `id` in
+the returned list, never test for a non-empty list.
 
 ## 4. Update and delete
 
@@ -273,10 +326,9 @@ path (inferred for the pak path, which was not re-measured here).
    before sending (content import fails the whole file on one). Check the
    `RECOMMENDATION_DEFINITIONS` summary: `state == FINISHED` and
    `imported == total`, else fail naming the file.
-2. **Verify each key**; report per recommendation. Do not compare the
-   description. (The by-key `GET /api/recommendations/{key}` was not
-   measured, for a present or a missing key, and the spec documents only
-   200; the list form `GET /api/recommendations?id=...` is the one to use.)
+2. **Verify each key** with `GET /api/recommendations/{key}` (200 present,
+   404 absent; §Presence check); report per recommendation. Do not compare
+   the description.
 3. **Alerts by REST as today**, adding to the state
    `"recommendationPriorityMap": {<key>: <priority>, ...}` on both `POST` and
    `PUT`, priorities from the YAML (must start at 1 and be continuous). An
@@ -311,20 +363,23 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   inline `{description: ...}` form (per alert).
 - **Import check:** top-level FINISHED, every RECOMMENDATION_DEFINITIONS
   summary FINISHED with `failed == 0` and `imported + skipped == total ==
-  sent`. `skipped > 0` is a WARN, not an error: what the importer reports
-  for a re-import of unchanged text is not measured. Presence is decided by
-  reading the keys back with `GET /api/recommendations?id=...` (the list
-  form; the by-key GET is unmeasured), not by the counters.
+  sent`. `skipped` was never observed (the re-import counters above), but is
+  accepted as a WARN rather than an error, since 9.1.1 and `force=false` are
+  unmeasured. Presence is decided by reading each key back with
+  `GET /api/recommendations/{key}` (§Presence check: 200 present, 404
+  absent, any other status reported as an error naming it), not by the
+  counters.
 - **Collision guard:** before importing, one `GET /api/alertdefinitions`
-  pass; a key already attached to an alert the factory does not define
+  list pass (every alert, matched by exact key in each alert's map); a key already attached to an alert the factory does not define
   (name not factory-prefixed and not among the alerts being synced) is
   refused, because a `force=true` import would rewrite that recommendation.
   This stands in for the stock-id guard, whose baseline has no
   recommendation ids (follow-up: add them).
 - **Delete** (`vcfcf_alerts delete`, and bundle uninstall through the alerts
   handler): alert, then each attached key that a factory recommendation file
-  (or the bundle's manifest) defines, unforced, each re-listed to confirm it
-  is gone; other keys are kept and named.
+  (or the bundle's manifest) defines, unforced, each re-read by key to
+  confirm a 404; other keys are kept and named. A non-404 answer on that
+  re-read is reported as an error, not taken as "gone".
 - The distribution installer (`templates/install.py`) is unchanged: its
   alerts still carry no map, and its PUT still detaches.
 
@@ -335,3 +390,7 @@ On each of 8.18.7 and 9.0.2: `[VCF CF] PROBE 346 ...` recommendations (REST
 re-list of alerts, symptoms and recommendations whose name, description or id
 carries `PROBE 346` / `PROBE_346` / `probe346`: empty on both. Nothing created
 on 9.1.1.
+
+Follow-up (counters and presence check), on each of 8.18.7 and 9.0.2: three
+zip `df` recommendations (one deleted mid-test) and one REST `ud`
+recommendation; all deleted (204), same re-list empty on both.
