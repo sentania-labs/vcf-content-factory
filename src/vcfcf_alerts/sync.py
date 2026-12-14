@@ -31,7 +31,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 from vcfcf_core.alerts.recommendation_import import (
     content_import_key_problem,
     priority_map_mismatch,
-    readback_priority_map,
+    attached_recommendation_keys,
     recommendation_import_problems,
     recommendation_import_skipped,
 )
@@ -155,7 +155,8 @@ def _foreign_attachments(client, keys: Set[str], factory_alert_names: Set[str]):
         name = ad.get("name") or ""
         if is_factory_name(name) or name in factory_alert_names:
             continue
-        for key in readback_priority_map(ad):
+        # Every state: a later severity's map counts as much as the first.
+        for key in attached_recommendation_keys(ad):
             if key in keys:
                 out.setdefault(key, []).append(name or ad.get("id", "?"))
     return out
@@ -239,7 +240,9 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
             f"recommendations: {n} attached" if n else "recommendations: none",
             ident=aid or "", action=action))
         if existing:
-            for key in sorted(set(readback_priority_map(existing)) - set(want)):
+            # The PUT replaces every state with the one sent, so a key in any
+            # earlier state that is not in the YAML is detached.
+            for key in sorted(attached_recommendation_keys(existing) - set(want)):
                 events.append(SyncEvent(
                     "warn", "detach", a.name,
                     "was attached on the instance and is not named in the YAML",
@@ -268,7 +271,7 @@ def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) 
     Recommendations the factory does not define are kept."""
     events: List[SyncEvent] = []
     name, aid = alert.get("name", "?"), alert["id"]
-    attached = sorted(readback_priority_map(alert))
+    attached = sorted(attached_recommendation_keys(alert))  # all states
     try:
         client.delete_alert(aid)
     except VCFOpsAlertsError as exc:

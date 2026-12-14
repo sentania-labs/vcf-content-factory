@@ -786,3 +786,81 @@ def test_n2_failed_import_with_key_attached_leaves_attachment(repo, monkeypatch,
     assert rc == 1
     assert fake.sent("PUT", "/api/alertdefinitions") == []
     assert fake.alerts[ALERT_ID]["states"][0]["recommendationPriorityMap"] == {K1: 1}
+
+
+# ---------------------------------------------------------------------------
+# Every state, not states[0] (Codex review of PR #388)
+# ---------------------------------------------------------------------------
+
+def test_factory_alerts_write_one_state(repo):
+    """The read-back's single-state rule rests on this."""
+    p = _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    recs = load_recommendations(repo / "content" / "recommendations")
+    wire = load_file(p).to_wire({SYM: SYM_ID}, {r.name: r for r in recs})
+    assert len(wire["states"]) == 1
+
+
+def test_w3_key_in_second_state_of_foreign_alert_is_refused(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    stock = {"id": "AlertDefinition-stock-2", "name": "Host CPU stock alert",
+             "states": [{"severity": "WARNING"},
+                        {"severity": "CRITICAL", "recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[stock], recs={K1: "stock text"})
+    rc = _run_sync(monkeypatch, fake)
+    err = capsys.readouterr().err
+    assert rc == 1 and "Host CPU stock alert" in err and "would rewrite" in err
+    assert fake.imported_zip is None
+    assert fake.recs[K1] == "stock text"
+    assert fake.sent("POST", "/api/alertdefinitions") == []
+
+
+def test_readback_with_two_states_is_a_mismatch(repo, monkeypatch, capsys):
+    """A first state that matches must not hide a second state."""
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+
+    def add_state(a):
+        a = json.loads(json.dumps(a))
+        a["states"].append({"severity": "CRITICAL", "recommendationPriorityMap": {K2: 1}})
+        return a
+    fake = FakeOps(readback_override=add_state)
+    rc = _run_sync(monkeypatch, fake)
+    err = capsys.readouterr().err
+    assert rc == 1 and "2 states" in err
+
+
+def test_detach_reports_keys_from_every_prior_state(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc())
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"severity": "WARNING"},
+                           {"severity": "CRITICAL", "recommendationPriorityMap": {UI_KEY: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={UI_KEY: "ui"})
+    rc = _run_sync(monkeypatch, fake)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert f"detached  {UI_KEY}  from [VCF CF] Probe Alert" in out
+
+
+def test_delete_removes_recommendation_attached_only_in_later_state(repo, monkeypatch, capsys):
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"severity": "WARNING", "recommendationPriorityMap": {K1: 1}},
+                           {"severity": "CRITICAL", "recommendationPriorityMap": {K2: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a", K2: "b"})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert"])
+    assert rc == 0, capsys.readouterr().err
+    assert K1 not in fake.recs and K2 not in fake.recs
+
+
+def test_bundle_uninstall_removes_recommendation_in_later_state(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    recs = load_recommendations(repo / "content" / "recommendations")
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"severity": "WARNING"},
+                           {"severity": "CRITICAL", "recommendationPriorityMap": {K2: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K2: "b"})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().delete([str(p)], object(), recommendations=recs)
+    assert all(i.status == "ok" for i in result.items), result.items
+    assert K2 not in fake.recs

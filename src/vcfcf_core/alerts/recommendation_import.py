@@ -16,15 +16,16 @@ recommendation_sync_wire_format.md``):
   zip builder refuses such a key, and the result check reads each summary's
   ``state`` and requires ``imported + skipped == total`` with no failures;
   presence is then read back per key.
-- An alert's attachment is ``states[0].recommendationPriorityMap``; the key
-  is absent on read-back when nothing is attached.
+- An alert's attachment is ``states[].recommendationPriorityMap``, one map
+  per state (the schema allows one state per severity; the factory writes
+  one); the key is absent on read-back when nothing is attached.
 """
 from __future__ import annotations
 
 import io
 import json
 import zipfile
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set
 
 from vcfcf_core.alerts.render import render_alert_content_xml
 from vcfcf_core.content_ids import (
@@ -167,25 +168,45 @@ def _summaries(result) -> list:
             if isinstance(s, dict) and s.get("contentType") == RECOMMENDATION_CONTENT_TYPE]
 
 
-def readback_priority_map(alert: dict) -> Dict[str, int]:
-    """``states[0].recommendationPriorityMap`` of a ``GET
-    /api/alertdefinitions/{id}`` body (or a list item); ``{}`` when the key
-    is absent, which is how the server shows "nothing attached"."""
-    states = (alert or {}).get("states") or []
-    if not states or not isinstance(states[0], dict):
+def _state_map(state) -> Dict[str, int]:
+    """One state's ``recommendationPriorityMap``; ``{}`` when the key is
+    absent, which is how the server shows "nothing attached"."""
+    if not isinstance(state, dict):
         return {}
-    got = states[0].get("recommendationPriorityMap") or {}
+    got = state.get("recommendationPriorityMap") or {}
     return dict(got) if isinstance(got, dict) else {}
+
+
+def attached_recommendation_keys(alert: dict) -> Set[str]:
+    """Every recommendation key attached to ``alert`` (a ``GET
+    /api/alertdefinitions/{id}`` body or a list item), across **all** its
+    states. The alert-definition schema allows one state per severity, each
+    with its own ``recommendationPriorityMap``; reading only the first would
+    miss a key attached in a later one."""
+    keys: Set[str] = set()
+    states = (alert or {}).get("states") or []
+    if isinstance(states, list):
+        for state in states:
+            keys.update(_state_map(state))
+    return keys
 
 
 def priority_map_mismatch(sent: Optional[Dict[str, int]], alert: dict) -> Optional[str]:
     """Why the read-back ``alert`` does not carry exactly the ``sent`` map,
-    or None. ``sent`` None or ``{}`` expects nothing attached."""
+    or None. ``sent`` None or ``{}`` expects nothing attached.
+
+    The factory writes exactly one state (``AlertDef.to_wire``), so the
+    read-back must have exactly one: a different count is a mismatch named
+    as such, never compared against the first state alone."""
     want = dict(sent or {})
     states = (alert or {}).get("states")
     if not isinstance(states, list) or not states:
         return "the read-back alert has no states, so its recommendations cannot be checked"
-    got = readback_priority_map(alert)
+    if len(states) != 1:
+        maps = [_state_map(st) for st in states]
+        return (f"the read-back alert has {len(states)} states, the factory writes one; "
+                f"per-state recommendationPriorityMap {maps}, sent {want}")
+    got = _state_map(states[0])
     if got == want:
         return None
     missing = sorted(k for k in want if k not in got)

@@ -380,6 +380,11 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   (or the bundle's manifest) defines, unforced, each re-read by key to
   confirm a 404; other keys are kept and named. A non-404 answer on that
   re-read is reported as an error, not taken as "gone".
+- **Every state.** The alert-definition schema allows one state per
+  severity, each with its own `recommendationPriorityMap`. The collision
+  guard, the `detached` report and delete read the keys of all states; the
+  read-back requires exactly one state (the factory writes one) and reports
+  any other count as a mismatch.
 - The distribution installer (`templates/install.py`) is unchanged: its
   alerts still carry no map, and its PUT still detaches.
 
