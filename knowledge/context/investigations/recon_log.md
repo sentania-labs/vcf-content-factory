@@ -5177,3 +5177,25 @@ Method and posture: no content, policy, or config writes. Reads were GETs (statk
 5. Cross-metric colouring is possible on Heatmap (colour by A, size by B; stock precedent exists). It is not possible on list-view columns or Scoreboard entries (own bounds only).
 
 Where the detail went (the references above to sections B and D3 are to the recon report, which was a session reply and is not in the repo): the keys, stock ids, bounds and lab shape that the authored content relies on are reproduced in `knowledge/designs/dashboards/cpu-allocation-vs-contention.md` and `knowledge/designs/dashboards/allocation-capacity-by-cluster.md`; the allocation-model keys and their live values are in `knowledge/context/api-surface/policy_capacity_allocation_model.md`. B = existing factory content (the v2 dashboard's cluster list carries `cpu|vcpus_to_cores_allocation_ratio` beside `cpu|capacity_contentionPct`). D3 = the cluster properties `System Properties|cpu|alloc|overcommitRatioSetting`, `System Properties|mem|alloc|overcommitRatioSetting`, `System Properties|diskspace|alloc|overcommitRatioSetting` (-1.0 when unset). The recon's working files were session scratch and were not kept.
+
+## 2026-12-08: VMSP (VCF Management Services) stock coverage for issue #381 (read-only, ops-recon)
+
+Intent: what the stock `VMSP` adapter kind already models, collects and alerts on, so a companion pack and supplemental alerts can be scoped (Kyverno OOM loop, Patroni replica not streaming, Argo workflow queue, VMSP agent OOM).
+
+Method: GETs only (`/api/versions/current`, `/api/solutions`, `/api/adapters`, `/api/adapterkinds/VMSP[/resourcekinds/*/statkeys]`, `/api/resources`, `/statkeys`, `/stats/latest`, `/stats`, `/properties`, `/relationships`, `/api/alertdefinitions`, `/api/symptomdefinitions`, `/api/alerts`, `/api/policies[/export]`, `/internal/viewdefinitions`). No writes.
+
+Findings (prod only; devel 9.0.2.0 and devel_8_18 8.18.7 have no VMSP kind, devel_9_1 Suite API returned 503):
+1. Prod is 9.1.2.0 build 25946717; VMSP pak 9.1.2.0.25946727; 2 adapter instances (services-runtime 51dc75c7..., automation-runtime 81a94dd1...), credential kind `VSP_IS_CRED` (fields CLIENT_ID, CLIENT_SECRET, IDP_SERVICE_KEY).
+2. 185 resources across 44 of 70 kinds; no namespace field anywhere (identifiers are clusterIdentifier + component UUIDs; properties summary|nodeName, summary|serviceType, summary|clusterType). No Kyverno, Argo, Patroni member, vmsp-agent or vmsp-operator resource. `vmsp-operator`, `etcd`, `prometheus` appear only as vmsp-platform-volume (PVC) names.
+3. Pod kinds carry `summary|Status` (0/1, capital S in data; describe says `summary|status`), `memory|utilizationVsLimits`, `memory|limits`, no restart/OOM/termination key. `pgdatabase` (CR level) carries `instances|available`/`instances|configured` only on `vidb-postgres-instance` with data; none on vcf-fleet-lcm-db. No replica role/lag/timeline key. Node ready is string `status|kubelet_not_ready` (Yes/No) on vmsp-platform-node.
+4. Stock VMSP alerts: 23 definitions, 30 symptoms; none on summary|Status, instances|*, componentBackupFailed or status|kubelet_not_ready. Backup alert is on `backup|componentBackupSucceeded EQ 0` on kind `vsp` only and has fired 11 times.
+5. At recon time the services-runtime collection was failing ("Error occurred while collecting inventory resources"); latest samples about 40 min old; stock alerts "Objects are not receiving data from adapter instance" active.
+6. Default Policy export contains no VMSP settings (defaults apply); describe `defaultMonitored=true` for all keys of interest. Daily history on the cluster resource back to 2026-05-30.
+
+Full detail was delivered in the session reply; raw dumps were in the session scratchpad only.
+
+## 2026-12-10: VMSP collection status re-check, prod (read-only, ops-recon)
+
+State changed from 2026-12-08 (times America/Chicago, checked 18:32 CST).
+- automation-runtime (81a94dd1...): recovered. Pod/node samples (`summary|Status`, `status|status_15min`) resumed 2026-12-10 09:11:48 after a gap from 2026-12-08 10:53:10; steady 5-min cadence since (about 09:36), newest 18:31:55. Adapter message empty, 33/33 resources DATA_RECEIVING. "Objects are not receiving data" alert 4a529d21 (started 12-08 11:15:56) cancelled 12-10 09:16:44; none ACTIVE.
+- services-runtime (51dc75c7...): still failing. `lastCollected` 2026-12-09 21:55:40, last app samples 21:55:39 to 21:55:47 (about 20.6 h stale; heartbeat is current, adapter message empty). Before that, collection was intermittent from 12-07 with 10-15 min gaps. 2 DATA_RECEIVING, 44 NO_DATA_RECEIVING, 58 NONE, 3 NOT_EXISTING of 107. "Adapter instance is not receiving data" (CRITICAL) ACTIVE since 12-04 11:56:51; the two 12-08 "Objects are not receiving data" alerts were cancelled (12-08 10:55:22, 11:53:25) and none is ACTIVE.
