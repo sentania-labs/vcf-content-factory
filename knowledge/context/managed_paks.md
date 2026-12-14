@@ -117,7 +117,79 @@ it is not a published pak.
 - **Owner:** sentania-labs. Public repo.
 - **Notes:** Synology DiskStation.
 
-### vsanperf
+### vcommunity-java
+
+- **Remote:** https://github.com/sentania-labs/vcf-content-factory-sdk-vcommunity-java
+- **Target:** `content/sdk-adapters/vcommunity-java/`
+- **adapter_kind:** vcfcf_vcommunity
+- **Owner:** sentania-labs. Public repo (public since 2026-11-16; MIT, with the
+  upstream authors credited in its NOTICE).
+- **Notes:** Java port of the upstream vCommunity pack 0.8.1: the same
+  `vCommunity|` metric and property keys on the same vSphere objects, its own
+  content libraries, library items and VM templates, the derived KPIs and
+  periodic cluster check, guest and Windows event collection (off by default,
+  not yet proven on a real guest), and the pack's dashboards, views, reports,
+  super metrics, symptoms and alerts converted with `import-local` under ids
+  minted in the pak's own namespace. A new effort begun 2026-11-12, not the
+  ports retired in October (below), whose adapter kind it reuses. Dev build
+  0.0.0.20; installed fresh on 8.18.7, 9.0.2 and 9.1.1 and compared key by key
+  with the Python pack. Moving from the Python pack is uninstall, then install
+  fresh. To be released as the 3.0.x line; no release tag yet. Design and
+  reviews live in the pak repo under `docs/`.
+
+## Third-party Python Integration SDK paks (forks, contribute upstream)
+
+Registered 2026-10-13 on Scott's instruction ("I would like to fork these so we
+can better manage updates to them as opposed to straight cloning"). These are
+not factory SDK adapters: they are Python Integration SDK packs by other
+authors, forked into `sentania-labs` so tune-up pull requests can be prepared
+on a branch and sent upstream. They stay Python. The clone target reuses
+`content/sdk-adapters/` only so the bootstrap script manages them; build-sdk,
+validate-sdk and pak-compare do not apply. Keep `main` tracking upstream (add
+an `upstream` remote and fast-forward from it); do work on branches.
+
+No fork is registered at present; the three that were (vsanhostmetrics,
+cluster-perf-risk and the Python vCommunity fork) were retired from the
+registry on 2026-12-14 and their entries are kept under Retired paks. The
+section stays, and so do the `python-mp-author` and `python-mp-reviewer`
+agents: helping a pack author with their Python pack is something the factory
+does. To take one on, fork the pack into your own org, clone target
+`content/sdk-adapters/<fork>/`, and add a level-3 entry here with the same
+Remote and Target lines as a Java pak plus an Upstream line (the author's
+repo), a Release branch line, a Type line and a Status line. The retired
+entries below show the form. `knowledge/context/python_integration_sdk.md`
+is the playbook and review checklist; its worked examples come from those
+three forks.
+
+## Retired paks
+
+Kept for the record. The bootstrap script and the Python registry reader
+(`src/vcfcf_packaging/managed_paks.py`) both stop reading at this heading
+(exact text `## Retired paks`, level 2, parsed by both), so nothing below is
+cloned, refreshed, reported or published. The one reader that does look
+below it is the defect gate's name check (`registered_pak_names()`, issue
+#219): it recognises every `Target:` name in every section, forks and retired
+paks included, so a defect naming one is attributed to it. Local clones under
+`content/sdk-adapters/` may remain; they are gitignored, and
+`scripts/path_reference_audit.sh` still counts their paths as known roots on
+purpose, because older docs cite them. Retiring a pak is the orchestrator's edit on the owner's decision, and
+the entry records the decision and its date.
+
+### vsanperf, vsanhostmetrics, cluster-perf-risk, vcommunity fork (retired 2026-12-14)
+
+Retired from the registry 2026-12-14 by owner decision: the factory no longer
+tracks these. vsanperf, vsanhostmetrics and cluster-perf-risk were favours to
+their authors, not factory products; the Python vCommunity fork is superseded
+by vcommunity-java, registered above. Nothing was archived or deleted: all
+four GitHub repos stand as they were, and so do the open upstream pull
+requests (nickfirefoot/vsanhostmetrics#2, gillaspy/cluster-perf-risk#13,
+vmbro/VCF-Operations-vCommunity#100). Bootstrap no longer clones or
+refreshes them and the session report no longer mentions them. A local clone
+under `content/sdk-adapters/` may remain; it is gitignored and nothing reads
+it. The entries are kept as written on the day they were retired, so their
+"open" and "next" notes are history, not a work list.
+
+#### vsanperf
 
 - **Remote:** https://github.com/sentania-labs/vcf-content-factory-sdk-vsanperf
 - **Target:** `content/sdk-adapters/vsanperf/`
@@ -217,38 +289,7 @@ it is not a published pak.
   Connection shadows a logging.properties DEBUG). Closed 2026-11-07: #310
   (#321), #311/#315 (#319), #313 (#323, buildkit 1.0.25).
 
-### vcommunity-java
-
-- **Remote:** https://github.com/sentania-labs/vcf-content-factory-sdk-vcommunity-java
-- **Target:** `content/sdk-adapters/vcommunity-java/`
-- **adapter_kind:** vcfcf_vcommunity
-- **Owner:** sentania-labs. Public repo (public since 2026-11-16; MIT, with the
-  upstream authors credited in its NOTICE).
-- **Notes:** Java port of the upstream vCommunity pack 0.8.1: the same
-  `vCommunity|` metric and property keys on the same vSphere objects, its own
-  content libraries, library items and VM templates, the derived KPIs and
-  periodic cluster check, guest and Windows event collection (off by default,
-  not yet proven on a real guest), and the pack's dashboards, views, reports,
-  super metrics, symptoms and alerts converted with `import-local` under ids
-  minted in the pak's own namespace. A new effort begun 2026-11-12, not the
-  ports retired in October (below), whose adapter kind it reuses. Dev build
-  0.0.0.20; installed fresh on 8.18.7, 9.0.2 and 9.1.1 and compared key by key
-  with the Python pack. Moving from the Python pack is uninstall, then install
-  fresh. To be released as the 3.0.x line; no release tag yet. Design and
-  reviews live in the pak repo under `docs/`.
-
-## Third-party Python Integration SDK paks (forks, contribute upstream)
-
-Registered 2026-10-13 on Scott's instruction ("I would like to fork these so we
-can better manage updates to them as opposed to straight cloning"). These are
-not factory SDK adapters: they are Python Integration SDK packs by other
-authors, forked into `sentania-labs` so tune-up pull requests can be prepared
-on a branch and sent upstream. They stay Python. The clone target reuses
-`content/sdk-adapters/` only so the bootstrap script manages them; build-sdk,
-validate-sdk and pak-compare do not apply. Keep `main` tracking upstream (add
-an `upstream` remote and fast-forward from it); do work on branches.
-
-### vsanhostmetrics (fork of nickfirefoot/vsanhostmetrics)
+#### vsanhostmetrics (fork of nickfirefoot/vsanhostmetrics)
 
 - **Remote:** https://github.com/sentania-labs/vsanhostmetrics
 - **Target:** `content/sdk-adapters/vsanhostmetrics/`
@@ -284,7 +325,7 @@ an `upstream` remote and fast-forward from it); do work on branches.
   API map `api-maps/vsan-performance-service.md`, live footprint, collector
   sizing and stitch test alongside. The Python fork keeps shipping meanwhile.
 
-### cluster-perf-risk (fork of gillaspy/cluster-perf-risk)
+#### cluster-perf-risk (fork of gillaspy/cluster-perf-risk)
 
 - **Remote:** https://github.com/sentania-labs/cluster-perf-risk
 - **Target:** `content/sdk-adapters/cluster-perf-risk/`
@@ -308,7 +349,7 @@ an `upstream` remote and fast-forward from it); do work on branches.
   calls per cycle, 0 ERROR). Upstream PR gillaspy/cluster-perf-risk#13 opened
   2026-10-29 on Scott's go.
 
-### vcommunity (fork of vmbro/VCF-Operations-vCommunity)
+#### vcommunity (fork of vmbro/VCF-Operations-vCommunity)
 
 - **Remote:** https://github.com/sentania-labs/VCF-Operations-vCommunity
 - **Target:** `content/sdk-adapters/vcommunity/`
@@ -334,20 +375,6 @@ an `upstream` remote and fast-forward from it); do work on branches.
   does not compare an existing clone's origin with the registered Remote
   and would report the wrong repo as current. The defect gate's name check
   cannot tell the two `vcommunity` entries apart either.
-
-## Retired paks
-
-Kept for the record. The bootstrap script and the Python registry reader
-(`src/vcfcf_packaging/managed_paks.py`) both stop reading at this heading
-(exact text `## Retired paks`, level 2, parsed by both), so nothing below is
-cloned, refreshed, reported or published. The one reader that does look
-below it is the defect gate's name check (`registered_pak_names()`, issue
-#219): it recognises every `Target:` name in every section, forks and retired
-paks included, so a defect naming one is attributed to it. Local clones under
-`content/sdk-adapters/` may remain; they are gitignored, and
-`scripts/path_reference_audit.sh` still counts their paths as known roots on
-purpose, because older docs cite them. Retiring a pak is the orchestrator's edit on the owner's decision, and
-the entry records the decision and its date.
 
 ### vcommunity, vcommunity-vsphere, vcommunity-os (retired 2026-10-15)
 
