@@ -17,6 +17,28 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2026-12-14-1  install.py / install.ps1: a dashboard uninstall re-lists after
+                the UI delete (which answers HTTP 200 whether or not it
+                deleted anything) and reports each dashboard deleted, still
+                listed (with the listed owner as the likely cause) or not
+                verified; any but deleted fails the run (exit 2), and the
+                remedy is to delete it in the UI as its owner. A name
+                matching several dashboards deletes none of them and lists
+                each copy's id and owner; a dashboard list that is not a
+                list stops the run (exit 1) in both installers; the
+                already-absent class is keyed on its "<Type> not found: "
+                prefix (issue #378). The attention trailer heading reads
+                "nothing failed, but these need a look". Report feature floors at install time
+                (issue #369): bundle.json's reports entry carries each
+                report's floored features (CoverPage font_color) and the
+                measured floor (assembly._build_reports_entry, from
+                REPORT_FEATURE_MEASURED); both installers read the instance
+                version and, as live sync does, leave the element out where
+                the report sets feature_fallback omit (FEATURE OMITTED line,
+                attention trailer), refuse before any import on a build
+                measured to refuse it, and warn and import on an unmeasured
+                or unreadable one. Every dist zip built before this is
+                stale: rebuild every bundles/ manifest (content-packager)
   2026-11-13-1  install.py / install.ps1: on a FINISHED import, a DASHBOARDS
                 summary whose imported + skipped + failed is below total is
                 an ERROR (exit 2) and the run ends on "DASHBOARDS were not
@@ -70,4 +92,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2026-11-13-1"
+CURRENT_TEMPLATE_VERSION = "2026-12-14-1"
