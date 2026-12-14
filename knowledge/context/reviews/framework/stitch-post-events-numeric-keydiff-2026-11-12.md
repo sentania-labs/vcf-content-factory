@@ -2,7 +2,7 @@
 
 - **Branch:** `tooling/stitcher-post-events-numeric` (5 commits on merge base `3a4eadf5`; tip `8edfc515`)
 - **Diff:** `git diff origin/main...HEAD`, 18 files, +3067 / -47
-- **Driver:** vCommunity Java port design, toolset gaps T1 to T5 (`knowledge/designs/managementpacks/vcommunity-java-port-design.md`, untracked in the main checkout, see B2)
+- **Driver:** vCommunity Java port design, toolset gaps T1 to T5 (`knowledge/designs/managementpacks/vcommunity-java-port-design.md`, untracked in the main checkout at review time; now `docs/design/vcommunity-java-port-design.md` in the pak repo, see B2)
 - **Reviewer:** `framework-reviewer`, 2026-11-12. One round (CLAUDE.md delegation step 9).
 
 ## Verdict
@@ -92,6 +92,15 @@ resolve any of these citations.
 commit the design file, and `vcommunity-java-port-2026-11.md` if it is
 referenced, in this PR or merge them first. The other option is to restate
 E3, E4 and G5 inline wherever they are cited.
+
+**Resolved (note added 2026-12-14):** the design was never committed to
+the factory, and the citations listed above no longer name it. The
+maintained copy lives in the pak's own repo,
+`sentania-labs/vcf-content-factory-sdk-vcommunity-java`, under
+`docs/design/` (`vcommunity-java-port-design.md`, `intent.md`,
+`vcommunity-e1-collection-map.md`, `vcommunity-e1-key-map.tsv`); the
+factory clones it to `content/sdk-adapters/vcommunity-java/` per
+`knowledge/context/managed_paks.md`. Cite that copy.
 
 ### B3. `keydiff` exits 0 ("nothing differs") when nothing was compared
 
