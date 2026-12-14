@@ -1979,6 +1979,18 @@ variable or file reaches it, and tests pin the three tables to each other
 and to PROVENANCE.md (`tests/managementpacks/test_sdk_known_jars.py`,
 `test_sdk_jar_names.py`).
 
+**SDK classes in a project `lib/` jar (issue #350).** Every
+`<project>/lib/*.jar` joins the primary compile classpath, every compat
+leg's classpath and the pak, so an SDK jar dropped there (renamed or not)
+went around the rule above. `sdk_builder._check_project_lib_jars` reads
+each such jar's entries: one carrying a class under
+`com/integrien/alive/common/adapter3/`, or one that cannot be read as a
+zip, is refused in a release run (`SdkJarRejected`; a validate-sdk error)
+and gets one boxed warning in a hand build, which goes on. It runs in
+build-sdk beside the known-jar check and in validate-sdk whether or not an
+SDK jar is present. A vendor jar with no class under that prefix is not
+affected. Tests: `tests/managementpacks/test_sdk_lib_sdk_classes.py`.
+
 ### Adding an SDK jar (a new platform build or line) is a buildkit release
 
 1. Identify the jar: the platform version and build it comes from (the
