@@ -8,9 +8,13 @@ pack author agent and a reviewer can work without rereading the SDK source.
 
 **Status in the factory.** Python packs are a secondary vehicle. The factory's
 own Tier 2 path is Java (`tier2_architecture.md`). We meet Python packs as
-third-party forks we contribute to (`managed_paks.md`, third-party section):
+third-party forks we contribute to (`managed_paks.md`, third-party section).
+The worked examples here come from two such forks, vsanhostmetrics and
+cluster-perf-risk. Both were retired from the registry on 2026-12-14, so
 `content/sdk-adapters/vsanhostmetrics/` and
-`content/sdk-adapters/cluster-perf-risk/` are the worked examples here.
+`content/sdk-adapters/cluster-perf-risk/` are present only in a checkout that
+cloned them before then; the forks themselves are public at
+`sentania-labs/vsanhostmetrics` and `sentania-labs/cluster-perf-risk`.
 
 **Sources and citation prefixes.**
 
