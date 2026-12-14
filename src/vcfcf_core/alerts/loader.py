@@ -224,6 +224,10 @@ class AlertDef:
     # disableInBasePolicy="true" (content-import XML only).
     id: Optional[str] = None
     disable_in_base_policy: bool = False
+    # Legacy inline ``recommendations: [{description: ...}]`` entries: no
+    # install path renders them, so the REST body refuses an alert that has
+    # any rather than install it without them (issue #346).
+    inline_recommendations: int = 0
 
     def validate(self, enforce_framework_prefix: bool = True) -> None:
         if not self.name or not self.name.strip():
@@ -404,12 +408,77 @@ class AlertDef:
                            f"threshold_value")
         return out
 
-    def to_wire(self, symptom_name_to_id: dict[str, str]) -> dict:
+    def recommendation_priority_map(
+        self, recommendation_map: Dict[str, "Recommendation"],
+        source: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """``{recommendation key: priority}`` for the REST alert body.
+
+        ``recommendation_map`` maps recommendation name to Recommendation.
+        The REST body carries keys, not names, and the Suite API has no
+        name lookup for recommendations, so every reference must resolve
+        here, built-in names included. Priorities follow the measured
+        Suite API rule: they start at 1 and leave no gap (equal priorities
+        are allowed); anything else is a 400 (apiErrorCode 1501). Raises
+        AlertValidationError instead of dropping a reference. ``source``
+        names where ``recommendation_map`` came from in that message
+        (default ``recommendations/``).
+        Wire format: knowledge/context/wire-formats/recommendation_sync_wire_format.md.
+        """
+        src = self.source_path or self.name
+        if self.inline_recommendations:
+            raise AlertValidationError(
+                f"{src}: alert {self.name!r} has {self.inline_recommendations} inline "
+                f"recommendation(s) in the legacy {{description: ...}} form, which no "
+                f"install path renders; move each to recommendations/ and reference "
+                f"it by name and priority"
+            )
+        out: Dict[str, int] = {}
+        for ref in self.recommendations:
+            rec = recommendation_map.get(ref.name)
+            if rec is None:
+                where = (f"not in {source or 'recommendations/'}" if is_factory_name(ref.name) else
+                         "not a recommendation the factory defines (a built-in "
+                         "recommendation has no name the Suite API can look up, so "
+                         "the REST body cannot reference it)")
+                raise AlertValidationError(
+                    f"{src}: alert {self.name!r} references recommendation "
+                    f"{ref.name!r}, which is {where}"
+                    f"{legacy_reference_hint(ref.name)}"
+                )
+            if rec.id in out:
+                raise AlertValidationError(
+                    f"{src}: alert {self.name!r} references recommendation "
+                    f"{ref.name!r} ({rec.id}) more than once"
+                )
+            out[rec.id] = ref.priority
+        priorities = sorted(set(out.values()))
+        if priorities and priorities != list(range(1, len(priorities) + 1)):
+            raise AlertValidationError(
+                f"{src}: alert {self.name!r}: recommendation priorities {priorities} "
+                f"must start at 1 and leave no gap (equal priorities are allowed); "
+                f"the Suite API refuses anything else (400, apiErrorCode 1501)"
+            )
+        return out
+
+    def to_wire(
+        self,
+        symptom_name_to_id: dict[str, str],
+        recommendation_map: Optional[Dict[str, "Recommendation"]] = None,
+    ) -> dict:
         """Serialize to the JSON body for POST /api/alertdefinitions.
 
         symptom_name_to_id: mapping from symptom display name to its
         server-assigned id.  Provided by the client at sync time after
         fetching the symptom list from the instance.
+
+        recommendation_map: recommendation name to Recommendation. Required
+        when the alert has recommendations; their keys and priorities go in
+        the state's ``recommendationPriorityMap``
+        (:meth:`recommendation_priority_map`). An alert without
+        recommendations carries no map, which the Suite API reads as
+        "attach none": a PUT replaces the attachment with exactly the map
+        sent (recommendation_sync_wire_format.md §2).
         """
         if self.disable_in_base_policy:
             # The Suite API alert-definition schema has no such field, so the
@@ -437,11 +506,12 @@ class AlertDef:
                 "symptom-sets": wire_sets,
             }
 
-        # Recommendations are passed via AlertContent.xml (content-zip path),
-        # not via the REST POST path.  The to_wire() method is used for
-        # direct REST sync; recommendation references are omitted here.
-        # The sync client resolves recommendations at AlertContent.xml build
-        # time, not at REST time.
+        if recommendation_map is None and (self.recommendations or self.inline_recommendations):
+            raise AlertValidationError(
+                f"{self.source_path or self.name}: alert {self.name!r} has recommendations; "
+                f"to_wire needs the recommendation map to attach them"
+            )
+        priority_map = self.recommendation_priority_map(recommendation_map or {})
 
         state: dict = {
             "severity": self.criticality,
@@ -451,6 +521,8 @@ class AlertDef:
                 "detail": self.impact_badge,
             },
         }
+        if priority_map:
+            state["recommendationPriorityMap"] = priority_map
 
         body: dict = {
             "name": self.name,
@@ -652,13 +724,15 @@ def load_file(path: str | Path, enforce_framework_prefix: bool = True) -> AlertD
     #       recommendations/*.yaml by name; validated at cross-ref time.
     #   Legacy form: {description: "..."}  — inline text from old alert YAML.
     #       These are accepted but produce no RecommendationRef; the inline
-    #       text is silently dropped at render time.  Existing alert YAMLs
-    #       with this form will still validate without error.
+    #       text is dropped at XML render time, and REST sync refuses the
+    #       alert (inline_recommendations).  Existing alert YAMLs with this
+    #       form still validate without error.
     raw_recs = data.get("recommendations") or []
     if not isinstance(raw_recs, list):
         raise AlertValidationError(f"{path}: recommendations must be a list")
 
     rec_refs: List[RecommendationRef] = []
+    inline_recs = 0
     for i, r in enumerate(raw_recs):
         if not isinstance(r, dict):
             raise AlertValidationError(
@@ -666,7 +740,10 @@ def load_file(path: str | Path, enforce_framework_prefix: bool = True) -> AlertD
             )
         rec_name = str(r.get("name", "") or "").strip()
         if not rec_name:
-            # Legacy inline-description form — skip silently (no cross-ref).
+            # Legacy inline-description form: no cross-ref, and no install
+            # path renders it. Counted so the REST body can refuse the alert
+            # rather than install it without them (issue #346).
+            inline_recs += 1
             continue
         rec_priority = r.get("priority", 1)
         try:
@@ -701,6 +778,7 @@ def load_file(path: str | Path, enforce_framework_prefix: bool = True) -> AlertD
         # duplicate checks compare case-insensitively.
         id=(str(data["id"]).strip() if data.get("id") is not None else None),
         disable_in_base_policy=_opt_bool_field(data, "disable_in_base_policy", path),
+        inline_recommendations=inline_recs,
     )
     try:
         ad.validate(enforce_framework_prefix=enforce_framework_prefix)

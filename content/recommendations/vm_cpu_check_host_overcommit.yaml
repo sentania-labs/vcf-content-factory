@@ -1,0 +1,7 @@
+name: "[VCF CF] VM CPU Check Host CPU Over-Commitment"
+description: |
+  <p>Check whether the host is over-committed on CPU. High ready time
+  across multiple VMs on the same host indicates contention at the
+  cluster level. Use vMotion to redistribute VMs across hosts with
+  available CPU headroom.</p>
+adapter_kind: VMWARE
