@@ -157,6 +157,20 @@ Rules for pak installs:
 7. Sync reports
 8. Report results
 
+`vcfcf_supermetrics sync` and `vcfcf_dashboards sync` finish with a
+built-in metric check, and that check sets the exit code after the
+content is already on the instance. Read stderr before calling a
+non-zero exit a failed import:
+
+- `DEP-SKIP` lines only: the content landed, and the enables for every
+  installed adapter kind ran. The lines name an adapter kind that is not
+  installed on this instance, with the metrics and the views, dashboards
+  or super metrics that use them; those columns stay empty until that
+  adapter is installed. Report it as installed with skips, quote the
+  lines, and carry on with the rest of the order.
+- Any `DEP-ERROR` line: a describe call failed for an installed kind, or
+  the adapter-kind list could not be read. Stop and report.
+
 ## Visual verification (Playwright, when verifying installs)
 
 When a verification brief covers UI-rendered content (dashboards,

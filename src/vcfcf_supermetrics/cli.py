@@ -212,7 +212,7 @@ def _run_dep_walker_for_sms(
     SMs referenced by formula are also checked.
     """
     try:
-        from vcfcf_common.dep_walker import walk_and_check
+        from vcfcf_common.dep_walker import report_walk, walk_and_check
     except ImportError as e:
         print(f"WARN  dep walker unavailable: {e}", file=sys.stderr)
         return 0
@@ -228,16 +228,8 @@ def _run_dep_walker_for_sms(
         skip_metric_check=skip_metric_check,
         sm_name_map=sm_name_map,
     )
-    for level, msg in walk.messages:
-        if level == "ERROR":
-            print(f"DEP-{level}  {msg}", file=sys.stderr)
-        else:
-            print(f"DEP-{level}  {msg}")
-    if not walk.ok:
-        print("sync incomplete: dependency check found errors (see DEP-ERROR above)",
-              file=sys.stderr)
-        return 1
-    return 0
+    # ERROR and SKIP (an adapter kind not installed, #347) both make rc 1.
+    return report_walk(walk)
 
 
 def cmd_enable(args) -> int:

@@ -40,7 +40,10 @@ $want = @("Write-Ok", "Write-Warn", "Get-PropValue", "Get-BoundedNames",
           # issue #116 -- the Ext.Direct / dashboard.action envelope family
           "Get-ExtDirectResult", "Get-AllViews", "Get-AllReports",
           "Get-AllDashboards", "Remove-View", "Remove-Reports",
-          "Uninstall-Views", "Uninstall-Reports", "Uninstall-Dashboards")
+          "Uninstall-Views", "Uninstall-Reports", "Uninstall-Dashboards",
+          # issue #378 -- the verified dashboard delete Uninstall-Dashboards calls
+          "Format-PyRepr", "Get-SessionUserName", "Get-DashboardDeleteBlockers",
+          "Invoke-VerifiedDashboardDelete")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -70,6 +73,8 @@ foreach ($a in $assignments) {
 if ($boundsFound -ne 2) { throw "expected 2 advisory bound assignments, found $boundsFound" }
 foreach ($a in $assignments) {
     if ($a.Left.Extent.Text -like '$script:Shortfall*') { Invoke-Expression $a.Extent.Text }
+    # issue #378: the note Uninstall-Dashboards adds to a still-listed dashboard
+    if ($a.Left.Extent.Text -eq '$script:SameIdCopyNote') { Invoke-Expression $a.Extent.Text }
 }
 
 # --- stubs for Install-Dashboard collaborators -----------------------------
