@@ -202,6 +202,17 @@ class TimeSegmentSpec:
     starting_on_count: int = 1
 
 
+def is_string_attribute(value) -> bool:
+    """Whether a column's wire ``isStringAttribute`` value marks a string
+    attribute column: exactly ``"true"`` (a ``"True"`` or a missing value is
+    not). The one wire-side test every reverse path uses (``import-local``
+    through ``importer.compare``, ``/extract``, ``reverse_local`` and
+    ``dashboards.reverse``; issue #361): such a column becomes
+    ``is_string_attribute: true`` and each of its bounds is kept as the wire
+    string. The view loader then reads the YAML flag (:func:`numeric_bound`)."""
+    return value == "true"
+
+
 def numeric_bound(col: "ViewColumn", v) -> bool:
     """True when the color bound ``v`` of view column ``col`` is a number:
     set, not a bool, a number spelling, and not on a string attribute column

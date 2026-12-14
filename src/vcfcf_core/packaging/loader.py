@@ -87,7 +87,7 @@ from ..dashboards.loader import (
     split_navigation_targets,
 )
 from ..customgroups.loader import CustomGroupDef, load_file as load_cg
-from ..reports.loader import ReportDef, load_file as load_report
+from ..reports.loader import ReportDef, build_ref_index, load_file as load_report
 from ..symptoms.loader import SymptomDef, load_file as load_symptom
 from ..stock_ids.guard import AllowlistEntry, StockIdAllowlistError, parse_allowlist
 from ..alerts.loader import (
@@ -479,9 +479,13 @@ def load_bundle(
     if report_dirs is not None and report_paths:
         views_dir_for_reports, dashboards_dir_for_reports = report_dirs()
     try:
+        # One scan of the name directories for every report (issue #359).
+        report_index = (build_ref_index(views_dir_for_reports, dashboards_dir_for_reports)
+                        if report_paths else None)
         reports = [
             load_report(p, views_dir=views_dir_for_reports, dashboards_dir=dashboards_dir_for_reports,
-                        enforce_framework_prefix=factory_native, on_missing_id=on_missing_id)
+                        enforce_framework_prefix=factory_native, on_missing_id=on_missing_id,
+                        ref_index=report_index)
             for p in report_paths
         ]
     except Exception as e:
