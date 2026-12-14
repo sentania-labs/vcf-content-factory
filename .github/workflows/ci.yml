@@ -7,18 +7,15 @@ on:
 
 jobs:
   test:
-    # Canonical-repo gate: this workflow targets the lab runner pool and
-    # only makes sense in the upstream repo. In a clone or fork of the
-    # framework, `runs-on: lab` matches no runner and the job would queue
-    # silently for ~24h; skip cleanly instead.
-    # Fork-gate (second clause): do not run on PRs from outside the org
-    # (prevents RCE on runners).
-    if: >-
-      github.repository == 'sentania-labs/vcf-content-factory' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login == 'sentania-labs')
-    # Lab ARC runner pool (homelab-runner docs/ci-consumer-contract.md):
-    # exact string "lab", ephemeral pod per job, no state between jobs.
-    runs-on: lab
+    # GitHub-hosted on purpose: nothing this job does reaches the lab. It
+    # needs no secret and no Docker daemon, so it runs the same way in the
+    # canonical repo, in a clone under another org and on a pull request from
+    # a fork. (It ran on the lab ARC pool until 2026-12-14; a repo that does
+    # not need the lab should not hold a runner there, and a public repo
+    # should not run pull-request code on one.)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       # The ten vcfcf_* packages and the vcfcf_core library live under src/ (see pyproject.toml
       # src-layout). CI resolves them via PYTHONPATH — never `pip install`
@@ -38,8 +35,8 @@ jobs:
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
-          # The lab runner image ships no JDK; ubuntu-latest provided one
-          # implicitly. Without javac the SDK jar tests self-skip
+          # Pinned, not whatever JDK the image happens to carry. Without
+          # javac the SDK jar tests self-skip
           # (tests/test_sdk_builder_framework_jar.py pytestmark), silently
           # dropping coverage. Framework contract is JDK 17 or newer
           # (src/vcfcf_managementpacks/adapter_framework/build-framework.sh).
@@ -47,37 +44,20 @@ jobs:
           java-version: "17"
 
       - name: Install dependencies (system python3, user site)
-        # Deliberately NOT actions/setup-python on this pool, and NOT a
-        # venv either. Two pool-specific traps, both hit on this PR's runs:
-        # 1. setup-python's toolcache build hardcodes
-        #    RUNPATH=/opt/hostedtoolcache/.../lib, which does not exist on
-        #    the lab pod, so tests spawning sys.executable with a scrubbed
-        #    env (no LD_LIBRARY_PATH) silently ran under the SYSTEM
-        #    libpython, lost site-packages, and failed with "No module
-        #    named yaml".
-        # 2. A venv python breaks the doctor tests that rebuild fixture
-        #    .venvs around sys.executable: a relocated venv interpreter
-        #    resolves packages via pyvenv.cfg at its own location, so the
-        #    fixture copies see nothing.
-        # The system interpreter with deps in user site (~/.local) has
-        # neither problem: it is what ubuntu-latest effectively provided,
-        # it survives relocation, and user site stays visible even to
-        # env-scrubbed subprocesses (expanduser falls back to the pwd
-        # database when HOME is stripped). --break-system-packages is safe
-        # here: the pod is destroyed after the job (runner contract, one
-        # ephemeral pod per job).
+        # The image's own /usr/bin/python3 with deps in user site
+        # (~/.local), not a venv: the doctor tests rebuild fixture .venvs
+        # around sys.executable, and a relocated venv interpreter resolves
+        # packages via pyvenv.cfg at its own location, so the fixture copies
+        # would see nothing. User site also stays visible to subprocesses
+        # the tests spawn with a scrubbed environment (expanduser falls back
+        # to the pwd database when HOME is stripped).
+        # --break-system-packages is safe here: the runner is destroyed
+        # after the job.
         # Test deps (pytest, pytest-xdist pin) live in requirements-dev.txt
         # so local and CI environments install the identical toolchain.
-        # One more pool quirk: bare `python3` on the image PATH is the
-        # baked /opt/pyenv venv (vSphere SDK), whose pip refuses --user.
-        # Shim PATH so `python3` is the real /usr/bin/python3 for every
-        # later step, then install to user site.
         run: |
-          mkdir -p "$HOME/.ci-bin"
-          ln -sf /usr/bin/python3 "$HOME/.ci-bin/python3"
-          echo "$HOME/.ci-bin" >> "$GITHUB_PATH"
           /usr/bin/python3 --version
-          /usr/bin/python3 -m pip --version || /usr/bin/python3 -m ensurepip --user
+          /usr/bin/python3 -m pip --version
           /usr/bin/python3 -m pip install --user --break-system-packages -r requirements.txt -r requirements-dev.txt
 
       - name: Bootstrap SDK adapter repos
@@ -169,10 +149,11 @@ jobs:
 
   installer-ps:
     # Shipped install.ps1 under real PowerShell (issue #255, RULE-018: shipped
-    # installers must work on native Windows PowerShell 5.1). The lab pool has
-    # no PowerShell at all, so the `test` job above skips every ps1 test. This
-    # job runs them where PowerShell exists, and VCFCF_REQUIRE_PWSH=1 turns a
-    # missing interpreter into an error instead of a silent skip.
+    # installers must work on native Windows PowerShell 5.1). The `test` job
+    # above runs on Linux, where the ps1 tests see PowerShell 7 at most and
+    # skip without it. This job runs them on each interpreter that matters,
+    # and VCFCF_REQUIRE_PWSH=1 turns a missing interpreter into an error
+    # instead of a silent skip.
     # windows-latest ships both powershell.exe (5.1) and pwsh (7);
     # ubuntu-latest ships pwsh. GitHub-hosted: needs neither the lab nor a
     # Docker daemon, and this repo is public, so hosted minutes (Windows
