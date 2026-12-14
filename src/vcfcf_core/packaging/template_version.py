@@ -24,7 +24,16 @@ History (most recent first):
                 verified; any but deleted fails the run (exit 2). A name
                 matching several dashboards deletes none of them; the
                 already-absent class is keyed on its "<Type> not found: "
-                prefix (issue #378). Every dist zip built before this is
+                prefix (issue #378). Report feature floors at install time
+                (issue #369): bundle.json's reports entry carries each
+                report's floored features (CoverPage font_color) and the
+                measured floor (assembly._build_reports_entry, from
+                REPORT_FEATURE_MEASURED); both installers read the instance
+                version and, as live sync does, leave the element out where
+                the report sets feature_fallback omit (FEATURE OMITTED line,
+                attention trailer), refuse before any import on a build
+                measured to refuse it, and warn and import on an unmeasured
+                or unreadable one. Every dist zip built before this is
                 stale: rebuild every bundles/ manifest (content-packager)
   2026-11-13-1  install.py / install.ps1: on a FINISHED import, a DASHBOARDS
                 summary whose imported + skipped + failed is below total is

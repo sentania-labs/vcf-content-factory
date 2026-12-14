@@ -2281,6 +2281,234 @@ function Invoke-WidgetFloorPreflight {
     if ($check.Warning) { Write-Warn $check.Warning }
 }
 
+# ---------------------------------------------------------------------------
+# Report feature floors (issue #369)
+#
+# An element the report renderer emits only when the YAML sets it, and that an
+# older product's report schema refuses: CoverPage <FontColor> is refused on an
+# older build (the template is silently not created).  The bundle's XML is
+# rendered with no target, so the installer applies the rule live sync
+# applies, by the instance's version: a report whose feature_fallback says
+# omit ships without the element below the floor (or when the version cannot
+# be read), saying so; a report without it is refused, before anything is
+# imported, on a build measured to refuse it, and warned on and imported on
+# an unmeasured one.  The floor data (floor build, refused builds, element)
+# comes from bundle.json, which the builder writes from the factory's one
+# measured table, so no version number is restated here.  Same rule and
+# texts as install.py's _report_feature_plan, re-stated because this script
+# ships standalone; tests/test_install_report_feature_floors.py pins them
+# together.  If one side changes, change both.
+# ---------------------------------------------------------------------------
+$script:FeatureOmittedPrefix = "FEATURE OMITTED: "
+
+function Get-RfFloorSentence {
+    param($Info)
+    # install.py _rf_floor_sentence.
+    # foreach, never a pipe: Get-PropList returns its array as ONE pipeline
+    # object, so "Get-PropList ... | ForEach-Object" would see the whole list.
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in (Get-PropList $Info "refused")) { $parts.Add((Format-VersionTuple (ConvertTo-VersionTuple ([string]$r)))) }
+    $refused = $parts.ToArray() -join ", "
+    $s = "$(Format-VersionTuple (ConvertTo-VersionTuple ([string](Get-PropValue $Info 'floor')))), " +
+        "the first VCF Operations build proven to import it"
+    if ($refused) { $s += " (refused on $refused)" }
+    return $s
+}
+
+function Test-RfRefusedOn {
+    param($Info, [int[]]$Version)
+    # install.py _rf_refused_on: at or below the highest refused build, first
+    # three components.
+    $refused = Get-PropList $Info "refused"
+    if ($refused.Count -eq 0) { return $false }
+    $t = Get-RfFirstThree (ConvertTo-VersionTuple $Version)
+    $top = $null
+    foreach ($r in $refused) {
+        $rt = Get-RfFirstThree (ConvertTo-VersionTuple ([string]$r))
+        if ($null -eq $top -or (Compare-VersionTuple $rt $top) -gt 0) { $top = $rt }
+    }
+    return ((Compare-VersionTuple $t $top) -le 0)
+}
+
+function Get-RfFirstThree {
+    param([int[]]$V)
+    # The first three components, zero-padded (8.18.7.24000 -> 8.18.7).
+    $out = [System.Collections.Generic.List[int]]::new()
+    foreach ($p in $V) { $out.Add($p) }
+    while ($out.Count -lt 3) { $out.Add(0) }
+    return ,([int[]]$out.GetRange(0, 3).ToArray())
+}
+
+function Remove-RfElement {
+    param([string]$Xml, [string]$ReportId, [string]$WirePath)
+    # install.py _rf_strip: @{ Xml; Count }.  Removes every WirePath element
+    # from the ReportDef with that id, and a parent the removal left empty.
+    $parts = @(([string]$WirePath).Split("/") | Where-Object { $_ })
+    if ($parts.Count -eq 0 -or -not $ReportId) { return @{ Xml = $Xml; Count = 0 } }
+    $opts = [System.Text.RegularExpressions.RegexOptions]::Singleline
+    $m = [regex]::Match($Xml, '<ReportDef id="' + [regex]::Escape($ReportId) + '"[^>]*>.*?</ReportDef>', $opts)
+    if (-not $m.Success) { return @{ Xml = $Xml; Count = 0 } }
+    $elem = [regex]::Escape($parts[$parts.Count - 1])
+    $pattern = "<$elem(?:\s[^>]*)?(?:/>|>.*?</$elem>)"
+    $n = [regex]::Matches($m.Value, $pattern, $opts).Count
+    $span = [regex]::Replace($m.Value, $pattern, "", $opts)
+    if ($n -gt 0 -and $parts.Count -gt 1) {
+        $parent = [regex]::Escape($parts[$parts.Count - 2])
+        $span = [regex]::Replace($span, "<$parent(?:\s[^>]*)?>\s*</$parent>", "")
+    }
+    return @{ Xml = ($Xml.Substring(0, $m.Index) + $span + $Xml.Substring($m.Index + $m.Length)); Count = $n }
+}
+
+function Get-ReportFeaturePlan {
+    param($Entry, [string]$ReportsXml, $Version)
+    # install.py _report_feature_plan: @{ Xml; Notes; Refusal; Warning }.
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $floors = Get-PropValue $Entry "feature_floors"
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($it in (Get-PropList $Entry "items")) { if ($null -ne $it) { $items.Add($it) } }
+    $any = $false
+    foreach ($it in $items) { if ($null -ne (Get-PropValue $it "features")) { $any = $true } }
+    if (-not $any) { return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Refusal = $null; Warning = $null } }
+    $haveVersion = $null -ne $Version
+    if ($haveVersion) { $Version = ConvertTo-VersionTuple $Version }
+    $kept = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $items) {
+        $name = [string](Get-PropValue $item "name")
+        if (-not $name) { $name = [string](Get-PropValue $item "uuid") }
+        if (-not $name) { $name = "?" }
+        $feats = Get-PropValue $item "features"
+        if ($null -eq $feats) { continue }
+        [string[]]$featNames = @($feats.PSObject.Properties | ForEach-Object { $_.Name })
+        if ($feats -is [System.Collections.IDictionary]) { [string[]]$featNames = @($feats.Keys) }
+        [Array]::Sort($featNames, [System.StringComparer]::Ordinal)
+        $itemKept = [System.Collections.Generic.List[object]]::new()
+        foreach ($feature in $featNames) {
+            $info = Get-PropValue $feats $feature
+            $sections = [System.Collections.Generic.List[int]]::new()
+            foreach ($i in (Get-PropList $info "sections")) { $sections.Add([int]$i) }
+            $floor = Get-PropValue $floors $feature
+            $reason = $null
+            if ((Get-PropValue $info "fallback") -eq "omit" -and $null -ne $floor) {
+                if (-not $haveVersion) {
+                    $reason = ("the target version could not be read, and $feature needs " +
+                        "VCF Operations $(Get-RfFloorSentence $floor)")
+                } elseif ((Compare-VersionTuple $Version (ConvertTo-VersionTuple ([string](Get-PropValue $floor 'floor')))) -lt 0) {
+                    $reason = ("the target is VCF Operations $(Format-VersionTuple $Version), below " +
+                        "$(Get-RfFloorSentence $floor)")
+                }
+            }
+            if ($null -ne $reason) {
+                $strip = Remove-RfElement -Xml $ReportsXml -ReportId ([string](Get-PropValue $item "uuid")) `
+                    -WirePath ([string](Get-PropValue $floor "wire_path"))
+                if ($strip.Count -gt 0 -and $strip.Count -eq $sections.Count) {
+                    $ReportsXml = $strip.Xml
+                    $notes.Add("$($script:FeatureOmittedPrefix)report $(Format-PyRepr $name): $feature " +
+                        "($(Get-PropValue $floor 'wire'), $($sections.Count) section(s)) left out " +
+                        "(feature_fallback: ${feature}: omit): $reason.")
+                    continue
+                }
+                # The element was not where bundle.json says: keep the XML as
+                # it is and let the check below judge what ships.
+            }
+            foreach ($i in $sections) { $itemKept.Add([pscustomobject]@{ I = $i; F = $feature }) }
+        }
+        # Objects, not 2-element arrays: a pipeline unrolls a lone array.
+        foreach ($k in @($itemKept | Sort-Object -CaseSensitive -Property I, F)) {
+            $kept.Add(@($name, $k.I, $k.F))
+        }
+    }
+    if ($kept.Count -eq 0) { return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Refusal = $null; Warning = $null } }
+    if (-not $haveVersion) {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($k in $kept) { $null = $set.Add([string]$k[0]) }
+        [string[]]$names = @($set)
+        [Array]::Sort($names, [System.StringComparer]::Ordinal)
+        $quoted = @($names | ForEach-Object { Format-PyRepr $_ }) -join ", "
+        return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Refusal = $null; Warning = (
+            "could not read the instance version (GET /api/versions/current), so the report " +
+            "feature floors were not checked: $quoted carry a " +
+            "feature an older build refuses; a refused report template is dropped from the " +
+            "import, which the import result check reports.") }
+    }
+    $refused = [System.Collections.Generic.List[object]]::new()
+    $unmeasured = [System.Collections.Generic.List[object]]::new()
+    foreach ($k in $kept) {
+        $f = [string]$k[2]
+        $floor = Get-PropValue $floors $f
+        if ($null -eq $floor) { continue }
+        if ((Compare-VersionTuple $Version (ConvertTo-VersionTuple ([string](Get-PropValue $floor 'floor')))) -ge 0) { continue }
+        $where = "report $(Format-PyRepr ([string]$k[0])) sections[$($k[1])] $f ($(Get-PropValue $floor 'wire'))"
+        if (Test-RfRefusedOn -Info $floor -Version $Version) { $refused.Add(@($where, $f)) } else { $unmeasured.Add(@($where, $f)) }
+    }
+    $have = Format-VersionTuple $Version
+    if ($refused.Count -gt 0) {
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($r in $refused) { $null = $set.Add([string]$r[1]) }
+        [string[]]$feats = @($set)
+        [Array]::Sort($feats, [System.StringComparer]::Ordinal)
+        $top = $null
+        foreach ($f in $feats) {
+            $ft = ConvertTo-VersionTuple ([string](Get-PropValue (Get-PropValue $floors $f) 'floor'))
+            if ($null -eq $top -or (Compare-VersionTuple $ft $top) -gt 0) { $top = $ft }
+        }
+        $floorText = @($feats | ForEach-Object { "$_ $(Get-RfFloorSentence (Get-PropValue $floors $_))" }) -join "; "
+        return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Warning = $null; Refusal = (
+            "this instance is VCF Operations $have, which refuses " +
+            (@($refused | ForEach-Object { $_[0] }) -join "; ") +
+            ": floor $floorText. " +
+            "A pak install loses each such template; a content import sends every report in " +
+            "one content.xml, which the schema check may refuse whole (unmeasured). Nothing " +
+            "was imported. Install on VCF Operations $(Format-VersionTuple $top) or later, or ask " +
+            "the bundle's author for a build whose report sets feature_fallback: " +
+            "{$($feats[0]): omit} (issue #369).") }
+    }
+    if ($unmeasured.Count -gt 0) {
+        return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Refusal = $null; Warning = (
+            "this instance is VCF Operations $have, below the floor of " +
+            (@($unmeasured | ForEach-Object { $_[0] }) -join "; ") +
+            "; whether this build imports it is unmeasured. Importing anyway; if it does " +
+            "not, the import result check reports the loss.") }
+    }
+    return @{ Xml = $ReportsXml; Notes = $notes.ToArray(); Refusal = $null; Warning = $null }
+}
+
+function Test-ReportsHaveFeatures {
+    param($Entry)
+    foreach ($it in (Get-PropList $Entry "items")) {
+        if ($null -ne $it -and $null -ne (Get-PropValue $it "features")) { return $true }
+    }
+    return $false
+}
+
+function Invoke-ReportFeaturePreflight {
+    param([object[]]$Bundles)
+    # install.py _preflight_report_features: before anything is imported,
+    # refuse when a selected bundle's report keeps a feature this instance's
+    # version is measured to refuse (issue #369), and warn on an unmeasured
+    # or unreadable version.  Returns @{ Read; Version }: Read is $false when
+    # no report sets a floored feature (no version request is made).
+    $plans = [System.Collections.Generic.List[object]]::new()
+    foreach ($b in $Bundles) {
+        $content = Get-PropValue (Get-PropValue $b "Manifest") "content"
+        $entry = Get-PropValue $content "reports"
+        $file = Get-PropValue $entry "file"
+        if (-not $file -or -not (Test-ReportsHaveFeatures $entry)) { continue }
+        $path = Join-Path (Get-PropValue $b "Dir") $file
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $plans.Add(@($entry, (Load-RawTextFile $path)))
+    }
+    if ($plans.Count -eq 0) { return @{ Read = $false; Version = $null } }
+    $version = Get-OpsVersion
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in $plans) {
+        $plan = Get-ReportFeaturePlan -Entry $p[0] -ReportsXml ([string]$p[1]) -Version $version
+        if ($plan.Refusal) { Write-Fail ("refused before import: " + $plan.Refusal) }
+        if ($plan.Warning -and -not $warnings.Contains($plan.Warning)) { $warnings.Add($plan.Warning) }
+    }
+    foreach ($w in $warnings) { Write-Warn $w }
+    return @{ Read = $true; Version = $version }
+}
+
 function Write-AdvisoryTrailer {
     param([object[]]$Advisories)
     # Trailer printed in BOTH summary branches.  Without it, a run whose
@@ -3774,8 +4002,30 @@ function Install-CustomGroups($Ctx) {
 }
 
 function Install-Reports($Ctx) {
-    $reportsFile = Join-Path $Ctx.BundleDir $Ctx.Manifest.content.reports.file
+    $entry = $Ctx.Manifest.content.reports
+    $reportsFile = Join-Path $Ctx.BundleDir $entry.file
     $reportsXml = Load-RawTextFile $reportsFile
+    # Report feature floors (issue #369): the version the preflight read, or
+    # read here when no preflight ran; omissions are printed and listed in
+    # the attention trailer, never silent.
+    if (Test-ReportsHaveFeatures $entry) {
+        $read = $Ctx["ReportFeatureVersion"]
+        $preflighted = ($null -ne $read -and $read.Read)
+        $version = if ($preflighted) { $read.Version } else { Get-OpsVersion }
+        $plan = Get-ReportFeaturePlan -Entry $entry -ReportsXml $reportsXml -Version $version
+        if ($plan.Refusal) {
+            $warn = "Reports not imported: " + $plan.Refusal
+            Write-Warn $warn
+            $Ctx.Warnings.Add($warn)
+            return
+        }
+        if ($plan.Warning -and -not $preflighted) { Write-Warn $plan.Warning }
+        foreach ($note in $plan.Notes) {
+            Write-Host "  NOTE  $note"
+            if ($null -ne $Ctx["Advisories"]) { $Ctx.Advisories.Add($note) }
+        }
+        $reportsXml = $plan.Xml
+    }
     $reportsZip = New-ReportsZip -ReportsXml $reportsXml -Marker $Ctx.Marker -OwnerId $Ctx.OwnerId
     $importResult = Import-ContentZip -ZipBytes $reportsZip -Label "reports"
     $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
@@ -4390,6 +4640,7 @@ function Invoke-InstallBundle {
     if ($GlobalCtx.ContainsKey("ImportedDashboards")) {
         $ctx.ImportedDashboards = $GlobalCtx["ImportedDashboards"]
     }
+    $ctx.ReportFeatureVersion = $GlobalCtx["ReportFeatureVersion"]
 
     foreach ($entry in $active) {
         $Step.Value++
@@ -4475,6 +4726,8 @@ function Invoke-Install {
     # Before anything is imported: a widget type this instance's version
     # cannot import loses every dashboard in the import (issue #199).
     Invoke-WidgetFloorPreflight -Bundles $SelectedBundles
+    # And a report feature this version refuses loses its template (#369).
+    $reportFeatureVersion = Invoke-ReportFeaturePreflight -Bundles $SelectedBundles
 
     $allAdvisories = [System.Collections.Generic.List[string]]::new()
     $globalCtx = @{
@@ -4484,6 +4737,8 @@ function Invoke-Install {
         # (id, name) of every dashboard this run imported, for the
         # end-of-run materialization check.
         ImportedDashboards = [System.Collections.Generic.List[object]]::new()
+        # @{ Read; Version } from the report feature preflight (issue #369).
+        ReportFeatureVersion = $reportFeatureVersion
     }
 
     $allWarnings = [System.Collections.Generic.List[string]]::new()

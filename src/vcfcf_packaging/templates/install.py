@@ -1837,6 +1837,193 @@ def _preflight_widget_floors(client, bundles: List[Dict]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Report feature floors (issue #369)
+#
+# An element the report renderer emits only when the YAML sets it, and that
+# an older product's report schema refuses: CoverPage <FontColor> is refused
+# on an older build (the template is silently not created). Which builds is
+# bundle.json's to say, not this file's. The bundle's XML is rendered with no target, so the installer applies the
+# rule live sync applies, by the instance's version: a report whose
+# feature_fallback says omit ships without the element below the floor (or
+# when the version cannot be read), saying so; a report without it is
+# refused, before anything is imported, on a build measured to refuse it, and
+# warned on and imported on an unmeasured one. The floor data (floor build,
+# refused builds, element) comes from bundle.json (the builder writes it from
+# vcfcf_core.reports.loader.REPORT_FEATURE_MEASURED), so no version number is
+# restated here. The rule and texts are vcfcf_core.reports.loader's
+# feature_fallback_variant and feature_import_check, deliberately re-stated:
+# this template ships standalone. tests/test_install_report_feature_floors.py
+# pins them together, and install.ps1 to this file.
+# ---------------------------------------------------------------------------
+_FEATURE_OMITTED_PREFIX = "FEATURE OMITTED: "
+
+
+def _rf_floor_sentence(info: Dict[str, Any]) -> str:
+    """Same text as loader._feature_floor_sentence, from a feature_floors entry."""
+    refused = ", ".join(_format_version(_version_tuple(r)) for r in info.get("refused") or [])
+    return (f"{_format_version(_version_tuple(info['floor']))}, the first VCF Operations "
+            f"build proven to import it" + (f" (refused on {refused})" if refused else ""))
+
+
+def _rf_refused_on(info: Dict[str, Any], version) -> bool:
+    """Same rule as loader.feature_refused_on: at or below the highest
+    refused build, first three components (8.18.7.24000 is 8.18.7)."""
+    refused = info.get("refused") or []
+    if not refused:
+        return False
+    t = tuple(list(_version_tuple(version)) + [0, 0])[:3]
+    return t <= max(tuple(list(_version_tuple(r)) + [0, 0])[:3] for r in refused)
+
+
+def _rf_strip(reports_xml: str, report_id: str, wire_path: str) -> Tuple[str, int]:
+    """``(xml, n)``: *reports_xml* with every ``wire_path`` element (for
+    example ``ContentFormatting/FontColor``) removed from the ReportDef whose
+    id is *report_id*, and a parent left empty by that removed too (the
+    renderer emits no empty ContentFormatting, so the result is what the
+    factory renders without the feature). ``n``: elements removed (0 when
+    the ReportDef is not found). Text outside that ReportDef is unchanged."""
+    parts = [p for p in str(wire_path or "").split("/") if p]
+    if not parts or not report_id:
+        return reports_xml, 0
+    elem = re.escape(parts[-1])
+    m = re.search(r'<ReportDef id="' + re.escape(str(report_id)) + r'"[^>]*>.*?</ReportDef>',
+                  reports_xml, re.S)
+    if not m:
+        return reports_xml, 0
+    span, n = re.subn(r"<%s(?:\s[^>]*)?(?:/>|>.*?</%s>)" % (elem, elem), "", m.group(0), flags=re.S)
+    if n and len(parts) > 1:
+        parent = re.escape(parts[-2])
+        span = re.sub(r"<%s(?:\s[^>]*)?>\s*</%s>" % (parent, parent), "", span)
+    return reports_xml[:m.start()] + span + reports_xml[m.end():], n
+
+
+def _report_feature_plan(entry: Dict[str, Any], reports_xml: str, version):
+    """``(xml, notes, refusal, warning)`` for importing a bundle's reports
+    into an instance at *version* (a tuple; None when unreadable).
+
+    ``xml``: the reports XML, each report whose ``feature_fallback`` omits a
+    feature this instance is below the floor of (or whose version is
+    unreadable) without that element. ``notes``: one ``FEATURE OMITTED``
+    line per omission. ``refusal``: a kept feature on a build measured to
+    refuse it; the caller must import nothing. ``warning``: a kept feature on
+    an unmeasured build or an unreadable version; the import goes ahead.
+    Nothing changes, and all but ``xml`` are empty, when no report sets a
+    floored feature."""
+    floors = entry.get("feature_floors") or {}
+    items = [i for i in (entry.get("items") or []) if isinstance(i, dict)]
+    if not any(i.get("features") for i in items):
+        return reports_xml, [], None, None
+    notes: List[str] = []
+    kept: List[Tuple[str, int, str]] = []
+    for item in items:
+        name = str(item.get("name") or item.get("uuid") or "?")
+        feats = item.get("features") or {}
+        item_kept: List[Tuple[int, str]] = []
+        for feature in sorted(feats):
+            info = feats[feature] or {}
+            sections = [int(i) for i in (info.get("sections") or [])]
+            floor = floors.get(feature)
+            reason = None
+            if info.get("fallback") == "omit" and floor:
+                if version is None:
+                    reason = (f"the target version could not be read, and {feature} needs "
+                              f"VCF Operations {_rf_floor_sentence(floor)}")
+                elif _version_tuple(version) < _version_tuple(floor["floor"]):
+                    reason = (f"the target is VCF Operations "
+                              f"{_format_version(_version_tuple(version))}, below "
+                              f"{_rf_floor_sentence(floor)}")
+            if reason is not None:
+                stripped, n = _rf_strip(reports_xml, str(item.get("uuid") or ""),
+                                        floor.get("wire_path") or "")
+                if n and n == len(sections):
+                    reports_xml = stripped
+                    notes.append(
+                        f"{_FEATURE_OMITTED_PREFIX}report {name!r}: {feature} ({floor['wire']}, "
+                        f"{len(sections)} section(s)) left out (feature_fallback: {feature}: "
+                        f"omit): {reason}.")
+                    continue
+                # The element was not where bundle.json says: keep the XML
+                # as it is and let the check below judge what ships.
+            item_kept.extend((i, feature) for i in sections)
+        kept.extend((name, i, f) for i, f in sorted(item_kept))
+    if not kept:
+        return reports_xml, notes, None, None
+    if version is None:
+        names = sorted({n for n, _i, _f in kept})
+        return reports_xml, notes, None, (
+            f"could not read the instance version (GET /api/versions/current), so the report "
+            f"feature floors were not checked: {', '.join(repr(n) for n in names)} carry a "
+            f"feature an older build refuses; a refused report template is dropped from the "
+            f"import, which the import result check reports.")
+    refused, unmeasured = [], []
+    for name, i, f in kept:
+        floor = floors.get(f)
+        if not floor or _version_tuple(version) >= _version_tuple(floor["floor"]):
+            continue
+        where = f"report {name!r} sections[{i}] {f} ({floor['wire']})"
+        (refused if _rf_refused_on(floor, version) else unmeasured).append((where, f))
+    have = _format_version(_version_tuple(version))
+    if refused:
+        feats = sorted({f for _w, f in refused})
+        top = max((_version_tuple(floors[f]["floor"]) for f in feats))
+        return reports_xml, notes, (
+            f"this instance is VCF Operations {have}, which refuses "
+            + "; ".join(w for w, _f in refused)
+            + f": floor {'; '.join(f + ' ' + _rf_floor_sentence(floors[f]) for f in feats)}. "
+            f"A pak install loses each such template; a content import sends every report in "
+            f"one content.xml, which the schema check may refuse whole (unmeasured). Nothing "
+            f"was imported. Install on VCF Operations {_format_version(top)} or later, or ask "
+            f"the bundle's author for a build whose report sets feature_fallback: "
+            f"{{{feats[0]}: omit}} (issue #369)."
+        ), None
+    if unmeasured:
+        return reports_xml, notes, None, (
+            f"this instance is VCF Operations {have}, below the floor of "
+            + "; ".join(w for w, _f in unmeasured)
+            + "; whether this build imports it is unmeasured. Importing anyway; if it does "
+            "not, the import result check reports the loss.")
+    return reports_xml, notes, None, None
+
+
+def _bundle_reports_entry(bundle: Dict) -> Optional[Dict[str, Any]]:
+    content = (bundle.get("manifest") or {}).get("content") or {}
+    entry = content.get("reports")
+    return entry if isinstance(entry, dict) and entry.get("file") else None
+
+
+def _preflight_report_features(client, bundles: List[Dict]):
+    """Before anything is imported: refuse the install when a selected
+    bundle's report keeps a feature this instance's version is measured to
+    refuse (issue #369), and warn on an unmeasured or unreadable version.
+    Returns ``(read, version)``: ``read`` is False when no report sets a
+    floored feature (no version request is made)."""
+    plans = []
+    for bundle in bundles:
+        entry = _bundle_reports_entry(bundle)
+        if not entry or not any(isinstance(i, dict) and i.get("features")
+                                for i in entry.get("items") or []):
+            continue
+        try:
+            xml = (Path(bundle["dir"]) / entry["file"]).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        plans.append((entry, xml))
+    if not plans:
+        return False, None
+    version = client.get_ops_version()
+    warnings: List[str] = []
+    for entry, xml in plans:
+        _xml, _notes, refusal, warning = _report_feature_plan(entry, xml, version)
+        if refusal:
+            _die("refused before import: " + refusal)
+        if warning and warning not in warnings:
+            warnings.append(warning)
+    for w in warnings:
+        _warn(w)
+    return True, version
+
+
+# ---------------------------------------------------------------------------
 # Post-import dashboard materialization check (issue #244)
 #
 # A FINISHED dashboard import only covers phase 1: the record is written,
@@ -2827,8 +3014,26 @@ def _build_reports_zip(reports_xml: str, marker: str, owner_id: str) -> bytes:
 def _install_reports(ctx: Dict) -> None:
     bundle_dir = ctx["bundle_dir"]
     manifest = ctx["manifest"]
-    reports_file = bundle_dir / manifest["content"]["reports"]["file"]
+    entry = manifest["content"]["reports"]
+    reports_file = bundle_dir / entry["file"]
     reports_xml = reports_file.read_text(encoding="utf-8")
+    # Report feature floors (issue #369): the version the preflight read, or
+    # read here when no preflight ran; omissions are printed and listed in
+    # the attention trailer, never silent.
+    if any(isinstance(i, dict) and i.get("features") for i in entry.get("items") or []):
+        read = ctx.get("report_feature_version")
+        version = read[1] if read and read[0] else ctx["client"].get_ops_version()
+        reports_xml, notes, refusal, warning = _report_feature_plan(entry, reports_xml, version)
+        if refusal:
+            warn = "Reports not imported: " + refusal
+            _warn(warn)
+            ctx["warnings"].append(warn)
+            return
+        if warning and not (read and read[0]):
+            _warn(warning)
+        for note in notes:
+            print(f"  NOTE  {note}")
+            ctx.setdefault("advisories", []).append(note)
     reports_zip = _build_reports_zip(reports_xml, ctx["marker"], ctx["owner_id"])
     result = ctx["client"].import_content_zip(reports_zip, "reports") or {}
     if _record_import_shortfalls(ctx, result):
@@ -3446,6 +3651,8 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
     # Before anything is imported: a widget type this instance's version
     # cannot import loses every dashboard in the import (issue #199).
     _preflight_widget_floors(client, selected_bundles)
+    # And a report feature this version refuses loses its template (#369).
+    report_feature_version = _preflight_report_features(client, selected_bundles)
 
     global_ctx: Dict = {
         "client": client,
@@ -3457,6 +3664,8 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         "force": False,
         # Shared by every bundle's ctx (a shallow copy keeps this list).
         "imported_dashboards": [],
+        # (read, version) from the report feature preflight (issue #369).
+        "report_feature_version": report_feature_version,
     }
 
     all_warnings: List[str] = []
