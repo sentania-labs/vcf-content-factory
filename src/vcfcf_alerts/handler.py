@@ -20,7 +20,11 @@ from vcfcf_packaging.handler import (
 )
 
 from .client import VCFOpsAlertsClient, VCFOpsAlertsError
-from .loader import AlertDef, AlertValidationError, load_file
+from .loader import AlertDef, AlertValidationError, load_file, load_recommendations
+from .sync import sync_alerts
+
+#: Where the path-only sync entry point reads recommendations from.
+DEFAULT_RECOMMENDATION_DIR = "content/recommendations"
 
 
 class AlertsHandler(ContentHandler):
@@ -40,7 +44,38 @@ class AlertsHandler(ContentHandler):
         return result
 
     def sync(self, yaml_paths: List[str], session) -> SyncResult:  # noqa: ANN001
+        """Sync alerts from paths; their recommendations come from
+        content/recommendations (the path-only entry point has no bundle)."""
+        return self.sync_loaded(None, yaml_paths, session)
+
+    def sync_loaded(self, alerts, yaml_paths: List[str], session,  # noqa: ANN001
+                    recommendations=None) -> SyncResult:
+        """Sync ``alerts`` (loaded by the bundle; None loads ``yaml_paths``)
+        with their recommendations installed and attached (issue #346).
+
+        ``recommendations``: the bundle's, all installed; None loads
+        content/recommendations and installs those the alerts reference.
+        """
         result = SyncResult(content_type=self.content_type)
+        if alerts is None:
+            alerts = []
+            for p in yaml_paths:
+                try:
+                    alerts.append(load_file(Path(p)))
+                except (AlertValidationError, Exception) as exc:
+                    result.items.append(
+                        ItemResult(name=p, status="failed", message=str(exc))
+                    )
+        install_all = recommendations is not None
+        if recommendations is None:
+            try:
+                recommendations = load_recommendations(DEFAULT_RECOMMENDATION_DIR)
+            except AlertValidationError as exc:
+                result.items.append(ItemResult(
+                    name="(recommendations)", status="failed", message=str(exc)))
+                return result
+        if not alerts:
+            return result
         try:
             client = VCFOpsAlertsClient.from_env()
         except VCFOpsAlertsError as exc:
@@ -49,37 +84,18 @@ class AlertsHandler(ContentHandler):
             )
             return result
 
-        # Resolve symptom names to ids once for the whole batch.
-        try:
-            sym_map = client.get_symptom_name_to_id_map()
-        except VCFOpsAlertsError as exc:
-            result.items.append(
-                ItemResult(
-                    name="(symptom-resolution)",
-                    status="failed",
-                    message=str(exc),
-                )
-            )
-            return result
-
-        for p in yaml_paths:
-            try:
-                ad = load_file(Path(p))
-            except (AlertValidationError, Exception) as exc:
-                result.items.append(
-                    ItemResult(name=p, status="failed", message=str(exc))
-                )
+        for e in sync_alerts(client, alerts, recommendations, install_all=install_all):
+            if e.status == "info":
                 continue
-            try:
-                wire = ad.to_wire(sym_map)
-                action, _ = client.upsert_alert(wire)
-                result.items.append(
-                    ItemResult(name=ad.name, status="ok", message=action)
-                )
-            except (AlertValidationError, VCFOpsAlertsError) as exc:
-                result.items.append(
-                    ItemResult(name=ad.name, status="failed", message=str(exc))
-                )
+            if e.kind == "recommendation":
+                name = f"recommendation {e.name} ({e.ident})"
+            elif e.kind == "detach":
+                name = f"{e.name}: detached {e.ident}"
+            else:
+                name = e.name
+            status = {"ok": "ok", "warn": "warn"}.get(e.status, "failed")
+            result.items.append(ItemResult(name=name, status=status,
+                                           message=e.message or e.action))
         return result
 
     def delete(

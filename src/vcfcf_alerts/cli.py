@@ -9,6 +9,7 @@ from typing import List
 from vcfcf_common._profile_cli import add_profile_arg, validate_profile_arg, resolve_profile_from_args
 
 from .client import VCFOpsAlertsClient, VCFOpsAlertsError
+from .sync import delete_alert_and_recommendations, format_event, sync_alerts
 from .loader import (
     AlertDef, AlertValidationError,
     Recommendation,
@@ -162,9 +163,40 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _load_sync_recommendations(args) -> List[Recommendation]:
+    """Every recommendation the synced alerts may reference: each
+    ``--recommendations-dir`` (default content/recommendations). A load
+    error is fatal here: sync must not attach a partial set."""
+    dirs = getattr(args, "recommendations_dir", None) or [DEFAULT_RECOMMENDATION_DIR]
+    recs: List[Recommendation] = []
+    for d in dirs:
+        recs.extend(load_recommendations(d))
+    seen: dict = {}
+    for r in recs:
+        if r.name in seen:
+            raise AlertValidationError(
+                f"recommendation name {r.name!r} is defined in both "
+                f"{seen[r.name]} and {r.source_file}")
+        seen[r.name] = r.source_file
+    return recs
+
+
+def _print_events(events) -> int:
+    rc = 0
+    for e in events:
+        line = format_event(e)
+        if e.status == "failed":
+            rc = 1
+            print(line, file=sys.stderr)
+        elif line:
+            print(line)
+    return rc
+
+
 def cmd_sync(args) -> int:
     try:
         defs = _collect_alerts(args.paths)
+        recs = _load_sync_recommendations(args)
     except AlertValidationError as e:
         print(f"INVALID: {e}", file=sys.stderr)
         return 1
@@ -175,29 +207,10 @@ def cmd_sync(args) -> int:
     profile, default = resolve_profile_from_args(args)
     client = VCFOpsAlertsClient.from_env(profile=profile, default_profile=default)
 
-    # Resolve all symptom names to ids in one pass before syncing alerts.
-    print("resolving symptom definitions on instance...")
-    try:
-        sym_map = client.get_symptom_name_to_id_map()
-    except VCFOpsAlertsError as e:
-        print(f"FAILED   symptom resolution: {e}", file=sys.stderr)
-        return 1
-
-    rc = 0
-    for d in defs:
-        try:
-            wire = d.to_wire(sym_map)
-        except AlertValidationError as e:
-            print(f"FAILED   {d.name}: {e}", file=sys.stderr)
-            rc = 1
-            continue
-        try:
-            action, result = client.upsert_alert(wire)
-            print(f"{action:8s}  {result.get('id')}  {d.name}")
-        except VCFOpsAlertsError as e:
-            print(f"FAILED   {d.name}: {e}", file=sys.stderr)
-            rc = 1
-    return rc
+    # Recommendations by content zip first, then alerts by REST with their
+    # recommendationPriorityMap, then a read-back of each (issue #346).
+    print("resolving symptom definitions and installing recommendations on instance...")
+    return _print_events(sync_alerts(client, defs, recs))
 
 
 def cmd_enable(args) -> int:
@@ -225,15 +238,20 @@ def cmd_disable(args) -> int:
 
 
 def cmd_delete(args) -> int:
+    try:
+        owned = {r.id for r in _load_sync_recommendations(args)}
+    except AlertValidationError as e:
+        print(f"INVALID: {e}", file=sys.stderr)
+        return 1
     profile, default = resolve_profile_from_args(args)
     client = VCFOpsAlertsClient.from_env(profile=profile, default_profile=default)
     ad = client.find_by_name(args.name)
     if not ad:
         print(f"not found: {args.name}", file=sys.stderr)
         return 1
-    client.delete_alert(ad["id"])
-    print(f"deleted  {ad['id']}  {args.name}")
-    return 0
+    # The alert first, then each factory recommendation it had attached,
+    # never forced (issue #346).
+    return _print_events(delete_alert_and_recommendations(client, ad, owned))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -249,8 +267,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_profile_arg(pl, default="prod")
     pl.set_defaults(func=cmd_list)
 
-    ps = sub.add_parser("sync", help="create/update alert definitions from YAML")
+    ps = sub.add_parser(
+        "sync",
+        help="install the recommendations the alerts reference, then "
+             "create/update alert definitions from YAML with them attached",
+    )
     ps.add_argument("paths", nargs="*")
+    ps.add_argument(
+        "--recommendations-dir", action="append", metavar="DIR",
+        help="directory of recommendation YAML the alerts reference "
+             f"(repeatable; default {DEFAULT_RECOMMENDATION_DIR})",
+    )
     add_profile_arg(ps, default="devel")
     ps.set_defaults(func=cmd_sync)
 
@@ -270,8 +297,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_profile_arg(pdi, default="devel")
     pdi.set_defaults(func=cmd_disable)
 
-    pd = sub.add_parser("delete", help="delete an alert definition by name")
+    pd = sub.add_parser(
+        "delete",
+        help="delete an alert definition by name, then the factory "
+             "recommendations it had attached that no other alert uses",
+    )
     pd.add_argument("name")
+    pd.add_argument(
+        "--recommendations-dir", action="append", metavar="DIR",
+        help="directory of the factory's recommendation YAML: only these "
+             f"are deleted (repeatable; default {DEFAULT_RECOMMENDATION_DIR})",
+    )
     add_profile_arg(pd, default="devel")
     pd.set_defaults(func=cmd_delete)
     return p

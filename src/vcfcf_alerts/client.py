@@ -14,10 +14,18 @@ Endpoints used:
 
 Symptom name resolution:
   GET    /api/symptomdefinitions          used to build name→id map at sync time
+
+Recommendations (issue #346, recommendation_sync_wire_format.md):
+  POST   /api/content/operations/import   recommendationdefs.xml (creates
+                                          under the factory key; REST POST
+                                          cannot, it assigns its own id)
+  GET    /api/recommendations/{key}       verify one exists
+  DELETE /api/recommendations/{key}       never with force=true
 """
 from __future__ import annotations
 
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Optional, Tuple
+from urllib.parse import quote
 
 from vcfcf_common.client import VCFOpsClient, VCFOpsError
 
@@ -120,6 +128,75 @@ class VCFOpsAlertsClient(VCFOpsClient):
             return ("updated", updated)
         created = self.create_alert(body)
         return ("created", created)
+
+    def get_alert(self, alert_id: str) -> dict:
+        """GET one alert definition by id."""
+        r = self._request("GET", f"/api/alertdefinitions/{quote(alert_id, safe='')}")
+        if r.status_code != 200:
+            raise VCFOpsAlertsError(
+                f"read alert {alert_id} failed ({r.status_code}): {r.text}"
+            )
+        return r.json()
+
+    def get_recommendation(self, key: str) -> Optional[dict]:
+        """GET one recommendation by key; None on 404."""
+        r = self._request("GET", f"/api/recommendations/{quote(key, safe='')}")
+        if r.status_code == 404:
+            return None
+        if r.status_code != 200:
+            raise VCFOpsAlertsError(
+                f"read recommendation {key} failed ({r.status_code}): {r.text}"
+            )
+        return r.json()
+
+    def delete_recommendation(self, key: str) -> Tuple[str, str]:
+        """DELETE one recommendation, never forced.
+
+        Returns ``("deleted", "")`` on 200/204 (204 also answers an unknown
+        key, so callers re-read to confirm), or ``("referenced", text)`` on
+        the 500 "is referenced by Alert Definition(s)": another alert still
+        uses it. ``force=true`` would delete it anyway and leave a dangling id
+        in every alert's map, failing that alert's next PUT, so it is never
+        sent. Anything else raises.
+        """
+        r = self._request("DELETE", f"/api/recommendations/{quote(key, safe='')}")
+        if r.status_code in (200, 204):
+            return ("deleted", "")
+        if r.status_code == 500 and "is referenced by" in (r.text or ""):
+            return ("referenced", r.text)
+        raise VCFOpsAlertsError(
+            f"delete recommendation {key} failed ({r.status_code}): {r.text}"
+        )
+
+    def import_recommendations(self, recommendations) -> dict:
+        """Import ``recommendations`` by content zip and return the import
+        result (unchecked: see ``recommendation_import_problems``). The zip
+        builder refuses a bare key before anything is sent; the stock-id
+        guard runs inside ``import_content_zip``."""
+        from vcfcf_core.alerts.recommendation_import import build_recommendation_import_zip
+        from vcfcf_dashboards.client import (
+            discover_marker_filename,
+            get_current_user,
+            import_content_zip,
+        )
+        from vcfcf_common.client import VCFOpsError
+
+        recs = list(recommendations)
+        try:
+            # Refuse a bad key before any call to the instance.
+            build_recommendation_import_zip(recs, "probe", "probe")
+        except ValueError as exc:
+            raise VCFOpsAlertsError(str(exc)) from None
+        try:
+            owner = get_current_user(self)["id"]
+            if self._marker_filename is None:
+                self._marker_filename = discover_marker_filename(self)
+            blob = build_recommendation_import_zip(recs, owner, self._marker_filename)
+            return import_content_zip(self, blob)
+        except VCFOpsAlertsError:
+            raise
+        except VCFOpsError as exc:
+            raise VCFOpsAlertsError(f"recommendation import failed: {exc}") from exc
 
     def delete_alert(self, alert_id: str) -> None:
         r = self._request("DELETE", f"/api/alertdefinitions/{alert_id}")

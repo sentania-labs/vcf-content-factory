@@ -286,6 +286,34 @@ path (inferred for the pak path, which was not re-measured here).
 The bundle installer's `to_wire` path has the same gap; the same hybrid
 applies to it, with the content-zip step done by the installer.
 
+## Implemented (tooling, 2026-12-14, issue #346)
+
+`vcfcf_alerts sync` and bundle sync (`vcfcf_packaging sync`, through the
+alerts handler's `sync_loaded`) follow the approach above. Code:
+`vcfcf_core/alerts/recommendation_import.py` (zip, key, import-result and
+read-back checks, pure), `AlertDef.recommendation_priority_map` /
+`to_wire(sym_map, recommendation_map)` in `vcfcf_core/alerts/loader.py`,
+`vcfcf_alerts/sync.py` (order and reporting), helpers in
+`vcfcf_alerts/client.py`. Choices the measurements left open:
+
+- **The YAML owns the attachment.** An alert with no recommendations sends
+  no map; a recommendation attached on the instance but not in the YAML is
+  detached by the PUT and printed as a `detached` line, never silently.
+- **Refused before sending:** a key without the `df`/`ud` prefix (whole run),
+  a priority set not starting at 1 or with a gap, a reference that does not
+  resolve to a factory recommendation (REST has no name lookup, so a
+  built-in recommendation cannot be referenced by name), and the legacy
+  inline `{description: ...}` form (per alert).
+- **Import check:** top-level FINISHED, every RECOMMENDATION_DEFINITIONS
+  summary FINISHED with `imported == total == sent`. Not measured: what the
+  summary says on a re-import of unchanged text (if it reports `skipped`, a
+  second sync fails this check and the rule needs revisiting).
+- **Delete** (`vcfcf_alerts delete`): alert, then each attached key that a
+  factory recommendation file defines, unforced, each re-read to confirm a
+  404; other keys are kept and named.
+- The distribution installer (`templates/install.py`) is unchanged: its
+  alerts still carry no map, and its PUT still detaches.
+
 ## Probe objects (all deleted, re-listed gone)
 
 On each of 8.18.7 and 9.0.2: `[VCF CF] PROBE 346 ...` recommendations (REST

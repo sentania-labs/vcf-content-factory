@@ -1,0 +1,265 @@
+"""Alert sync with recommendations, shared by ``vcfcf_alerts sync`` and the
+bundle-sync handler (issue #346).
+
+The hybrid ``knowledge/context/wire-formats/recommendation_sync_wire_format.md``
+recommends:
+
+1. Refuse, before anything is sent, every alert whose recommendations do not
+   resolve to keys with valid priorities, and the whole run when a
+   recommendation key has no ``Recommendation-df-`` / ``-ud-`` prefix (content
+   import fails the whole file on one, silently).
+2. Import the recommendations by content zip (REST cannot create one under
+   the factory's key) and require the RECOMMENDATION_DEFINITIONS summary to
+   be FINISHED with ``imported == total``; then GET each key.
+3. Sync each alert by REST as before, with ``recommendationPriorityMap``
+   carrying the YAML's keys and priorities on POST and PUT.
+4. Read each alert back and require exactly the map sent.
+
+The YAML owns the attachment. A PUT replaces it with the map sent, so an
+alert with no recommendations in its YAML sends no map, and a recommendation
+attached on the instance but not named in the YAML is detached. Each such
+detachment is reported (a ``warn`` event), never done silently.
+
+Delete: the alert first, then each factory recommendation it had attached,
+unforced; a 500 "is referenced by" means another alert still uses it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+from vcfcf_core.alerts.recommendation_import import (
+    content_import_key_problem,
+    priority_map_mismatch,
+    readback_priority_map,
+    recommendation_import_problems,
+)
+
+from .client import VCFOpsAlertsError
+from .loader import AlertValidationError
+
+
+@dataclass
+class SyncEvent:
+    """One line of a sync or delete report.
+
+    status: ``ok``, ``warn`` (done, needs a look: a detachment), ``info``
+    (context, e.g. the import summary) or ``failed``. kind: ``alert``,
+    ``recommendation``, ``import``, ``symptoms`` or ``detach``. ident: the
+    alert id or recommendation key, when there is one.
+    """
+    status: str
+    kind: str
+    name: str
+    message: str = ""
+    ident: str = ""
+    action: str = ""
+
+
+def failed(events: Iterable[SyncEvent]) -> bool:
+    return any(e.status == "failed" for e in events)
+
+
+def _plan(alerts, recommendations, install_all: bool):
+    """(maps, recs_to_install, events, abort) with no instance call.
+
+    maps: alert name -> priority map, for every alert that resolves.
+    abort: a recommendation to be sent has a key content import refuses.
+    """
+    rec_by_name = {r.name: r for r in recommendations}
+    events: List[SyncEvent] = []
+    maps: Dict[str, Dict[str, int]] = {}
+    for a in alerts:
+        try:
+            maps[a.name] = a.recommendation_priority_map(rec_by_name)
+        except AlertValidationError as exc:
+            events.append(SyncEvent("failed", "alert", a.name, str(exc)))
+    if install_all:
+        to_install = list(recommendations)
+    else:
+        wanted = {k for m in maps.values() for k in m}
+        to_install = [r for r in recommendations if r.id in wanted]
+    abort = False
+    for r in to_install:
+        problem = content_import_key_problem(r.id)
+        if problem:
+            abort = True
+            events.append(SyncEvent("failed", "recommendation", r.name,
+                                    f"{problem}. Nothing was sent.", ident=r.id))
+    return maps, to_install, events, abort
+
+
+def _install_recommendations(client, recs) -> Tuple[List[SyncEvent], Set[str]]:
+    """Import ``recs`` and verify each key. Returns events and the keys that
+    did not install."""
+    events: List[SyncEvent] = []
+    keys = {r.id for r in recs}
+    try:
+        result = client.import_recommendations(recs)
+    except VCFOpsAlertsError as exc:
+        events.append(SyncEvent("failed", "import", "recommendation import", str(exc)))
+        return events, keys
+    for s in (result or {}).get("operationSummaries") or []:
+        if isinstance(s, dict) and s.get("contentType") == "RECOMMENDATION_DEFINITIONS":
+            events.append(SyncEvent(
+                "info", "import", "RECOMMENDATION_DEFINITIONS",
+                f"state={s.get('state')} imported={s.get('imported')} "
+                f"skipped={s.get('skipped')} failed={s.get('failed')} total={s.get('total')}"))
+    problems = recommendation_import_problems(result, len(recs))
+    if problems:
+        for p in problems:
+            events.append(SyncEvent("failed", "import", "recommendation import", p))
+        return events, keys
+    missing: Set[str] = set()
+    for r in recs:
+        try:
+            found = client.get_recommendation(r.id)
+        except VCFOpsAlertsError as exc:
+            events.append(SyncEvent("failed", "recommendation", r.name, str(exc), ident=r.id))
+            missing.add(r.id)
+            continue
+        if found is None:
+            events.append(SyncEvent(
+                "failed", "recommendation", r.name,
+                "the import reported it imported, but GET /api/recommendations/"
+                f"{r.id} answers 404", ident=r.id))
+            missing.add(r.id)
+        else:
+            events.append(SyncEvent("ok", "recommendation", r.name, "present on the instance",
+                                    ident=r.id, action="imported"))
+    return events, missing
+
+
+def sync_alerts(client, alerts, recommendations, *, install_all: bool = False) -> List[SyncEvent]:
+    """Install the recommendations, then each alert with its attachment,
+    then check each attachment. ``recommendations`` is every Recommendation
+    the alerts may reference; only the referenced ones are imported unless
+    ``install_all`` (bundle sync, which installs what the manifest lists).
+    Any ``failed`` event means the sync did not fully apply."""
+    alerts = list(alerts)
+    recommendations = list(recommendations)
+    maps, to_install, events, abort = _plan(alerts, recommendations, install_all)
+    if abort:
+        return events
+
+    try:
+        sym_map = client.get_symptom_name_to_id_map()
+    except VCFOpsAlertsError as exc:
+        events.append(SyncEvent("failed", "symptoms", "symptom resolution", str(exc)))
+        return events
+
+    not_installed: Set[str] = set()
+    if to_install:
+        rec_events, not_installed = _install_recommendations(client, to_install)
+        events.extend(rec_events)
+
+    rec_by_name = {r.name: r for r in recommendations}
+    for a in alerts:
+        if a.name not in maps:
+            continue  # refused in _plan
+        want = maps[a.name]
+        blocked = sorted(k for k in want if k in not_installed)
+        if blocked:
+            events.append(SyncEvent(
+                "failed", "alert", a.name,
+                f"not synced: recommendation(s) {', '.join(blocked)} did not install"))
+            continue
+        try:
+            wire = a.to_wire(sym_map, rec_by_name)
+        except AlertValidationError as exc:
+            events.append(SyncEvent("failed", "alert", a.name, str(exc)))
+            continue
+        try:
+            existing = client.find_by_name(a.name)
+            if existing:
+                result = client.update_alert(existing["id"], wire)
+                action, aid = "updated", existing["id"]
+            else:
+                result = client.create_alert(wire)
+                action, aid = "created", (result or {}).get("id")
+        except VCFOpsAlertsError as exc:
+            events.append(SyncEvent("failed", "alert", a.name, str(exc)))
+            continue
+        n = len(want)
+        events.append(SyncEvent(
+            "ok", "alert", a.name,
+            f"recommendations: {n} attached" if n else "recommendations: none",
+            ident=aid or "", action=action))
+        if existing:
+            for key in sorted(set(readback_priority_map(existing)) - set(want)):
+                events.append(SyncEvent(
+                    "warn", "detach", a.name,
+                    "was attached on the instance and is not named in the YAML",
+                    ident=key, action="detached"))
+        if not aid:
+            events.append(SyncEvent("failed", "alert", a.name,
+                                    f"{action}, but the response carries no id to read back"))
+            continue
+        try:
+            back = client.get_alert(aid)
+        except VCFOpsAlertsError as exc:
+            events.append(SyncEvent("failed", "alert", a.name,
+                                    f"{action}, but the read-back failed: {exc}", ident=aid))
+            continue
+        mismatch = priority_map_mismatch(want, back)
+        if mismatch:
+            events.append(SyncEvent("failed", "alert", a.name,
+                                    f"{action}, but {mismatch}", ident=aid))
+    return events
+
+
+def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) -> List[SyncEvent]:
+    """Delete ``alert`` (an instance alert body with ``id`` and ``states``),
+    then each recommendation it had attached whose key is in ``owned_keys``
+    (the factory's), unforced, re-reading each to confirm it is gone.
+    Recommendations the factory does not define are kept."""
+    events: List[SyncEvent] = []
+    name, aid = alert.get("name", "?"), alert["id"]
+    attached = sorted(readback_priority_map(alert))
+    try:
+        client.delete_alert(aid)
+    except VCFOpsAlertsError as exc:
+        events.append(SyncEvent("failed", "alert", name, str(exc), ident=aid))
+        return events
+    events.append(SyncEvent("ok", "alert", name, "", ident=aid, action="deleted"))
+    for key in attached:
+        if key not in owned_keys:
+            events.append(SyncEvent("info", "recommendation", key,
+                                    "kept: not a recommendation the factory defines",
+                                    ident=key, action="kept"))
+            continue
+        try:
+            outcome, text = client.delete_recommendation(key)
+            if outcome == "referenced":
+                events.append(SyncEvent("info", "recommendation", key,
+                                        f"kept: another alert still references it ({text})",
+                                        ident=key, action="kept"))
+                continue
+            if client.get_recommendation(key) is not None:
+                events.append(SyncEvent("failed", "recommendation", key,
+                                        "DELETE answered success but it is still on the instance",
+                                        ident=key))
+                continue
+        except VCFOpsAlertsError as exc:
+            events.append(SyncEvent("failed", "recommendation", key, str(exc), ident=key))
+            continue
+        events.append(SyncEvent("ok", "recommendation", key, "", ident=key, action="deleted"))
+    return events
+
+
+def format_event(e: SyncEvent) -> Optional[str]:
+    """The CLI line for ``e`` (stdout unless ``failed``)."""
+    if e.status == "failed":
+        what = f"recommendation {e.name} ({e.ident})" if e.kind == "recommendation" and e.ident \
+            and e.ident != e.name else e.name
+        return f"FAILED   {what}: {e.message}"
+    if e.kind == "import":
+        return f"  {e.name:27s} {e.message}"
+    if e.kind == "detach":
+        return f"detached  {e.ident}  from {e.name}: {e.message}"
+    if e.kind == "recommendation":
+        label = e.name if e.name != e.ident else ""
+        tail = f"  {e.message}" if e.message else ""
+        return f"{(e.action or 'ok'):8s}  {e.ident}  {label}{tail}".rstrip()
+    tail = f"  {e.message}" if e.message else ""
+    return f"{(e.action or e.status):8s}  {e.ident}  {e.name}{tail}"
