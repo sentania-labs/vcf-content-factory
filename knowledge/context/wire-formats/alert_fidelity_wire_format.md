@@ -182,8 +182,13 @@ Live result, measured 2026-11-14: a pak carrying a minted key of this form
 (`Recommendation-df-VMWARE-<uuid5>`) was installed fresh on VCF Operations
 9.0.2 and 9.1.1. On both, the alert that references the recommendation
 imported with its symptom set and the recommendation attached, with no
-"Invalid format" line in the appliance logs. Not measured: 8.18.7, a kind
-segment other than `VMWARE`, and the REST and content-zip sync paths.
+"Invalid format" line in the appliance logs. Not measured on the pak path:
+8.18.7 and a kind segment other than `VMWARE`. The REST and content-zip
+paths were measured 2026-12-14 on 8.18.7 and 9.0.2
+(`recommendation_sync_wire_format.md`): REST cannot create under a given
+key, content import keeps a `df` or `ud` key verbatim with any kind
+segment, and content import **fails the whole file on a bare key** (the
+pak path accepts one).
 
 The recommendation's YAML `adapter_kind`, and so the kind segment, does not
 depend on the order of the alerts that reference it: the one kind when they
