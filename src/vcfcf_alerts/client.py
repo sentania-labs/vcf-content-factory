@@ -19,7 +19,8 @@ Recommendations (issue #346, recommendation_sync_wire_format.md):
   POST   /api/content/operations/import   recommendationdefs.xml (creates
                                           under the factory key; REST POST
                                           cannot, it assigns its own id)
-  GET    /api/recommendations/{key}       verify one exists
+  GET    /api/recommendations?id=...      verify presence (the by-key GET's
+                                          answers are not measured)
   DELETE /api/recommendations/{key}       never with force=true
 """
 from __future__ import annotations
@@ -138,22 +139,32 @@ class VCFOpsAlertsClient(VCFOpsClient):
             )
         return r.json()
 
-    def get_recommendation(self, key: str) -> Optional[dict]:
-        """GET one recommendation by key; None on 404."""
-        r = self._request("GET", f"/api/recommendations/{quote(key, safe='')}")
-        if r.status_code == 404:
-            return None
+    def recommendations_present(self, keys) -> set:
+        """The subset of ``keys`` present on the instance, from the list
+        endpoint filtered by id (``GET /api/recommendations?id=..``,
+        repeatable). The list form is the measured one; what
+        ``GET /api/recommendations/{key}`` answers for a missing key is not
+        recorded (the spec documents only 200). Only ids in the response
+        that were asked for count, so a server that ignored the filter
+        still gives the right answer. Raises on any non-200."""
+        keys = list(keys)
+        if not keys:
+            return set()
+        r = self._request("GET", "/api/recommendations", params={"id": keys})
         if r.status_code != 200:
             raise VCFOpsAlertsError(
-                f"read recommendation {key} failed ({r.status_code}): {r.text}"
+                f"list recommendations failed ({r.status_code}): {r.text}"
             )
-        return r.json()
+        body = r.json() or {}
+        found = {item.get("id") for item in (body.get("recommendations") or [])
+                 if isinstance(item, dict)}
+        return {k for k in keys if k in found}
 
     def delete_recommendation(self, key: str) -> Tuple[str, str]:
         """DELETE one recommendation, never forced.
 
         Returns ``("deleted", "")`` on 200/204 (204 also answers an unknown
-        key, so callers re-read to confirm), or ``("referenced", text)`` on
+        key, so callers re-read with :meth:`recommendations_present`), or ``("referenced", text)`` on
         the 500 "is referenced by Alert Definition(s)": another alert still
         uses it. ``force=true`` would delete it anyway and leave a dangling id
         in every alert's map, failing that alert's next PUT, so it is never
@@ -171,8 +182,11 @@ class VCFOpsAlertsClient(VCFOpsClient):
     def import_recommendations(self, recommendations) -> dict:
         """Import ``recommendations`` by content zip and return the import
         result (unchecked: see ``recommendation_import_problems``). The zip
-        builder refuses a bare key before anything is sent; the stock-id
-        guard runs inside ``import_content_zip``."""
+        builder refuses a bare key before anything is sent. The stock-id
+        guard runs inside ``import_content_zip``, but its baseline holds no
+        recommendation ids, so it does not stop a key that collides with a
+        product recommendation; ``sync_alerts`` refuses a key already
+        attached to an alert the factory does not define."""
         from vcfcf_core.alerts.recommendation_import import build_recommendation_import_zip
         from vcfcf_dashboards.client import (
             discover_marker_filename,

@@ -67,6 +67,29 @@ def _collect_repo_recommendations() -> List[Recommendation]:
         return []
 
 
+def sync_refusal_warnings(defs, recs) -> List[str]:
+    """What ``sync`` would refuse in ``defs`` / ``recs``, one message each:
+    an alert whose recommendations do not resolve to keys with priorities
+    the Suite API takes (inline legacy form, gap or no 1, a non-factory
+    name), and a recommendation key content import fails the whole file on.
+    Offline: the same checks sync runs before it sends anything."""
+    from vcfcf_core.alerts.recommendation_import import content_import_key_problem
+
+    rec_map = {r.name: r for r in recs}
+    out: List[str] = []
+    for d in defs:
+        try:
+            d.recommendation_priority_map(rec_map)
+        except AlertValidationError as e:
+            out.append(str(e))
+    for r in recs:
+        problem = content_import_key_problem(r.id)
+        if problem:
+            src = r.source_file or r.name
+            out.append(f"{src}: recommendation {r.name!r}: {problem}")
+    return out
+
+
 def cmd_validate(args) -> int:
     validate_profile_arg(args)  # validate --profile name if supplied; exits on unknown profile
     try:
@@ -99,6 +122,12 @@ def cmd_validate(args) -> int:
         except AlertValidationError as e:
             print(f"INVALID: {e}", file=sys.stderr)
             rc = 1
+
+    # What sync refuses (issue #346), said at validate time. A warning, not
+    # INVALID: the pak / XML path tolerates some of it, and existing content
+    # (legacy inline recommendations) still validates while it migrates.
+    for msg in sync_refusal_warnings(defs, repo_recs):
+        print(f"WARN: sync will refuse: {msg}", file=sys.stderr)
 
     # Stock content ids (#345): no alert or recommendation may ship under a
     # stock id (ids as rendered into AlertContent.xml / a pak). Checked

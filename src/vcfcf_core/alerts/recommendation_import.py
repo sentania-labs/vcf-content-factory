@@ -14,7 +14,8 @@ recommendation_sync_wire_format.md``):
   fails the whole file without a word: the summary says ``state: FAILED``,
   ``failed: 0``, ``errorMessages: []``, under a top-level ``FINISHED``. The
   zip builder refuses such a key, and the result check reads each summary's
-  ``state`` and requires ``imported == total``.
+  ``state`` and requires ``imported + skipped == total`` with no failures;
+  presence is then read back per key.
 - An alert's attachment is ``states[0].recommendationPriorityMap``; the key
   is absent on read-back when nothing is attached.
 """
@@ -100,13 +101,17 @@ def _count(value):
 
 
 def recommendation_import_problems(result, sent: int) -> List[str]:
-    """Every reason the import ``result`` does not prove that all ``sent``
-    recommendations imported; empty when it does.
+    """Every reason the import ``result`` does not show that all ``sent``
+    recommendations reached the importer cleanly; empty when it does.
 
-    Success is exactly: top-level ``state`` FINISHED, and every
+    Accepted: top-level ``state`` FINISHED, and every
     RECOMMENDATION_DEFINITIONS summary (at least one) with ``state``
-    FINISHED and ``imported == total == sent``. ``failed: 0`` alone proves
-    nothing: the bare-key failure reports it.
+    FINISHED, ``failed == 0`` and ``imported + skipped == total == sent``.
+    ``failed: 0`` alone proves nothing: the bare-key failure reports it under
+    a FAILED summary state. ``skipped`` is accepted because what the importer
+    reports for re-imported, unchanged text is not measured; a skip is
+    surfaced by :func:`recommendation_import_skipped`, and presence is
+    decided by reading each key back, not by these counters.
     """
     if not isinstance(result, dict):
         return [f"the import returned no readable result ({result!r})"]
@@ -114,8 +119,7 @@ def recommendation_import_problems(result, sent: int) -> List[str]:
     if result.get("state") != "FINISHED":
         out.append(f"the import task ended in state {result.get('state')!r}, not FINISHED"
                    f" (errorCode {result.get('errorCode')!r})")
-    summaries = [s for s in (result.get("operationSummaries") or [])
-                 if isinstance(s, dict) and s.get("contentType") == RECOMMENDATION_CONTENT_TYPE]
+    summaries = _summaries(result)
     if not summaries:
         out.append(f"the import result has no {RECOMMENDATION_CONTENT_TYPE} summary, so "
                    f"nothing shows the recommendations imported")
@@ -129,14 +133,37 @@ def recommendation_import_problems(result, sent: int) -> List[str]:
                        f"({shown}){tail}. A FAILED summary with failed=0 is how a key "
                        f"the importer refuses shows up: none of the file was created")
             continue
+        # total and imported must be present; an absent skipped or failed is 0.
         total, imported = _count(counts["total"]), _count(counts["imported"])
-        if total is None or imported is None:
+        skipped = 0 if counts["skipped"] is None else _count(counts["skipped"])
+        failed = 0 if counts["failed"] is None else _count(counts["failed"])
+        if None in (total, imported, skipped, failed):
             out.append(f"{RECOMMENDATION_CONTENT_TYPE} summary counters are not whole "
                        f"numbers ({shown}){tail}")
-        elif imported != total or total != sent:
-            out.append(f"{RECOMMENDATION_CONTENT_TYPE}: imported {imported} of total "
-                       f"{total}, {sent} sent ({shown}){tail}")
+        elif failed:
+            out.append(f"{RECOMMENDATION_CONTENT_TYPE}: {failed} failed ({shown}){tail}")
+        elif imported + skipped != total or total != sent:
+            out.append(f"{RECOMMENDATION_CONTENT_TYPE}: imported {imported} + skipped "
+                       f"{skipped} of total {total}, {sent} sent ({shown}){tail}")
     return out
+
+
+def recommendation_import_skipped(result) -> int:
+    """How many recommendations the RECOMMENDATION_DEFINITIONS summaries
+    report skipped (0 when unreadable). A skipped key may be present with
+    its old text; the caller warns and reads the key back."""
+    n = 0
+    for s in _summaries(result):
+        c = _count(s.get("skipped")) if s.get("skipped") is not None else 0
+        n += c or 0
+    return n
+
+
+def _summaries(result) -> list:
+    if not isinstance(result, dict):
+        return []
+    return [s for s in (result.get("operationSummaries") or [])
+            if isinstance(s, dict) and s.get("contentType") == RECOMMENDATION_CONTENT_TYPE]
 
 
 def readback_priority_map(alert: dict) -> Dict[str, int]:

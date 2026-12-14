@@ -33,7 +33,9 @@ from vcfcf_core.alerts.recommendation_import import (
     priority_map_mismatch,
     readback_priority_map,
     recommendation_import_problems,
+    recommendation_import_skipped,
 )
+from vcfcf_core.naming import is_factory_name
 
 from .client import VCFOpsAlertsError
 from .loader import AlertValidationError
@@ -60,7 +62,7 @@ def failed(events: Iterable[SyncEvent]) -> bool:
     return any(e.status == "failed" for e in events)
 
 
-def _plan(alerts, recommendations, install_all: bool):
+def _plan(alerts, recommendations, install_all: bool, source: Optional[str] = None):
     """(maps, recs_to_install, events, abort) with no instance call.
 
     maps: alert name -> priority map, for every alert that resolves.
@@ -71,7 +73,7 @@ def _plan(alerts, recommendations, install_all: bool):
     maps: Dict[str, Dict[str, int]] = {}
     for a in alerts:
         try:
-            maps[a.name] = a.recommendation_priority_map(rec_by_name)
+            maps[a.name] = a.recommendation_priority_map(rec_by_name, source=source)
         except AlertValidationError as exc:
             events.append(SyncEvent("failed", "alert", a.name, str(exc)))
     if install_all:
@@ -110,19 +112,26 @@ def _install_recommendations(client, recs) -> Tuple[List[SyncEvent], Set[str]]:
         for p in problems:
             events.append(SyncEvent("failed", "import", "recommendation import", p))
         return events, keys
+    skipped = recommendation_import_skipped(result)
+    if skipped:
+        # Unmeasured for recommendations: a re-import of unchanged text may
+        # report skipped. Present is decided by the read-back below.
+        events.append(SyncEvent(
+            "warn", "import", "recommendation import",
+            f"{skipped} of {len(recs)} skipped by the importer: present if the "
+            f"read-back finds them, but their text may not have been updated"))
+    try:
+        present = client.recommendations_present(sorted(keys))
+    except VCFOpsAlertsError as exc:
+        events.append(SyncEvent("failed", "import", "recommendation read-back", str(exc)))
+        return events, keys
     missing: Set[str] = set()
     for r in recs:
-        try:
-            found = client.get_recommendation(r.id)
-        except VCFOpsAlertsError as exc:
-            events.append(SyncEvent("failed", "recommendation", r.name, str(exc), ident=r.id))
-            missing.add(r.id)
-            continue
-        if found is None:
+        if r.id not in present:
             events.append(SyncEvent(
                 "failed", "recommendation", r.name,
-                "the import reported it imported, but GET /api/recommendations/"
-                f"{r.id} answers 404", ident=r.id))
+                "the import finished, but GET /api/recommendations?id= does not "
+                "list it", ident=r.id))
             missing.add(r.id)
         else:
             events.append(SyncEvent("ok", "recommendation", r.name, "present on the instance",
@@ -130,15 +139,38 @@ def _install_recommendations(client, recs) -> Tuple[List[SyncEvent], Set[str]]:
     return events, missing
 
 
-def sync_alerts(client, alerts, recommendations, *, install_all: bool = False) -> List[SyncEvent]:
+def _foreign_attachments(client, keys: Set[str], factory_alert_names: Set[str]):
+    """``{key: [alert name, ...]}`` for each of ``keys`` already attached
+    to an alert the factory does not define (name not factory-prefixed and
+    not among the alerts being synced). One ``list_alerts`` pass.
+
+    The stock-id guard's baseline holds no recommendation ids, so this is
+    what stops an import (``force=true``, upsert by key) from rewriting a
+    recommendation the product or someone else owns."""
+    out: Dict[str, List[str]] = {}
+    for ad in client.list_alerts():
+        name = ad.get("name") or ""
+        if is_factory_name(name) or name in factory_alert_names:
+            continue
+        for key in readback_priority_map(ad):
+            if key in keys:
+                out.setdefault(key, []).append(name or ad.get("id", "?"))
+    return out
+
+
+def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
+                recommendation_source: Optional[str] = None) -> List[SyncEvent]:
     """Install the recommendations, then each alert with its attachment,
     then check each attachment. ``recommendations`` is every Recommendation
     the alerts may reference; only the referenced ones are imported unless
     ``install_all`` (bundle sync, which installs what the manifest lists).
-    Any ``failed`` event means the sync did not fully apply."""
+    ``recommendation_source`` names where they came from in a missing-
+    reference message. Any ``failed`` event means the sync did not fully
+    apply."""
     alerts = list(alerts)
     recommendations = list(recommendations)
-    maps, to_install, events, abort = _plan(alerts, recommendations, install_all)
+    maps, to_install, events, abort = _plan(alerts, recommendations, install_all,
+                                            recommendation_source)
     if abort:
         return events
 
@@ -150,8 +182,26 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False) -
 
     not_installed: Set[str] = set()
     if to_install:
-        rec_events, not_installed = _install_recommendations(client, to_install)
+        try:
+            foreign = _foreign_attachments(client, {r.id for r in to_install},
+                                           {a.name for a in alerts})
+        except VCFOpsAlertsError as exc:
+            events.append(SyncEvent("failed", "import", "recommendation import",
+                                    f"cannot check who uses the keys, nothing imported: {exc}"))
+            foreign, to_install = {}, []
+            not_installed = {k for m in maps.values() for k in m}
+        for r in [r for r in to_install if r.id in foreign]:
+            events.append(SyncEvent(
+                "failed", "recommendation", r.name,
+                f"key already attached to {', '.join(sorted(foreign[r.id]))}, an alert the "
+                f"factory does not define; importing would rewrite that recommendation. "
+                f"Not sent", ident=r.id))
+            not_installed.add(r.id)
+        to_install = [r for r in to_install if r.id not in foreign]
+    if to_install:
+        rec_events, missing = _install_recommendations(client, to_install)
         events.extend(rec_events)
+        not_installed |= missing
 
     rec_by_name = {r.name: r for r in recommendations}
     for a in alerts:
@@ -235,7 +285,7 @@ def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) 
                                         f"kept: another alert still references it ({text})",
                                         ident=key, action="kept"))
                 continue
-            if client.get_recommendation(key) is not None:
+            if key in client.recommendations_present([key]):
                 events.append(SyncEvent("failed", "recommendation", key,
                                         "DELETE answered success but it is still on the instance",
                                         ident=key))
@@ -253,6 +303,8 @@ def format_event(e: SyncEvent) -> Optional[str]:
         what = f"recommendation {e.name} ({e.ident})" if e.kind == "recommendation" and e.ident \
             and e.ident != e.name else e.name
         return f"FAILED   {what}: {e.message}"
+    if e.kind == "import" and e.status == "warn":
+        return f"WARN     {e.name}: {e.message}"
     if e.kind == "import":
         return f"  {e.name:27s} {e.message}"
     if e.kind == "detach":

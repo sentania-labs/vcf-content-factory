@@ -265,13 +265,18 @@ path (inferred for the pak path, which was not re-measured here).
    recommendations (`Recommendation.id` keys, the renderer's
    `<Recommendations>` block) into `recommendationdefs.xml` plus marker and
    `configuration.json`; import with `force=true` through
-   `vcfcf_dashboards.client.import_content_zip` (stock-id guard included).
+   `vcfcf_dashboards.client.import_content_zip`. (The stock-id guard runs
+   there, but its baseline holds no recommendation ids, so it does not stop
+   a factory key that collides with a product recommendation; see
+   Implemented below.)
    Upsert key is the factory key; re-import is the update. Refuse a bare key
    before sending (content import fails the whole file on one). Check the
    `RECOMMENDATION_DEFINITIONS` summary: `state == FINISHED` and
    `imported == total`, else fail naming the file.
-2. **Verify each key** with `GET /api/recommendations/{key}` (200); report
-   per recommendation. Do not compare the description.
+2. **Verify each key**; report per recommendation. Do not compare the
+   description. (The by-key `GET /api/recommendations/{key}` was not
+   measured, for a present or a missing key, and the spec documents only
+   200; the list form `GET /api/recommendations?id=...` is the one to use.)
 3. **Alerts by REST as today**, adding to the state
    `"recommendationPriorityMap": {<key>: <priority>, ...}` on both `POST` and
    `PUT`, priorities from the YAML (must start at 1 and be continuous). An
@@ -305,12 +310,21 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   built-in recommendation cannot be referenced by name), and the legacy
   inline `{description: ...}` form (per alert).
 - **Import check:** top-level FINISHED, every RECOMMENDATION_DEFINITIONS
-  summary FINISHED with `imported == total == sent`. Not measured: what the
-  summary says on a re-import of unchanged text (if it reports `skipped`, a
-  second sync fails this check and the rule needs revisiting).
-- **Delete** (`vcfcf_alerts delete`): alert, then each attached key that a
-  factory recommendation file defines, unforced, each re-read to confirm a
-  404; other keys are kept and named.
+  summary FINISHED with `failed == 0` and `imported + skipped == total ==
+  sent`. `skipped > 0` is a WARN, not an error: what the importer reports
+  for a re-import of unchanged text is not measured. Presence is decided by
+  reading the keys back with `GET /api/recommendations?id=...` (the list
+  form; the by-key GET is unmeasured), not by the counters.
+- **Collision guard:** before importing, one `GET /api/alertdefinitions`
+  pass; a key already attached to an alert the factory does not define
+  (name not factory-prefixed and not among the alerts being synced) is
+  refused, because a `force=true` import would rewrite that recommendation.
+  This stands in for the stock-id guard, whose baseline has no
+  recommendation ids (follow-up: add them).
+- **Delete** (`vcfcf_alerts delete`, and bundle uninstall through the alerts
+  handler): alert, then each attached key that a factory recommendation file
+  (or the bundle's manifest) defines, unforced, each re-listed to confirm it
+  is gone; other keys are kept and named.
 - The distribution installer (`templates/install.py`) is unchanged: its
   alerts still carry no map, and its PUT still detaches.
 

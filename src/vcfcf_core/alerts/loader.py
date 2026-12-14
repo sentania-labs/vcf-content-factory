@@ -409,7 +409,8 @@ class AlertDef:
         return out
 
     def recommendation_priority_map(
-        self, recommendation_map: Dict[str, "Recommendation"]
+        self, recommendation_map: Dict[str, "Recommendation"],
+        source: Optional[str] = None,
     ) -> Dict[str, int]:
         """``{recommendation key: priority}`` for the REST alert body.
 
@@ -419,7 +420,9 @@ class AlertDef:
         here, built-in names included. Priorities follow the measured
         Suite API rule: they start at 1 and leave no gap (equal priorities
         are allowed); anything else is a 400 (apiErrorCode 1501). Raises
-        AlertValidationError instead of dropping a reference.
+        AlertValidationError instead of dropping a reference. ``source``
+        names where ``recommendation_map`` came from in that message
+        (default ``recommendations/``).
         Wire format: knowledge/context/wire-formats/recommendation_sync_wire_format.md.
         """
         src = self.source_path or self.name
@@ -434,7 +437,7 @@ class AlertDef:
         for ref in self.recommendations:
             rec = recommendation_map.get(ref.name)
             if rec is None:
-                where = ("not in recommendations/" if is_factory_name(ref.name) else
+                where = (f"not in {source or 'recommendations/'}" if is_factory_name(ref.name) else
                          "not a recommendation the factory defines (a built-in "
                          "recommendation has no name the Suite API can look up, so "
                          "the REST body cannot reference it)")

@@ -516,8 +516,12 @@ def uninstall_bundle(
             names = yaml_paths
 
         print(f"\n  [{content_type}] deleting {len(names)} item(s)...")
+        # The alerts handler deletes the bundle's recommendations after the
+        # alerts that used them (issue #346).
+        extra = ({"recommendations": list(getattr(bundle, "recommendations", None) or [])}
+                 if content_type == "alerts" else {})
         try:
-            result = handler.delete(names, session, force=force)
+            result = handler.delete(names, session, force=force, **extra)
         except Exception as exc:  # noqa: BLE001
             _print_fail(f"{content_type}: unexpected error: {exc}")
             any_failure = True

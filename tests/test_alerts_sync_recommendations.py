@@ -68,7 +68,7 @@ class FakeOps:
     """The Suite API endpoints alert sync touches, with recorded bodies."""
 
     def __init__(self, *, import_summary=None, alerts=None, recs=None,
-                 readback_override=None, referenced=()):
+                 readback_override=None, referenced=(), bykey_missing_status=404):
         self.headers = {}
         self.calls = []          # (method, path, body)
         self.alerts = {a["id"]: a for a in (alerts or [])}
@@ -76,6 +76,9 @@ class FakeOps:
         self.import_summary = import_summary    # None: import as sent
         self.readback_override = readback_override
         self.referenced = set(referenced)
+        # What GET /api/recommendations/{key} answers for a missing key: not
+        # measured (the spec documents only 200), so tests try 500 too.
+        self.bykey_missing_status = bykey_missing_status
         self.imported_zip = None
         self._import_end = 0
         self._last_import = None
@@ -103,12 +106,18 @@ class FakeOps:
                     return _Resp(200, {"state": "FINISHED", "endTime": 0})
                 return _Resp(200, self._last_import)
             return self._do_import(kw)
+        if path == "/api/recommendations" and method == "GET":
+            # The list form, filtered by repeatable id (spec; measured list).
+            ids = (kw.get("params") or {}).get("id")
+            ids = [ids] if isinstance(ids, str) else list(ids or self.recs)
+            return _Resp(200, {"recommendations": [
+                {"id": k, "description": self.recs[k]} for k in ids if k in self.recs]})
         if path.startswith("/api/recommendations/"):
             key = path.rsplit("/", 1)[1]
             if method == "GET":
                 if key in self.recs:
                     return _Resp(200, {"id": key, "description": self.recs[key]})
-                return _Resp(404, {"message": "not found"})
+                return _Resp(self.bykey_missing_status, {"message": "not found"})
             if method == "DELETE":
                 if key in self.referenced:
                     return _Resp(500, text=json.dumps({"moreInformation": [{
@@ -271,7 +280,8 @@ def test_import_result_rules():
           "imported": 2, "skipped": 0, "failed": 0, "total": 2, "errorMessages": []}
     assert recommendation_import_problems({"state": "FINISHED", "operationSummaries": [ok]}, 2) == []
     assert recommendation_import_problems({"state": "FINISHED", "operationSummaries": [ok]}, 3)
-    short = dict(ok, imported=1, skipped=1)
+    # imported + skipped short of total (one neither imported nor skipped).
+    short = dict(ok, imported=1, skipped=0)
     assert recommendation_import_problems({"state": "FINISHED", "operationSummaries": [short]}, 2)
     assert recommendation_import_problems({"state": "FINISHED", "operationSummaries": []}, 2)
     assert recommendation_import_problems({"state": "FAILED", "operationSummaries": [ok]}, 2)
@@ -307,8 +317,7 @@ def test_import_zip_shape_and_verify(repo, monkeypatch, capsys):
         assert json.loads(z.read("configuration.json")) == {"recommendations": 2, "type": "CUSTOM"}
         xml = z.read("recommendationdefs.xml").decode()
     assert f'key="{K1}"' in xml and f'key="{K2}"' in xml and "<alertContent>" in xml
-    gets = [p for m, p, _ in fake.calls if m == "GET" and p.startswith("/api/recommendations/")]
-    assert sorted(gets) == sorted([f"/api/recommendations/{K1}", f"/api/recommendations/{K2}"])
+    assert ("GET", "/api/recommendations", None) in fake.calls
     assert f"imported  {K1}  {R1}" in out and f"imported  {K2}  {R2}" in out
 
 
@@ -324,7 +333,7 @@ def test_verify_404_after_import_is_an_error(repo, monkeypatch, capsys):
     fake._do_import = lose_it
     rc = _run_sync(monkeypatch, fake)
     err = capsys.readouterr().err
-    assert rc == 1 and "answers 404" in err
+    assert rc == 1 and "does not list it" in err
     assert fake.sent("POST", "/api/alertdefinitions") == []
 
 
@@ -564,3 +573,198 @@ def test_bundle_syncer_passes_recommendations_and_stops_warning(repo, monkeypatc
     assert rc == 0
     assert got["recs"] == [R1]
     assert "'recommendations'" not in out
+
+
+# ---------------------------------------------------------------------------
+# Review round (framework-reviewer, 2026-12-14)
+# ---------------------------------------------------------------------------
+
+def _skipped_summary(n):
+    return {"contentType": "RECOMMENDATION_DEFINITIONS", "state": "FINISHED",
+            "imported": 0, "skipped": n, "failed": 0, "total": n, "errorMessages": []}
+
+
+def test_b1_skipped_reimport_still_updates_the_alert(repo, monkeypatch, capsys):
+    """Re-import of unchanged text may answer skipped (unmeasured): a WARN,
+    the keys are read back, and the alert is still PUT."""
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "already there"},
+                   import_summary=_skipped_summary(1))
+    rc = _run_sync(monkeypatch, fake)
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert "WARN     recommendation import: 1 of 1 skipped" in out
+    (body,) = fake.sent("PUT", "/api/alertdefinitions")
+    assert body["states"][0]["recommendationPriorityMap"] == {K1: 1}
+
+
+def test_b1_skipped_but_absent_is_an_error(repo, monkeypatch, capsys):
+    """The read-back, not the counters, decides presence."""
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    fake = FakeOps(import_summary=_skipped_summary(1))
+    rc = _run_sync(monkeypatch, fake)
+    err = capsys.readouterr().err
+    assert rc == 1 and "does not list it" in err
+    assert fake.sent("POST", "/api/alertdefinitions") == []
+
+
+def test_b1_failed_counter_and_shortfall_are_errors():
+    rip = _ri().recommendation_import_problems
+    base = dict(_skipped_summary(2), imported=1, skipped=1)
+    assert rip({"state": "FINISHED", "operationSummaries": [base]}, 2) == []
+    assert rip({"state": "FINISHED", "operationSummaries": [dict(base, failed=1, total=3)]}, 3)
+    assert rip({"state": "FINISHED", "operationSummaries": [dict(base, skipped=0)]}, 2)
+
+
+def test_w1_sync_verify_ignores_bykey_get(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    fake = FakeOps(bykey_missing_status=500)
+    rc = _run_sync(monkeypatch, fake)
+    assert rc == 0, capsys.readouterr().err
+    assert not [p for m, p, _ in fake.calls if m == "GET" and p.startswith("/api/recommendations/")]
+
+
+def test_w1_delete_with_bykey_500_for_missing_key_succeeds(repo, monkeypatch, capsys):
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a"}, bykey_missing_status=500)
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert K1 not in fake.recs and f"deleted   {K1}" in out
+
+
+def _validate(capsys):
+    rc = alerts_cli.main(["validate"])
+    out, err = capsys.readouterr()
+    return rc, err
+
+
+def test_w2_validate_warns_on_inline_recommendations(repo, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"description": "do a thing"}]))
+    rc, err = _validate(capsys)
+    assert rc == 0
+    assert "WARN: sync will refuse:" in err and "inline" in err
+
+
+def test_w2_validate_warns_on_priority_gap(repo, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 2}]))
+    rc, err = _validate(capsys)
+    assert rc == 0 and "WARN: sync will refuse:" in err and "start at 1" in err
+
+
+def test_w2_validate_warns_on_builtin_reference(repo, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": "Restart the VM", "priority": 1}]))
+    rc, err = _validate(capsys)
+    assert rc == 0 and "WARN: sync will refuse:" in err and "built-in" in err
+
+
+def test_w2_validate_warns_on_bare_id(repo, capsys):
+    (repo / "content" / "recommendations" / "one.yaml").write_text(yaml.safe_dump(
+        {"name": R1, "description": "x", "adapter_kind": "VMWARE", "id": "probe346bare"}))
+    _write_alert(repo, _alert_doc())
+    rc, err = _validate(capsys)
+    assert rc == 0 and "WARN: sync will refuse:" in err and "probe346bare" in err
+
+
+def test_w2_validate_is_quiet_on_clean_alerts(repo, capsys):
+    _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    rc, err = _validate(capsys)
+    assert rc == 0 and "sync will refuse" not in err
+
+
+def test_w3_key_attached_to_foreign_alert_is_refused(repo, monkeypatch, capsys):
+    """A factory key already used by a non-factory alert (a stock key the
+    baseline does not cover) is not imported, and the alert needing it is
+    not sent."""
+    _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    stock = {"id": "AlertDefinition-stock-1", "name": "Host has too few CPUs",
+             "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[stock], recs={K1: "stock text"})
+    rc = _run_sync(monkeypatch, fake)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "Host has too few CPUs" in err and "would rewrite" in err
+    with zipfile.ZipFile(io.BytesIO(fake.imported_zip)) as z:
+        xml = z.read("recommendationdefs.xml").decode()
+    assert K1 not in xml and K2 in xml
+    assert fake.recs[K1] == "stock text"
+    assert fake.sent("POST", "/api/alertdefinitions") == []
+
+
+def test_w3_key_on_factory_alert_is_fine(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    other = {"id": "AlertDefinition-x", "name": "[VCF CF] Other Alert",
+             "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[other], recs={K1: "a"})
+    rc = _run_sync(monkeypatch, fake)
+    assert rc == 0, capsys.readouterr().err
+
+
+def test_w4_bundle_uninstall_deletes_alert_and_owned_recommendations(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=TWO_RECS))
+    recs = load_recommendations(repo / "content" / "recommendations")
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K2: 1, K1: 2}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "a", K2: "b"}, referenced={K2})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().delete([str(p)], object(), force=True, recommendations=recs)
+    assert all(i.status == "ok" for i in result.items), result.items
+    assert ALERT_ID not in fake.alerts
+    assert K1 not in fake.recs and K2 in fake.recs
+    deletes = [q for m, q, _ in fake.calls if m == "DELETE"]
+    assert deletes[0] == f"/api/alertdefinitions/{ALERT_ID}"
+    assert all("force" not in q for q in deletes)
+
+
+def test_w4_syncer_uninstall_passes_bundle_recommendations(repo, monkeypatch, capsys):
+    from vcfcf_packaging.handler import DeleteResult
+    from vcfcf_packaging.syncer import uninstall_bundle
+
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    manifest = repo / "bundles" / "b.yaml"
+    manifest.parent.mkdir()
+    manifest.write_text(yaml.safe_dump({
+        "name": "b", "description": "d",
+        "alerts": ["content/alerts/a.yaml"],
+        "recommendations": ["content/recommendations/one.yaml"],
+    }))
+    got = {}
+
+    class _H:
+        content_type, sync_order = "alerts", 6
+
+        def delete(self, names, session, force=False, recommendations=None):
+            got["recs"] = [r.id for r in recommendations]
+            return DeleteResult(content_type="alerts")
+
+    rc = uninstall_bundle(manifest.relative_to(repo), handlers=[_H()], session=object())
+    assert rc == 0 and got["recs"] == [K1]
+
+
+def test_n1_bundle_missing_reference_names_the_manifest(repo, monkeypatch):
+    p = _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    fake = FakeOps()
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().sync_loaded([load_file(p)], [str(p)], object(),
+                                         recommendations=[])
+    msgs = " ".join(i.message for i in result.items if i.status == "failed")
+    assert "bundle manifest" in msgs and "not in recommendations/" not in msgs
+
+
+def test_n2_failed_import_with_key_attached_leaves_attachment(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]))
+    existing = {"id": ALERT_ID, "name": "[VCF CF] Probe Alert",
+                "states": [{"recommendationPriorityMap": {K1: 1}}]}
+    fake = FakeOps(alerts=[existing], recs={K1: "old"},
+                   import_summary=dict(SILENT_FAIL))
+    rc = _run_sync(monkeypatch, fake)
+    assert rc == 1
+    assert fake.sent("PUT", "/api/alertdefinitions") == []
+    assert fake.alerts[ALERT_ID]["states"][0]["recommendationPriorityMap"] == {K1: 1}

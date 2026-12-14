@@ -21,7 +21,7 @@ from vcfcf_packaging.handler import (
 
 from .client import VCFOpsAlertsClient, VCFOpsAlertsError
 from .loader import AlertDef, AlertValidationError, load_file, load_recommendations
-from .sync import sync_alerts
+from .sync import delete_alert_and_recommendations, sync_alerts
 
 #: Where the path-only sync entry point reads recommendations from.
 DEFAULT_RECOMMENDATION_DIR = "content/recommendations"
@@ -84,7 +84,9 @@ class AlertsHandler(ContentHandler):
             )
             return result
 
-        for e in sync_alerts(client, alerts, recommendations, install_all=install_all):
+        source = "the bundle manifest's recommendations" if install_all else None
+        for e in sync_alerts(client, alerts, recommendations, install_all=install_all,
+                             recommendation_source=source):
             if e.status == "info":
                 continue
             if e.kind == "recommendation":
@@ -103,8 +105,26 @@ class AlertsHandler(ContentHandler):
         names: List[str],
         session,  # noqa: ANN001
         force: bool = False,
+        recommendations=None,
     ) -> DeleteResult:
+        """Delete each alert, then the factory recommendations it had
+        attached that no other alert uses (never forced; issue #346).
+
+        ``names`` are alert names or alert YAML paths (bundle uninstall
+        passes paths; each is loaded for its name). ``recommendations``: the
+        bundle's, whose keys are the ones this delete may remove; None loads
+        content/recommendations. ``force`` (skip the cross-bundle check) is
+        never passed on to a recommendation delete.
+        """
         result = DeleteResult(content_type=self.content_type)
+        if recommendations is None:
+            try:
+                recommendations = load_recommendations(DEFAULT_RECOMMENDATION_DIR)
+            except AlertValidationError as exc:
+                result.items.append(ItemResult(
+                    name="(recommendations)", status="failed", message=str(exc)))
+                return result
+        owned = {r.id for r in recommendations}
         try:
             client = VCFOpsAlertsClient.from_env()
         except VCFOpsAlertsError as exc:
@@ -114,23 +134,31 @@ class AlertsHandler(ContentHandler):
             return result
 
         for name in names:
+            path = Path(name)
+            if path.suffix in (".yaml", ".yml") and path.is_file():
+                try:
+                    # Only the name is needed; the bundle already enforced
+                    # its own prefix rule when it loaded.
+                    name = load_file(path, enforce_framework_prefix=False).name
+                except (AlertValidationError, Exception) as exc:
+                    result.items.append(
+                        ItemResult(name=str(path), status="failed", message=str(exc)))
+                    continue
             try:
                 ad = client.find_by_name(name)
-                if ad is None:
-                    result.items.append(
-                        ItemResult(
-                            name=name,
-                            status="skipped",
-                            message="not found on instance",
-                        )
-                    )
-                    continue
-                client.delete_alert(ad["id"])
-                result.items.append(ItemResult(name=name, status="ok"))
             except VCFOpsAlertsError as exc:
                 result.items.append(
-                    ItemResult(name=name, status="failed", message=str(exc))
-                )
+                    ItemResult(name=name, status="failed", message=str(exc)))
+                continue
+            if ad is None:
+                result.items.append(
+                    ItemResult(name=name, status="skipped", message="not found on instance"))
+                continue
+            for e in delete_alert_and_recommendations(client, ad, owned):
+                label = name if e.kind == "alert" else f"{name}: recommendation {e.ident}"
+                status = {"ok": "ok", "info": "ok"}.get(e.status, "failed")
+                result.items.append(ItemResult(name=label, status=status,
+                                               message=e.message or e.action))
         return result
 
 
