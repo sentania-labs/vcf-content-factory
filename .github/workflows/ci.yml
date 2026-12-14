@@ -402,8 +402,12 @@ jobs:
           set -euo pipefail
           L4J="$RUNNER_TEMP/log4j"
           mkdir -p "$L4J"
+          # Maven Central refuses a request now and then (curl exit 22 on
+          # one leg of three, twice on main on 2026-12-14). Retry before
+          # failing; the sha256 check below still decides what is accepted.
           for a in api core; do
-            curl -sfL -o "$L4J/log4j-$a-2.24.3.jar" \
+            curl -sfL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 \
+              -o "$L4J/log4j-$a-2.24.3.jar" \
               "https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-$a/2.24.3/log4j-$a-2.24.3.jar"
           done
           ( cd "$L4J" && sha256sum -c - <<'SUMS'
