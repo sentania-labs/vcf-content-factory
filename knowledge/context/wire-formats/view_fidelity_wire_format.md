@@ -440,14 +440,16 @@ bounds too. Since 2026-11-13:
 its comparison treats them as strings (`"1"` is not `"1.0"`), so a change of
 one character is a difference.
 
-**Known loss (not fixed):** the reverse paths (`/extract` through
-`extractor/extractor.py` and `dashboards/reverse.py` `_parse_bound`, and
-`extractor/reverse_local.py`) drop `isStringAttribute` entirely and read
-every numeric-looking bound through `float`. A string column extracted from
-a live instance comes back as `is_string_attribute` unset and
-`orange_bound: 0.0`, so it renders `isStringAttribute="false"` and
-`orangeBound="0.0"`: the string match changes and nothing reports it. Use
-`import-local` on an export when string-column bounds matter.
+The other reverse paths (`/extract` through `extractor/extractor.py`,
+`dashboards/reverse.py`, and `extractor/reverse_local.py`) do the same since
+issue #361: `isStringAttribute="true"` becomes `is_string_attribute: true`
+and each bound on that column stays the wire string; numeric columns are
+unchanged. All four paths share one test,
+`vcfcf_core.dashboards.loader.is_string_attribute` (exactly `"true"`;
+`importer.compare` re-exports it). Before #361 those three paths dropped the
+flag and read `"0"` as `0.0`, so the string match changed silently. They
+still drop a column's `isProperty="true"` (all three; it renders `false`),
+which `import-local` keeps.
 
 ## SDK pak owning SubjectType (not changed)
 

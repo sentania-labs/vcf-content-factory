@@ -58,6 +58,7 @@ from .loader import (
     ViewSubject,
     ViewColumn,
     ViewTimeWindow,
+    is_string_attribute,
     Widget,
     WidgetResourceKindRef,
     WidgetResourceRef,
@@ -489,11 +490,17 @@ def _parse_column_value_to_dataclass(value_elem) -> Optional[ViewColumn]:
     # Transform expression
     transform_expression: Optional[str] = props.get("transformExpression") or None
 
-    # Color bounds
+    # Color bounds. On a string attribute column VCF Ops matches each bound
+    # as text, so it stays the wire string (issue #361; the import-local
+    # rule, view_fidelity_wire_format.md §String-column bounds).
+    string_attr = is_string_attribute(props.get("isStringAttribute"))
+
     def _parse_bound(key: str):
         v = props.get(key)
         if v is None:
             return None
+        if string_attr:
+            return v
         try:
             return float(v)
         except ValueError:
@@ -568,6 +575,7 @@ def _parse_column_value_to_dataclass(value_elem) -> Optional[ViewColumn]:
         orange_bound=orange,
         red_bound=red,
         ascending_range=ascending,
+        is_string_attribute=string_attr,
         subject=col_subject,
     )
 

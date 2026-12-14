@@ -383,13 +383,22 @@ def _parse_column_value_dict(value_elem) -> Optional[dict]:
             except (ValueError, TypeError):
                 pass
 
+    # String attribute column (issue #361): the import-local test, and each
+    # bound kept as the wire string because VCF Ops matches it as text
+    # (view_fidelity_wire_format.md §String-column bounds).
+    string_attr = is_string_attribute(props.get("isStringAttribute"))
+    if string_attr:
+        col["is_string_attribute"] = True
+
     for bound_key, yaml_key in (
         ("yellowBound", "yellow_bound"),
         ("orangeBound", "orange_bound"),
         ("redBound", "red_bound"),
     ):
         v = props.get(bound_key)
-        if v is not None:
+        if v is not None and string_attr:
+            col[yaml_key] = v
+        elif v is not None:
             try:
                 col[yaml_key] = float(v)
             except ValueError:
@@ -498,6 +507,7 @@ def build_view_uuid_map(xml_dir: Path) -> dict[str, dict]:
 # View YAML writing
 # ---------------------------------------------------------------------------
 
+from ..dashboards.loader import is_string_attribute  # noqa: E402
 from ..dashboards.reverse import _parse_controls_meta, _trend_transformations_to_emit  # noqa: E402
 from .extractor import _emit_view_extras  # noqa: E402
 
