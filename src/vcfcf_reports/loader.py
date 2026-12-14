@@ -41,15 +41,19 @@ def load_file(
     views_dir: str | Path = "content/views",
     dashboards_dir: str | Path = "content/dashboards",
     enforce_framework_prefix: bool = True,
+    *,
+    ref_index=None,
 ) -> ReportDef:
     """Load and validate one report YAML, minting a UUID into the file on
-    first validate (same contract as views and dashboards)."""
+    first validate (same contract as views and dashboards). ``ref_index``:
+    a ``build_ref_index`` result to reuse across calls (issue #359)."""
     return _core.load_file(
         path,
         views_dir=views_dir,
         dashboards_dir=dashboards_dir,
         enforce_framework_prefix=enforce_framework_prefix,
         on_missing_id=_mint_id_into_file,
+        ref_index=ref_index,
     )
 
 
