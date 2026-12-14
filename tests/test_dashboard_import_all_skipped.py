@@ -871,9 +871,18 @@ class TestExtractDashboardNames:
         """W-2: json.loads raises RecursionError here, and RecursionError
         subclasses RuntimeError, so the old `except (TypeError,
         ValueError)` did not catch it. Every caller runs AFTER the import,
-        so an escape leaves a partial install."""
+        so an escape leaves a partial install.
+
+        The property is "does not raise, and the result is join-safe",
+        the same as the view sibling below. Which value comes back depends
+        on the interpreter: where json.loads raises RecursionError the
+        function degrades to []; from Python 3.14 json.loads parses this
+        depth, and the one top-level entry, a list and not a dashboard
+        dict, is named "?" like any other malformed entry."""
         payload = '{"dashboards":' + "[" * 40000 + "]" * 40000 + "}"
-        assert install_mod._extract_dashboard_names(payload) == []
+        names = install_mod._extract_dashboard_names(payload)
+        assert names in ([], ["?"])
+        ", ".join(names)  # must not raise
 
     def test_view_sibling_also_survives_deep_nesting(self, install_mod):
         """The symmetry claim, driven rather than assumed. Note the view
