@@ -47,7 +47,6 @@ Public API (online, requires VCFOpsClient)
 """
 from __future__ import annotations
 
-import re
 import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
@@ -145,18 +144,6 @@ def _installed_adapter_kinds(client: "VCFOpsClient") -> Optional[Set[str]]:
         return set(list_adapter_kind_keys(client))
     except Exception:  # noqa: BLE001  unreadable is reported as unknown
         return None
-
-
-_CONTENT_OF_SOURCE = re.compile(r"^(view|dashboard|SM) '(.*?)'(?= |$)")
-
-
-def _content_of(source: str) -> str:
-    """``view 'X' column 'Y'`` -> ``view 'X'`` (the object a ref came from)."""
-    m = _CONTENT_OF_SOURCE.match(source)
-    if not m:
-        return source
-    kind = "super metric" if m.group(1) == "SM" else m.group(1)
-    return f"{kind} '{m.group(2)}'"
 
 
 def report_walk(walk: "WalkResult", label: str = "sync") -> int:
@@ -470,8 +457,12 @@ def walk_and_check(
 
     # Deduplicate metric refs by (adapter_kind, resource_kind, metric_key)
     metric_by_key: dict = {}  # (ak, rk, mk) -> [sources]
+    owners_by_key: dict = {}  # (ak, rk, mk) -> [owning content object]
     for ref in metric_refs_all:
         k = (ref.adapter_kind, ref.resource_kind, ref.metric_key)
+        owner = getattr(ref, "owner", "") or ref.source
+        if owner not in owners_by_key.setdefault(k, []):
+            owners_by_key[k].append(owner)
         if k not in metric_by_key:
             metric_by_key[k] = [ref.source]
         else:
@@ -525,10 +516,9 @@ def walk_and_check(
                 describe_errors.append(f"{ak}/{rk}")
                 continue
             skip = missing.setdefault(ak, SkippedKind(adapter_kind=ak))
-            for mk, sources in ak_rk_to_keys[(ak, rk)].items():
+            for mk in ak_rk_to_keys[(ak, rk)]:
                 skip.metric_keys.append(f"{rk}/{mk}")
-                for src in sources:
-                    obj = _content_of(src)
+                for obj in owners_by_key[(ak, rk, mk)]:
                     if obj not in skip.content:
                         skip.content.append(obj)
         for skip in missing.values():

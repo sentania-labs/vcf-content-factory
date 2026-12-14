@@ -115,6 +115,10 @@ class MetricRef:
     resource_kind: str
     metric_key: str
     source: str  # human-readable provenance: "view <name> col <display_name>", etc.
+    # The content object the ref belongs to ("view '<name>'", "dashboard
+    # '<name>'", "super metric '<name>'"), so a caller names it without
+    # re-parsing ``source`` (a name may contain "' "). "" when unknown.
+    owner: str = ""
 
 
 @dataclass
@@ -287,6 +291,7 @@ def extract_refs_from_supermetrics(
                                 resource_kind=rk.get("resourceKindKey", ""),
                                 metric_key=metric_key,
                                 source=f"SM '{sm.name}' formula (this)",
+                                owner=f"super metric '{sm.name}'",
                             ))
                     else:
                         at_m = _FORMULA_ADAPTERTYPE_RE.search(inner)
@@ -297,6 +302,7 @@ def extract_refs_from_supermetrics(
                                 resource_kind=ot_m.group(1).strip(),
                                 metric_key=metric_key,
                                 source=f"SM '{sm.name}' formula",
+                                owner=f"super metric '{sm.name}'",
                             ))
     return sm_refs, metric_refs
 
@@ -361,6 +367,7 @@ def extract_refs_from_views(
                     resource_kind=rk,
                     metric_key=attr,
                     source=source,
+                    owner=f"view '{v.name}'",
                 ))
     return sm_refs, metric_refs
 
@@ -385,9 +392,11 @@ def extract_refs_from_dashboards(
                 resource_kind=resource_kind,
                 metric_key=k,
                 source=source,
+                owner=owner,
             ))
 
     for dash in dashboards:
+        owner = f"dashboard '{dash.name}'"  # read by _handle_metric_key
         for w in dash.widgets:
             src_base = f"dashboard '{dash.name}' widget '{w.local_id}'"
 

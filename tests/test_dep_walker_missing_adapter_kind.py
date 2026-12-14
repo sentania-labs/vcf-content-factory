@@ -143,3 +143,13 @@ def test_supermetrics_sync_walker_exits_1_on_a_skip(capsys):
     assert scli._run_dep_walker_for_sms(client, [sm], auto_enable_metrics=True) == 1
     err = capsys.readouterr().err
     assert "'CASAdapter' is not installed" in err and "super metric '[VCF CF] Cost SM'" in err
+
+
+def test_a_name_containing_quote_space_is_named_whole(capsys):
+    """Review N2: the owning object comes from MetricRef.owner, not from
+    re-parsing the source string, so a name with "' " is not cut short."""
+    views = [_view("[VCF CF] Hosts' Ready", "CASAdapter", "Project", "cost|total")]
+    client = FakeClient({}, installed=["VMWARE"])
+    walk = walk_and_check(client=client, supermetrics=[], views=views, dashboards=[],
+                          customgroups=[], auto_enable_metrics=True)
+    assert walk.skipped_kinds[0].content == ["view '[VCF CF] Hosts' Ready'"]
