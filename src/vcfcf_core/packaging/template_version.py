@@ -21,10 +21,14 @@ History (most recent first):
                 the UI delete (which answers HTTP 200 whether or not it
                 deleted anything) and reports each dashboard deleted, still
                 listed (with the listed owner as the likely cause) or not
-                verified; any but deleted fails the run (exit 2). A name
-                matching several dashboards deletes none of them; the
+                verified; any but deleted fails the run (exit 2), and the
+                remedy is to delete it in the UI as its owner. A name
+                matching several dashboards deletes none of them and lists
+                each copy's id and owner; a dashboard list that is not a
+                list stops the run (exit 1) in both installers; the
                 already-absent class is keyed on its "<Type> not found: "
-                prefix (issue #378). Report feature floors at install time
+                prefix (issue #378). The attention trailer heading reads
+                "nothing failed, but these need a look". Report feature floors at install time
                 (issue #369): bundle.json's reports entry carries each
                 report's floored features (CoverPage font_color) and the
                 measured floor (assembly._build_reports_entry, from

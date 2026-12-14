@@ -3107,7 +3107,7 @@ def _session_user_name(client) -> Optional[str]:
                 name = body.get(key)
                 if isinstance(name, str) and name.strip():
                     return name
-    except Exception:  # noqa: BLE001 - reported as unknown by the caller
+    except (Exception, SystemExit):  # noqa: BLE001 - a 401 re-auth can _die; unknown, not fatal
         return None
     return None
 
@@ -3172,9 +3172,11 @@ def _uninstall_dashboards(ctx: Dict) -> None:
         _die(f"Dashboard list failed: {exc}; refusing to treat that as an empty "
              f"dashboard list")
     by_name: Dict[str, List[str]] = {}
+    owner_of: Dict[str, str] = {}
     for d in all_dashboards:
         if d.get("name") and d.get("id"):
             by_name.setdefault(d["name"], []).append(str(d["id"]))
+            owner_of[str(d["id"])] = str(d.get("owner") or "-")
     to_delete: List[Tuple[str, str]] = []
     for name in names:
         ids = by_name.get(name) or []
@@ -3185,9 +3187,12 @@ def _uninstall_dashboards(ctx: Dict) -> None:
         if len(ids) > 1:
             # A name-keyed import leaves same-named copies; deleting one of
             # them would leave the other behind under a "Deleted" line.
+            # The UI shows no ids, so each copy is named with its owner.
+            copies = ", ".join(f"{i} (owner={owner_of.get(i, '-')})" for i in ids)
             warn = (f"Dashboard '{name}': {len(ids)} dashboards carry this name "
-                    f"({', '.join(ids)}); none deleted. Delete them by id in the VCF "
-                    f"Operations UI (Manage Dashboards), signed in as each one's owner")
+                    f"({copies}); none deleted. In the VCF Operations UI (Manage "
+                    f"Dashboards), delete the copies (they show under this name), each "
+                    f"signed in as its owner, then run the uninstall again")
             _warn(warn)
             warnings.append(warn)
             continue
@@ -3207,8 +3212,11 @@ def _uninstall_dashboards(ctx: Dict) -> None:
     for e in res["remaining"]:
         why = _dashboard_delete_blockers(e, session_user)
         if why:
-            cause = (f"; likely cause: {'; '.join(why)}. Run the uninstall signed in as "
-                     f"{e.get('owner')!r}")
+            # Not "run the uninstall as the owner": the uninstall refuses any
+            # account but admin for dashboards.
+            cause = (f"; likely cause: {'; '.join(why)}. Delete it in the VCF Operations "
+                     f"UI (Manage Dashboards) signed in as {e.get('owner')!r}, then run "
+                     f"the uninstall again")
         elif session_user is None:
             cause = ("; cause unknown: the session user could not be read "
                      "(/api/auth/currentuser), so the listed owner was not compared")
@@ -3702,7 +3710,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
             return
         print()
         print(f"{len(all_advisories)} item(s) need attention "
-              f"(nothing failed, but content on the instance did not change):")
+              f"(nothing failed, but these need a look):")
         for a in all_advisories:
             print(f"  ATTENTION  {a}")
 

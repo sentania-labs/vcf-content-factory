@@ -91,6 +91,13 @@ function Invoke-DashboardAction {
     $action = $FormFields["mainAction"]
     if ($action -eq "getDashboardList") {
         $script:Lists++
+        # *_raw: the JSON text of a malformed 'dashboards' value (W2).
+        if ($script:Lists -eq 1 -and $null -ne $script:BeforeRaw) {
+            return ('{"dashboards":' + $script:BeforeRaw + '}' | ConvertFrom-Json)
+        }
+        if ($script:Lists -gt 1 -and $null -ne $script:AfterRaw) {
+            return ('{"dashboards":' + $script:AfterRaw + '}' | ConvertFrom-Json)
+        }
         if ($script:Lists -gt 1 -and $script:HasAfter) {
             if ($script:After -is [string] -and $script:After -eq "no-key") {
                 return ('{"other":1}' | ConvertFrom-Json)
@@ -100,6 +107,7 @@ function Invoke-DashboardAction {
         return [pscustomobject]@{ dashboards = (ConvertTo-Thumbs $script:State) }
     }
     if ($action -eq "deleteTab") {
+        if ($script:DeleteRaises) { throw "deleteTab answered HTTP 500" }
         $tabs = $FormFields["tabIds"] | ConvertFrom-Json
         $ids = @($tabs | ForEach-Object { [string]$_.tabId })
         $script:Sent.Add(@($ids))
@@ -148,6 +156,17 @@ foreach ($case in @($scenario.cases)) {
         if ($v -is [string]) { $script:After = $v; $script:HasAfter = $true }
         elseif ($v -is [System.Array]) { $script:After = $v; $script:HasAfter = $true }
     }
+    $script:BeforeRaw = $null
+    $script:AfterRaw = $null
+    $script:DeleteRaises = $false
+    foreach ($k in @("before_raw", "after_raw", "delete")) {
+        $prop = $case.PSObject.Properties[$k]
+        if ($null -eq $prop -or $null -eq $prop.Value) { continue }
+        if ($k -eq "before_raw") { $script:BeforeRaw = [string]$prop.Value }
+        if ($k -eq "after_raw") { $script:AfterRaw = [string]$prop.Value }
+        if ($k -eq "delete") { $script:DeleteRaises = ([string]$prop.Value -eq "raise") }
+    }
+    $script:Failed = $null
     $script:Lists = 0
     $script:Sent = New-Object System.Collections.Generic.List[object]
     $script:SessionUser = $case.session_user
@@ -155,8 +174,14 @@ foreach ($case in @($scenario.cases)) {
         Names    = @($case.names)
         Warnings = [System.Collections.Generic.List[string]]::new()
     }
-    $lines = Get-InfoLines { Uninstall-Dashboards $ctx }
+    $lines = @()
+    try {
+        $lines = Get-InfoLines { Uninstall-Dashboards $ctx }
+    } catch {
+        if ([string]$_.Exception.Message -ne "WRITE-FAIL") { throw }
+    }
     $results.Add([ordered]@{
+        failed   = $script:Failed
         warnings = @($ctx.Warnings)
         lines    = @($lines)
         sent     = $script:Sent.ToArray()

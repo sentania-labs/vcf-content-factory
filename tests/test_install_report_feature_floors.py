@@ -346,3 +346,12 @@ def test_install_ps1_matches_install_py(tmp_path, install_mod):
     _xml, _n, want_refusal, _w = install_mod._report_feature_plan(
         scenario["preflight"]["entry"], scenario["preflight"]["xml"], (8, 18, 7))
     assert pre["failed"] == "refused before import: " + want_refusal
+
+
+def test_attention_heading_is_true_for_an_omission(install_mod, capsys):
+    """A FEATURE OMITTED note goes in the attention trailer, and that report
+    WAS imported, so the heading must not say content did not change (N3)."""
+    for name in ("install.py", "install.ps1"):
+        text = (TEMPLATES / name).read_text(encoding="utf-8")
+        assert "content on the instance did not change" not in text, name
+        assert "(nothing failed, but these need a look):" in text, name

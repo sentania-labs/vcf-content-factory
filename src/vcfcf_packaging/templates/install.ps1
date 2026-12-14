@@ -2519,7 +2519,7 @@ function Write-AdvisoryTrailer {
     if ($null -eq $Advisories -or $Advisories.Count -eq 0) { return }
     Write-Host ""
     Write-Host ("$($Advisories.Count) item(s) need attention " +
-        "(nothing failed, but content on the instance did not change):")
+        "(nothing failed, but these need a look):")
     foreach ($a in $Advisories) { Write-Host "  ATTENTION  $a" }
 }
 
@@ -3306,6 +3306,14 @@ function Get-AllDashboards {
     if ($null -eq $dashboards) {
         $why = ("Dashboard list failed: the UI API response carried no " +
             "'dashboards' field; refusing to treat that as an empty dashboard list")
+        if ($Strict) { throw $why }
+        Write-Fail $why
+    }
+    # A string, object or number is not a listing either (install.py
+    # _dashboards_from_list_answer); an empty JSON array arrives as Object[]
+    # on 5.1 and 7 alike.
+    if ($dashboards -isnot [System.Array]) {
+        $why = "getDashboardList 'dashboards' is not a list"
         if ($Strict) { throw $why }
         Write-Fail $why
     }
@@ -4419,6 +4427,7 @@ function Uninstall-Dashboards($Ctx) {
     $names  = $Ctx.Names
     $allDash = @(Get-AllDashboards)
     $idsByName = @{}
+    $ownerOf = @{}
     foreach ($d in $allDash) {
         # Get-PropValue, not dot-access: these are ConvertFrom-Json objects
         # from the UI API, and a thumbnail missing either member is a
@@ -4430,6 +4439,9 @@ function Uninstall-Dashboards($Ctx) {
                 $idsByName[$dname] = [System.Collections.Generic.List[string]]::new()
             }
             $idsByName[$dname].Add([string]$did)
+            $dOwner = [string](Get-PropValue $d "owner")
+            if (-not $dOwner) { $dOwner = "-" }
+            $ownerOf[[string]$did] = $dOwner
         }
     }
     $toDelete = [System.Collections.Generic.List[object]]::new()
@@ -4443,9 +4455,12 @@ function Uninstall-Dashboards($Ctx) {
         if ($ids.Count -gt 1) {
             # A name-keyed import leaves same-named copies; deleting one of
             # them would leave the other behind under a "Deleted" line.
+            # The UI shows no ids, so each copy is named with its owner.
+            $copies = @($ids | ForEach-Object { "$_ (owner=$($ownerOf[$_]))" }) -join ", "
             $warn = ("Dashboard '$name': $($ids.Count) dashboards carry this name " +
-                "($($ids -join ', ')); none deleted. Delete them by id in the VCF " +
-                "Operations UI (Manage Dashboards), signed in as each one's owner")
+                "($copies); none deleted. In the VCF Operations UI (Manage " +
+                "Dashboards), delete the copies (they show under this name), each " +
+                "signed in as its owner, then run the uninstall again")
             Write-Warn $warn
             $Ctx.Warnings.Add($warn)
             continue
@@ -4467,7 +4482,10 @@ function Uninstall-Dashboards($Ctx) {
         $eOwner = [string](Get-PropValue $e "owner")
         $why = [string](Get-DashboardDeleteBlockers -Entry $e -SessionUser $sessionUser)
         if ($why) {
-            $cause = "; likely cause: $why. Run the uninstall signed in as $(Format-PyRepr $eOwner)"
+            # Not "run the uninstall as the owner": the uninstall refuses any
+            # account but admin for dashboards.
+            $cause = ("; likely cause: $why. Delete it in the VCF Operations UI (Manage " +
+                "Dashboards) signed in as $(Format-PyRepr $eOwner), then run the uninstall again")
         } elseif ($null -eq $sessionUser) {
             $cause = ("; cause unknown: the session user could not be read " +
                 "(/api/auth/currentuser), so the listed owner was not compared")

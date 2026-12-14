@@ -97,7 +97,21 @@ Both scripts:
 - Accept environment variables (`VCFOPS_HOST`, `VCFOPS_USER`,
   `VCFOPS_PASSWORD`, `VCFOPS_AUTH_SOURCE`).
 - Support `--uninstall` / `-Uninstall` to remove all content.
-- Exit 0 on full success, 2 on partial failure (warnings).
+- Exit 0 on success; 1 when the installer refuses before importing
+  anything (the instance's version is below a measured floor for content
+  in the bundle, or the dashboard list cannot be read on uninstall); 2 on
+  partial failure (warnings).
+
+**Report elements an older version refuses.**  Some report template
+elements (the cover page font colour, `<FontColor>`) are refused by older
+VCF Operations versions, which then silently skip the whole template.  The
+installer reads the instance's version first.  Where the report's author
+allowed it, the element is left out on such a version, and the run prints
+`NOTE  FEATURE OMITTED: ...` and repeats it in the attention list at the
+end; the report is installed without that element.  Where the author did
+not, the installer refuses before importing anything and exits 1.  The
+drag-drop `Reports.zip` is not adjusted: imported by hand on such a version,
+that template is lost.  Use the installer there.
 
 When multiple bundles are present (multiple zips extracted into the same
 directory), the installer presents a checklist of discovered bundles
@@ -179,8 +193,14 @@ Report definitions are deleted via the Ext.Direct UI session endpoint
 whether or not it removed anything (a dashboard owned by another account
 is left in place), so the uninstaller lists the dashboards again afterwards.
 A dashboard still listed is reported as `NOT DELETED`, with its listed
-owner, and the run exits 2.  Sign in as that owner and run the uninstall
-again, or delete it in the UI as its owner.
+owner, and the run exits 2.  Delete it in the VCF Operations UI (Manage
+Dashboards) signed in as that owner, then run the uninstall again.
+
+**Same-named dashboard copies are not deleted.**  When several dashboards
+carry one of the bundle's dashboard names, the uninstaller deletes none of
+them, lists each copy's id and owner, and exits 2.  Delete the copies in
+Manage Dashboards (they show under that name), each signed in as its owner,
+then run the uninstall again.
 
 ---
 

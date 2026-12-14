@@ -69,15 +69,29 @@ class FakeUI:
     *after*: what every listing after the first answers instead of the real
     state: a list, or an exception instance to raise."""
 
-    def __init__(self, dashboards, deletable, after=None):
+    def __init__(self, dashboards, deletable, after=None, delete_error=None,
+                 before_raw=None, after_raw=None, parse=None):
         self.dashboards = [dict(d) for d in dashboards]
         self.deletable = set(deletable)
         self.after = after
+        self.delete_error = delete_error
+        # *_raw: a malformed 'dashboards' value, read through *parse* (the
+        # template's strict reader), as the real client does.
+        self.before_raw = before_raw
+        self.after_raw = after_raw
+        self.parse = parse
         self.sent = []
         self.lists = 0
 
+    def _raw(self, value):
+        return self.parse(SimpleNamespace(json=lambda: {"dashboards": value}))
+
     def list_dashboards(self):
         self.lists += 1
+        if self.lists == 1 and self.before_raw is not None:
+            return self._raw(self.before_raw)
+        if self.lists > 1 and self.after_raw is not None:
+            return self._raw(self.after_raw)
         if self.lists > 1 and self.after is not None:
             if isinstance(self.after, Exception):
                 raise self.after
@@ -88,6 +102,8 @@ class FakeUI:
     list_dashboards_strict = list_dashboards
 
     def delete_dashboards(self, targets):
+        if self.delete_error is not None:
+            raise self.delete_error
         self.sent.append([t[0] for t in targets])
         ids = {t[0] for t in targets}
         self.dashboards = [d for d in self.dashboards
@@ -138,7 +154,9 @@ def test_non_owner_survivor_is_a_failure_not_deleted(install_mod, capsys):
                         "still listed after the delete (the server answered 200); likely cause: ")
     assert ("listed owner 'other-admin' differs from session user 'admin'; on 9.1.1 only "
             "the owner's delete deletes (8.18.7 and 9.0.2 not measured)") in w
-    assert "Run the uninstall signed in as 'other-admin'" in w
+    assert ("Delete it in the VCF Operations UI (Manage Dashboards) signed in as "
+            "'other-admin', then run the uninstall again") in w
+    assert "Run the uninstall signed in as" not in w  # the uninstall refuses non-admin
     assert w.endswith(SAME_ID_COPY_NOTE)
     assert f"  WARN  {w}" in out
 
@@ -181,11 +199,37 @@ def test_after_listing_that_lost_a_non_target_is_not_trusted(install_mod):
 
 
 def test_same_named_copies_are_refused_and_nothing_is_sent(install_mod):
-    ui = FakeUI([_d(U1, "[VCF CF] A"), _d(U2, "[VCF CF] A")], deletable=[U1, U2])
+    ui = FakeUI([_d(U1, "[VCF CF] A"), _d(U2, "[VCF CF] A", owner="ops-team")],
+                deletable=[U1, U2])
     (w,) = _run(install_mod, ui, ["[VCF CF] A"])
     assert ui.sent == []
-    assert w.startswith(f"Dashboard '[VCF CF] A': 2 dashboards carry this name ({U1}, {U2}); "
-                        "none deleted.")
+    assert w == (f"Dashboard '[VCF CF] A': 2 dashboards carry this name ({U1} (owner=admin), "
+                 f"{U2} (owner=ops-team)); none deleted. In the VCF Operations UI (Manage "
+                 "Dashboards), delete the copies (they show under this name), each signed in "
+                 "as its owner, then run the uninstall again")
+
+
+def test_failed_delete_call_is_a_failure(install_mod):
+    ui = FakeUI([_d(U1, "[VCF CF] A")], deletable=[U1],
+                delete_error=RuntimeError("deleteTab answered HTTP 500"))
+    (w,) = _run(install_mod, ui, ["[VCF CF] A"])
+    assert w == "Dashboard batch delete failed: deleteTab answered HTTP 500"
+
+
+@pytest.mark.parametrize("raw", ["oops", {"x": 1}, 7])
+def test_non_list_before_listing_stops_the_run(install_mod, raw):
+    ui = FakeUI([], [], before_raw=raw, parse=install_mod._dashboards_from_list_answer)
+    with pytest.raises(SystemExit) as exc:
+        _run(install_mod, ui, ["[VCF CF] A"])
+    assert exc.value.code == 1
+
+
+def test_session_user_read_never_exits(install_mod):
+    """A 401 re-auth inside _req can _die; the owner is then unknown, not fatal."""
+    class Dying(FakeSuite):
+        def _req(self, method, path, **kw):
+            raise SystemExit(1)
+    assert install_mod._session_user_name(Dying()) is None
 
 
 def test_unreadable_before_listing_stops_the_run(install_mod, monkeypatch):
@@ -253,6 +297,15 @@ def test_uninstall_survivor_named_not_found_still_exits_2(install_mod, monkeypat
     with pytest.raises(SystemExit) as exc:
         _uninstall(install_mod, monkeypatch, tmp_path, ui, ["[VCF CF] Page not found"])
     assert exc.value.code == 2
+
+
+def test_uninstall_failed_delete_call_exits_2(install_mod, monkeypatch, tmp_path, capsys):
+    ui = FakeUI([_d(U1, "[VCF CF] A")], deletable=[U1],
+                delete_error=RuntimeError("deleteTab answered HTTP 500"))
+    with pytest.raises(SystemExit) as exc:
+        _uninstall(install_mod, monkeypatch, tmp_path, ui, ["[VCF CF] A"])
+    assert exc.value.code == 2
+    assert "Dashboard batch delete failed: deleteTab answered HTTP 500" in capsys.readouterr().out
 
 
 def test_uninstall_clean_delete_exits_0(install_mod, monkeypatch, tmp_path, capsys):
@@ -334,6 +387,17 @@ PS_CASES = [
      "names": ["[VCF CF] A", "[VCF CF] Missing"], "session_user": "admin"},
     {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [U1],
      "names": ["[VCF CF] A"], "session_user": "admin", "after": "no-key"},
+    # N1: the deleteTab call itself fails.
+    {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [U1],
+     "names": ["[VCF CF] A"], "session_user": "admin", "delete": "raise"},
+    # W1: two copies, two owners.
+    {"dashboards": [_d(U1, "[VCF CF] A"), _d(U2, "[VCF CF] A", owner="ops-team")],
+     "deletable": [U1, U2], "names": ["[VCF CF] A"], "session_user": "admin"},
+] + [
+    # W2: a 'dashboards' value that is not a list, before and after the delete.
+    {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [U1], "names": ["[VCF CF] A"],
+     "session_user": "admin", where: raw}
+    for where in ("before_raw", "after_raw") for raw in ('"oops"', '{"x":1}', "7")
 ]
 
 CLASSIFY = [
@@ -350,11 +414,22 @@ def _py_case(install_mod, case, capsys):
     after = case.get("after")
     if after == "no-key":
         after = RuntimeError("getDashboardList answer has no 'dashboards' key")
-    ui = FakeUI(case["dashboards"], case["deletable"], after=after)
+    ui = FakeUI(case["dashboards"], case["deletable"], after=after,
+                delete_error=(RuntimeError("deleteTab answered HTTP 500")
+                              if case.get("delete") == "raise" else None),
+                before_raw=json.loads(case["before_raw"]) if "before_raw" in case else None,
+                after_raw=json.loads(case["after_raw"]) if "after_raw" in case else None,
+                parse=install_mod._dashboards_from_list_answer)
     capsys.readouterr()
-    warnings = _run(install_mod, ui, case["names"], user=case["session_user"])
-    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
-    return {"warnings": warnings, "lines": lines, "sent": ui.sent}
+    failed = None
+    try:
+        warnings = _run(install_mod, ui, case["names"], user=case["session_user"])
+    except SystemExit as exc:
+        failed, warnings = exc.code, []
+    cap = capsys.readouterr()
+    lines = [ln for ln in cap.out.splitlines() if ln.strip()]
+    return {"warnings": warnings, "lines": lines, "sent": ui.sent, "failed": failed,
+            "err": cap.err}
 
 
 @needs_pwsh
@@ -370,6 +445,14 @@ def test_install_ps1_matches_install_py(tmp_path, install_mod, capsys):
         py = _py_case(install_mod, case, capsys)
         ps_sent = [list(s) if isinstance(s, list) else [s] for s in (ps["sent"] or [])]
         assert ps_sent == py["sent"], case
+        if "before_raw" in case:
+            # Both stop before any delete: install.py exits 1, install.ps1
+            # Write-Fails (exit 1), naming the same reason.
+            assert py["failed"] == 1 and "getDashboardList 'dashboards' is not a list" in py["err"]
+            assert ps["failed"] == "getDashboardList 'dashboards' is not a list", case
+            assert py["sent"] == [] and ps_sent == []
+            continue
+        assert ps["failed"] is None and py["failed"] is None, case
         if case.get("after") == "no-key":
             # Same outcome; the reason quotes each side's own listing error.
             prefix = f"Dashboard delete NOT VERIFIED: '[VCF CF] A' ({U1}): the listing after the delete could not be read: "
