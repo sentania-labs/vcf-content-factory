@@ -1,4 +1,4 @@
-# Auth-source wire formats — VCF Ops 9.0.2
+# Auth-source wire formats: VCF Ops 9.0.2 (non-local UI login measured on 8.18.7, 9.0.2, 9.1.1)
 
 Captured 2026-04-28 against `vcf-lab-operations-devel.int.sentania.net`
 and `vcf-lab-operations.int.sentania.net`. Companion to
@@ -228,28 +228,22 @@ mainAction=login
 
 **The pak installer is local-only (issue #318, 2026-11-11).**
 `src/vcfcf_managementpacks/installer.py` sends the `Local Account`
-triplet (`authSourceId=localItem`) for both `install` and `uninstall`.
-The form fields for a non-local source are not established, so it
-cannot honour a profile's `VCFOPS_<P>_AUTH_SOURCE`. Every Suite API
-session the install opens afterwards (the account watch,
-`account_restart.default_suite_factory`, and the post-install
+triplet (`authSourceId=localItem`) for both `install` and `uninstall`,
+and every Suite API session the install opens afterwards (the account
+watch, `account_restart.default_suite_factory`, and the post-install
 dashboard check in `post_install.py`) sends `authSource: "Local"`.
-Those sessions reuse the credentials the local login just proved, so
-the profile's source could only make them fail. A non-Local profile
-gets a warning before the login: the source is not used, a LOCAL
-login is attempted, and the watch runs as that local account. The
-login and the watch move to the profile's source **together**, once
-the non-local `/ui/` login payload is confirmed. The page JS below
-form-posts the `getAuthSources` triplet for any source not typed
-SSO_SAML, VIDM or VIDB, but the AD NETBIOS case answered `?` on devel
-and no installer login has been proven against a non-local source.
-Moving one without the other reintroduces the failure.
+The non-local payload is now measured: see **Non-local UI login
+(measured 2026-12-14)** below. The login and the watch still have to
+move to the profile's source **together**; moving one without the
+other reintroduces the failure.
 
 Field source: the page's own JS in
 `/ui/login.action` body. The `authSourceType` value comes from
 `/ui/login.action?mainAction=getAuthSources`'s `type` field; for
-the synthesized `Local Account` entry the `type` is null and the
-form sends an empty string (`""`).
+the synthesized local entry the `type` is null and the page JS sends
+the literal `"LOCAL"` (the factory sends `""`). The server ignores
+both `authSourceName` and `authSourceType` (measured 2026-12-14,
+below), so neither difference matters.
 
 The response is a tiny string body. Observed values:
 
@@ -258,7 +252,7 @@ The response is a tiny string body. Observed values:
 | `ok` | auth and role check passed | `GET /ui/index.action` (no redirect-follow) to receive `OPS_SESSION` cookie |
 | `role` | password verified, principal has zero Ops roles | UI declines session; assign a role and retry |
 | `forceLogin` | session conflict (another active session for same user) | retry with `forceLogin=true` |
-| `?` | opaque — observed when the JS branches the form away (VIDB/SSO_SAML/VIDM redirect paths driven via form-POST instead of the proper redirect) and for AD NETBIOS form on devel |
+| `?` | generic refusal (HTTP 200 JSON, no Set-Cookie): a wrong `authSourceId` (a name instead of the UUID, or `localItem` for a directory user), a user form the source rejects (NETBIOS `DOMAIN\user`), or a redirect-flow source (VIDB/SSO_SAML/VIDM) driven by form-POST. They cannot be told apart; see the 2026-12-14 section |
 | (HTML page) | not yet observed for `/ui/login.action` itself, but `/ui/index.action` returns HTML on success |
 
 **JS dispatch logic** (excerpted from the live page):
@@ -282,6 +276,258 @@ Local all use the same form-POST path**. Only SAML/VIDM/VIDB
 divert to redirect handlers we cannot drive headlessly. The
 form-POST path's `body=='ok'` is the only successful response;
 anything else is a failure mode.
+
+## Non-local UI login (measured 2026-12-14)
+
+Measured by api-explorer for issue #318 on all three devel instances,
+VMware Aria Operations 8.18.7 (build 25423534, profile `devel_8_18_ad`),
+VCF Operations 9.0.2.0 (25431135, `devel_ad`) and VCF Operations
+9.1.1.0 (25795063, `devel_9_1_ad`). Source: an `ACTIVE_DIRECTORY`
+source named `ad` (LDAPS 636, `domain` property `int.sentania.net`,
+`common-name` `userPrincipalName`), and an AD account imported from it
+holding the Administrator role. The profile holds the user as a UPN
+(`<user>@int.sentania.net`) and `VCFOPS_<P>_AUTH_SOURCE=ad`. Every
+password, cookie value, CSRF token and session id below is redacted.
+The 9.1.1 instance had been restored from its collector that day; it
+behaved like the other two in every respect measured.
+
+**Unsupported endpoints.** `/ui/login.action` and the other `/ui/*.action`
+calls are internal UI endpoints, not the Suite API. They are not in
+either OpenAPI spec, and the `X-Ops-API-use-unsupported` header does not
+apply to them. They can change between releases.
+
+### The form (Q1)
+
+The login page (`GET /ui/login.action?vcf=1`, anonymous, HTTP 200) has
+no `<input>` form that posts. The ExtJS `login(force)` function builds
+the POST, and it is the same on all three builds except that 9.1.1 adds
+`uri` (the page's `?uri=` parameter, null when absent). The auth-source
+combo box is `displayField: 'name'`, `valueField: 'id'`, defaulting to
+`localItem`, filled from `login.action?mainAction=getAuthSources`.
+`authSourceId` is the combo's value, so it is the source's **id**
+(a UUID). `authSourceName` is the combo's display text, and
+`authSourceType` is the store record's `type` (`"LOCAL"` when null).
+`vcf=1` is added when the page was loaded with `?vcf=1`. There is no
+hidden field, no CSRF token and no login nonce. The only pre-login
+state is the `JSESSIONID` cookie (Path `/ui`) set by the page GET.
+
+The page JS maps answer bodies to messages: `ok`, a body containing
+`<!-- SessionResolve_Page -->` or `<!-- Index_Page -->` (reload),
+`locked`, `role`, `controllerDown`, `casaIsDown`,
+`notAllowedInteractiveLogin`, `SourceUnavailable`,
+`MultipleDomainsExist` (asks for `username@domain.com` or
+`domain.com\username`), `concurrentSessionDetected` (re-post with
+`forceLogin=true`), and anything else as "Incorrect user name/password".
+A locked account is deliberately shown as an incorrect login.
+
+The local entry's display name differs by build: `Local Users` on
+8.18.7, `Local Account` on 9.0.2 and 9.1.1. The server ignores it.
+
+**The request that succeeds** (all three versions):
+
+```
+GET  /ui/login.action?vcf=1                -> 200 text/html, Set-Cookie: JSESSIONID (Path=/ui)
+GET  /ui/login.action?mainAction=getAuthSources   (anonymous)
+     -> [{"id":"localItem","name":"Local Account","type":null},
+         {"id":"<ad-source-uuid>","name":"ad","type":"ACTIVE_DIRECTORY"}, ...]
+POST /ui/login.action
+Content-Type: application/x-www-form-urlencoded
+Cookie: JSESSIONID=<redacted>
+
+mainAction=login
+&userName=<user>@int.sentania.net
+&password=<redacted>
+&authSourceId=<ad-source-uuid>
+&authSourceName=ad
+&authSourceType=ACTIVE_DIRECTORY
+&forceLogin=false&timezone=0&languageCode=us
+```
+
+Success: HTTP 200, `Content-Type: application/json;charset=UTF-8`, body
+exactly `ok`, and a fresh `JSESSIONID` set. Then
+`GET /ui/index.action` without following redirects answers 302 and sets
+`JSESSIONID` and `OPS_SESSION`. Location is `../vcf-operations/ui/` on
+9.0.2 and 9.1.1 and `../vcf-operations` on 8.18.7. `OPS_SESSION` decodes
+to JSON carrying `csrfToken`, exactly as for a local login.
+On 9.1.1 it also carries `authSourceName` (`ad`), `authSourceType`
+(`Active Directory`), `authSourceGroup`, `isAdmin`, `isSuperAdmin`,
+`email`, `firstName` and `lastName`; 8.18.7 and 9.0.2 carry neither. The
+existing login code needs only `csrfToken`, so nothing changes after
+the POST.
+
+### Failure signatures (Q2)
+
+One attempt per shape per instance, correct password every time. The
+results were identical on 8.18.7, 9.0.2 and 9.1.1:
+
+| Shape sent | Answer |
+|---|---|
+| page triplet: UUID id, name `ad`, type `ACTIVE_DIRECTORY`, UPN | `ok` |
+| UUID id, name `AD` (wrong case), type `ACTIVE_DIRECTORY` | `ok` |
+| UUID id, name `""`, type `""` | `ok` |
+| UUID id, bare username (UPN without `@domain`) | `ok` |
+| UUID id, `int.sentania.net\<user>` (DNS-domain backslash, the page's own hint) | `ok` |
+| Local triplet (`localItem`, `Local Account`, `""`), AD UPN | `?` |
+| source **name** as id: `authSourceId=ad`, name `ad`, type `ACTIVE_DIRECTORY` | `?` |
+| today's `VCFOpsUIClient.from_env` shape: `authSourceId=ad`, name `Local Account`, type `""` | `?` |
+| UUID id, NETBIOS `INT\<user>` | `?` |
+
+Every failure is the same answer: HTTP 200,
+`application/json;charset=UTF-8`, the one-character body `?`, and no
+`Set-Cookie`. A wrong source, a wrong id and a wrong user form cannot be
+told apart from the response. The client can separate them only by what
+it sent: "source name not found in `getAuthSources`" is detectable
+before the POST, and everything after that is "credentials or user form
+refused". Not tried: a wrong password, to stay clear of AD lockout. No
+answer contained `locked`, `role` or `concurrentSessionDetected`, and
+no attempt was throttled.
+
+What this shows:
+
+- **The server keys on `authSourceId` alone.** The name and type fields are
+  ignored. An empty name and type, or a wrong-case name, still log
+  in. A source name or display name in the id field fails.
+- **User form.** UPN, bare name and `dns.domain\user` log in, and all
+  of them resolve to the one existing user record. The user list showed
+  no new record afterwards on any instance. The NETBIOS `INT\user` form
+  fails, which matches the 2026-04-28 devel observation above.
+- **Session fields.** A bare-name or UPN login yields an `OPS_SESSION`
+  `userName` equal to the UPN. The backslash form yields
+  `int.sentania.net\<user>`.
+
+### Discovery (Q3)
+
+The profile holds only the source **name** (`ad`), and the form needs
+the source **id**, so one lookup is required. Two anonymous endpoints
+return it. Both answered without any authentication on all three
+versions:
+
+1. `GET /ui/login.action?mainAction=getAuthSources`: the flat list
+   above. This is the one the page uses, so use it.
+2. `GET /suite-api/api/auth/sources`: unauthenticated it answers 200
+   with `id`, `name` and `sourceType` per source, and the `property`
+   array is **empty**. With a token, `property` is filled.
+   `GET /suite-api/api/auth/sourcetypes` is 401 unauthenticated.
+
+Ids are per-instance: the `ad` source is `7b267617-…` on 8.18.7,
+`3cf94d2a-…` on 9.0.2 and `4d4d7264-…` on 9.1.1. Never cache an id across
+hosts.
+
+The source name matched case-insensitively for the Suite API token
+acquire: `authSource: "AD"` minted a token on all three versions. The UI
+form never sees the name, so the client's own lookup decides how case
+is handled. Matching case-insensitively, exact match first, keeps the
+two paths consistent.
+
+### Sessions after the login (Q4)
+
+All calls below were measured read-only on all three versions with the
+AD session. Every one answered the same as for a local session:
+
+- `VCFOpsUIClient`: `getDashboardList` (209 to 224 dashboards),
+  `getDashboardConfig`, `getResourceKindList` (VMWARE),
+  `getSummaryTabId`, and the Ext.Direct `getGroupedViewDefinitionThumbnails`
+  (6 groups).
+- `_UISession` (installer): `solution.action getIntegrations` (JSON,
+  no `errorMsg`); `clusterManagement.action isPakInstalling`
+  (`{"isPakInstalling":false,"isPakUninstallActive":false}`);
+  `getLatestInstalledSolutionStatuses` (empty 200 body, its documented
+  at-rest answer).
+- Not exercised because they write: `prepareFileUpload`, upload,
+  `install`, `remove`, `deleteTab`, `deleteView`,
+  `associateResourceKindDashboards`, and the watch's
+  `PUT .../monitoringstate/start`.
+
+Suite API, built exactly as `default_suite_factory` would be built with
+`auth_source="ad"` (`VCFOpsClient(..., auth_source="ad",
+auth_timeout=REQUEST_TIMEOUT_S)`):
+`account_restart.read_accounts(client, ["VMWARE"])` read 3, 3 and 4
+accounts, all `STARTED`, using `GET /api/adapters?adapterKindKey=` and
+`GET /api/resources?resourceId=`. `GET /api/auth/currentuser` returned
+`roleNames: ["Administrator"]`. The same AD user with
+`authSource: "Local"` was refused with 401 JSON
+(`"The provided username/password or token is not valid..."`, no
+`WWW-Authenticate`). That is the failure #318 predicts for a non-Local
+profile today.
+
+The UPN token acquire succeeded on all three. The 2026-04-28 note below
+(Server-side surprise 3: UPN form answered Outcome B on devel) did not
+reproduce for this account and source.
+
+### Per-version differences (Q5)
+
+Only cosmetic differences were found:
+
+- the local entry is named `Local Users` on 8.18.7 and `Local Account`
+  on 9.0.2 and 9.1.1;
+- 9.1.1's page JS adds a `uri` form field;
+- the `index.action` 302 Location has no `/ui/` suffix on 8.18.7;
+- `OPS_SESSION` on 9.1.1 carries extra identity fields, including
+  `authSourceName` and `authSourceType`.
+
+The protocol, the success body, the failure body and the discovery
+endpoints are identical.
+
+### Local path unchanged (Q6)
+
+With the local-admin profiles (`devel_8_18`, `devel`, `devel_9_1`), the
+unmodified `installer._UISession.login()` and
+`VCFOpsUIClient.from_env(<profile>).login()` both logged in on all three.
+Afterwards `getIntegrations`, `list_dashboards` and `list_views`
+worked, and logout made the next call answer 302. This holds on 8.18.7
+too, even though the factory sends `authSourceName=Local Account` where
+that build shows `Local Users`, because the name is ignored.
+
+### Logout
+
+`GET /ui/login.action?mainAction=logout` (no redirect-follow) answers
+302 to `login.action?skipSSO=true`. A Struts call that reuses the old
+cookies afterwards answers 302 (login redirect), so the session is gone.
+
+### What the client must do (spec for #318)
+
+1. Resolve the profile's source. Unset or `local` (any case) means
+   `authSourceId=localItem`, which is today's behaviour unchanged.
+2. Otherwise `GET /ui/login.action?mainAction=getAuthSources`
+   (anonymous; same session as the `?vcf=1` seed). Pick the entry whose
+   `name` equals the source exactly, falling back to a case-insensitive
+   match. If none match, or several match case-insensitively, stop
+   before the POST: "auth source '<x>' not found on <host>; available:
+   <names>". That is the only failure the client can name precisely.
+3. If the entry's `type` is `SSO_SAML`, `VIDM` or `VIDB`, stop: those
+   sources use browser redirect flows, not this form.
+4. POST the form with `authSourceId=<entry.id>`,
+   `authSourceName=<entry.name>` and `authSourceType=<entry.type>`
+   (the page's values; the server ignores the last two) and the
+   profile's user string unchanged. A UPN works.
+5. Success is body `ok`. `?` means the credentials or the user form
+   were refused for that source; say so, naming the source and noting
+   that NETBIOS `DOMAIN\user` is refused while UPN works. A body
+   containing `role`, `concurrentSessionDetected`, `SourceUnavailable`
+   or `MultipleDomainsExist` maps to the page JS meanings above (not
+   observed).
+6. The `index.action` / `OPS_SESSION` / `csrfToken` step is unchanged.
+7. Every Suite API session in the same run (the account watch's
+   `default_suite_factory`, and `post_install` `suite_factory`) passes
+   the profile's source **name** (`authSource: "ad"`), and the literal
+   `"Local"` when the source is local in any case (review W2). Those
+   sessions use the name, not the UUID.
+8. The `post_install` `ui_factory` and `VCFOpsUIClient.from_env` must go
+   through the same lookup. `from_env` today puts the source name in
+   `authSourceId` with name `Local Account`. That is shape F4 in the
+   table above, answered `?` on all three versions.
+
+### Attempts and cleanup
+
+Per instance there were 10 UI login POSTs with the AD account:
+1 success with reads, 8 shapes and 1 extra success for
+`isPakInstalling`. There were 3 AD Suite API token acquires per
+instance: `ad`, `AD` and `Local`. The local-admin profiles made
+2 to 3 token acquires (source and user listing reads) and 2 UI logins
+(Q6) per instance. Every UI session that answered `ok` was logged out,
+and every token minted was released (HTTP 200). Nothing was created or
+changed. The AD user's `lastLoginTime` advanced, which is the
+platform's normal record of a login.
 
 ## OPS_SESSION cookie + CSRF token
 
@@ -326,7 +572,9 @@ becomes a configurable input per `knowledge/designs/auth-source-support-v1.md`.
    not exhibit this routing — it accepts UPN and dispatches to
    AD-bind directly. This is observed behavior on devel; not
    yet confirmed against another AD source with a non-matching
-   domain config.
+   domain config. **Not reproduced 2026-12-14:** the UPN-form
+   token acquire for the dedicated AD account answered 200 on
+   8.18.7, 9.0.2 and 9.1.1 (see Non-local UI login).
 
 4. **`roles=[]` at first login is normal**, not a credential
    problem. New federated principals show `roleNames=[]` in
