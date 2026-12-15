@@ -17,6 +17,21 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2026-12-14-3  install.py / install.ps1: a bundle with views and no
+                dashboard imports its views (the step ran only on the
+                dashboards key, so it imported nothing and said it had);
+                the summary's NOT CONFIRMED wording is carried as a verdict,
+                not read back out of the bundle-prefixed attention text; a
+                license expiry date the platform cannot convert no longer
+                crashes install.py on Windows (epoch plus a timedelta, out of
+                range is "an unknown date" in both); a refused Suite API
+                token request prints "Authentication failed (<status>):
+                <answer>" on one line in both. install.ps1: the /ui/ login
+                sends no content object on a GET (a [string] $null became "",
+                and Windows PowerShell 5.1 refused every login GET with
+                "Cannot send a content-body with this verb-type") and no
+                Expect: 100-continue on the form; the uninstall step reads
+                "(for dashboard/view/report delete)" as install.py does.
   2026-12-14-2  install.py / install.ps1: OK for an imported type only when
                 the import result's own imported equals its total (or, with
                 no total, the count sent); never from the count sent. A
@@ -114,4 +129,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2026-12-14-2"
+CURRENT_TEMPLATE_VERSION = "2026-12-14-3"

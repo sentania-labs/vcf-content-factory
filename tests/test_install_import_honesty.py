@@ -313,6 +313,24 @@ def test_license_refusal_and_override_text(install_mod):
     assert format_epoch_ms(None) == install_mod._format_epoch_ms(None) == "an unknown date"
 
 
+@pytest.mark.parametrize("ms,want", [
+    (0, "1970-01-01 00:00 UTC"),
+    (-1, "1969-12-31 23:59 UTC"),
+    (-62135596800000, "0001-01-01 00:00 UTC"),
+    (253402300799999, "9999-12-31 23:59 UTC"),
+    (-62135596800001, "an unknown date"),
+    (253402300800000, "an unknown date"),
+    (10 ** 20, "an unknown date"),
+    (-(10 ** 20), "an unknown date"),
+])
+def test_format_epoch_ms_any_value_on_any_platform(install_mod, ms, want):
+    """No platform clock call: fromtimestamp raised OSError on Windows for a
+    negative value and one past the year 3000, which crashed install.py
+    there. Year 1 is zero-padded (strftime's %Y is not, on glibc), as .NET
+    prints it."""
+    assert install_mod._format_epoch_ms(ms) == format_epoch_ms(ms) == want
+
+
 class _Resp:
     def __init__(self, status, body, date=None):
         self.status_code = status
@@ -622,20 +640,22 @@ def test_install_py_lost_lines_say_what_was_found(install_mod, finding, why):
             "refreshing will not bring them back."]
 
 
+#: (the run had a NOT CONFIRMED verdict, heading, closing line). The verdict
+#: is carried on its own, never read back out of the attention text.
 ATTENTION = [
-    (["Import changed no views: x"], "(nothing failed, but these need a look)",
+    (False, "(nothing failed, but these need a look)",
      "Done. No failures, but see the attention list at the end of this output."),
-    (["NOT CONFIRMED: SUPER_METRICS: x", "y"], "(no failure was reported, but these need a look)",
+    (True, "(no failure was reported, but these need a look)",
      "Done. No failure was reported, but not every import is confirmed; see the attention list "
      "at the end of this output."),
 ]
 
 
-@pytest.mark.parametrize("advisories,heading,done", ATTENTION)
-def test_attention_heading(install_mod, advisories, heading, done):
-    """N3: over a NOT CONFIRMED line the run never says nothing failed."""
-    assert install_mod._attention_heading(advisories) == heading
-    assert install_mod._attention_done_line(advisories) == done
+@pytest.mark.parametrize("unconfirmed,heading,done", ATTENTION)
+def test_attention_heading(install_mod, unconfirmed, heading, done):
+    """N3: after a NOT CONFIRMED verdict the run never says nothing failed."""
+    assert install_mod._attention_heading(unconfirmed) == heading
+    assert install_mod._attention_done_line(unconfirmed) == done
 
 
 class _LicClient:
@@ -832,7 +852,10 @@ SHAPE_CASES = [("SUPER_METRICS", None, [1, 1, 0, 0]), ("SUPER_METRICS", "FINISHE
 @needs_pwsh
 def test_install_ps1_matches_install_py(tmp_path, install_mod):
     lost = [f"IMPORT SHORTFALL: {f}" for f, _w in LOST_LINES]
-    epochs = [1797262879987, None, 0, 253402300799999]
+    # The negative and the out-of-range values crashed install.py on Windows
+    # (fromtimestamp raised OSError); kept so that cannot come back.
+    epochs = [1797262879987, None, 0, 253402300799999, -1, -62135596800000,
+              -62135596800001, 253402300800000, 10 ** 20]
     refusals = [{"count": 1, "latest": 1797262879987, "kinds": "super metrics, views",
                  "again": "run the installer again",
                  "override": "run it again with -IgnoreExpiredLicense"},

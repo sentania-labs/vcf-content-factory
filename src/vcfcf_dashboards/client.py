@@ -489,8 +489,18 @@ def format_epoch_ms(ms) -> str:
     import datetime
     if ms is None:
         return "an unknown date"
-    stamp = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
-    return stamp.strftime("%Y-%m-%d %H:%M UTC")
+    # Epoch plus a timedelta, not fromtimestamp: Windows rejects a negative
+    # timestamp and one past the year 3000 with OSError (EINVAL). The range
+    # is datetime's (years 1 to 9999), which is also .NET DateTime's, so
+    # install.ps1's Format-EpochMs prints the same for the same value; outside
+    # it the date is unknown. No strftime: %Y is not zero-padded on glibc.
+    try:
+        stamp = (datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+                 + datetime.timedelta(milliseconds=ms))
+    except (OverflowError, TypeError, ValueError):
+        return "an unknown date"
+    return (f"{stamp.year:04d}-{stamp.month:02d}-{stamp.day:02d} "
+            f"{stamp.hour:02d}:{stamp.minute:02d} UTC")
 
 
 #: Setting this to 1 lets a sync go ahead on an instance whose every license

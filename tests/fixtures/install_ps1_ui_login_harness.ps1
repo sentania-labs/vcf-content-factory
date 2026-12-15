@@ -18,7 +18,8 @@
 # "emulate51": true replaces ConvertFrom-Json with a proxy that passes
 # -NoEnumerate, which is how Windows PowerShell 5.1 emits a top-level JSON
 # array (one object, never enumerated), so a pwsh 7 host exercises the 5.1
-# parse path.
+# parse path.  On Windows PowerShell 5.1 itself the proxy is not defined:
+# its ConvertFrom-Json already behaves that way and has no -NoEnumerate.
 #
 # Usage: <pwsh|powershell> -NoProfile -NonInteractive -ExecutionPolicy Bypass
 #        -File <this> <install.ps1> <scenario.json> <out.json>
@@ -53,7 +54,7 @@ if ($errors) { throw "install.ps1 has parse errors: $errors" }
 $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $mode = [string]$scenario.mode
 $emulate51 = [bool](Get-Member -InputObject $scenario -Name "emulate51") -and [bool]$scenario.emulate51
-if ($emulate51) {
+if ($emulate51 -and $PSVersionTable.PSVersion.Major -ge 6) {
     # Defined after the scenario is read, so only the template's code sees it.
     function ConvertFrom-Json {
         param([Parameter(ValueFromPipeline = $true)]$InputObject)
@@ -67,7 +68,8 @@ $want = @(
     "Get-PropValue", "Format-PyRepr", "Test-JsonObject", "Test-LocalAuthSource",
     "Resolve-AuthSource", "Get-PyStr", "Get-UiSourceNames", "Get-UiAuthSourceEntry",
     "Get-UiLoginBody", "Get-UiAnswerKind", "Get-UiRefusalMessage", "Close-UiHttp",
-    "Start-UISession", "Invoke-UiHttp", "Invoke-UiSeed", "Get-UiUserAgent")
+    "Start-UISession", "Invoke-UiHttp", "Invoke-UiSeed", "Get-UiUserAgent",
+    "Authenticate", "ConvertTo-OneLine")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -103,7 +105,22 @@ function Write-Fail($msg) { $script:Failed = [string]$msg; throw "WRITE-FAIL" }
 
 $results = New-Object System.Collections.Generic.List[object]
 
-if ($mode -eq "real") {
+if ($mode -eq "auth") {
+    # The Suite API token request's failure line, against the loopback
+    # server: one line, "Authentication failed (<status>): <answer>".
+    $script:BaseUrl = "$([string]$scenario.base)/suite-api"
+    $script:User = "admin"; $script:Password = "placeholder"; $script:AuthSource = "Local"
+    $script:Token = $null
+    foreach ($path in @($scenario.paths)) {
+        $script:Failed = $null
+        $script:BaseUrl = "$([string]$scenario.base)$path"
+        try { Authenticate } catch {
+            if ([string]$_.Exception.Message -ne "WRITE-FAIL") { throw }
+        }
+        $results.Add([ordered]@{ kind = "auth"; result = $script:Failed; token = $script:Token })
+        $script:Token = $null
+    }
+} elseif ($mode -eq "real") {
     $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $webSession.Cookies = New-Object System.Net.CookieContainer
     $script:WebSession = $webSession
@@ -113,7 +130,14 @@ if ($mode -eq "real") {
     $r3 = Invoke-UiHttp -Method POST -Uri "$base/redirect-post" -Body "a=1&b=two"
     $r4 = Invoke-UiSeed -Uri "$base/seed-redirect"
     $loop = $null
-    try { $null = Invoke-UiSeed -Uri "$base/seed-loop" } catch { $loop = "threw" }
+    $loopError = $null
+    try { $null = Invoke-UiSeed -Uri "$base/seed-loop" } catch {
+        $loop = "threw"
+        # The whole chain, so a transport error is told from the limit.
+        $loopError = ""
+        $e = $_.Exception
+        while ($null -ne $e) { $loopError += "[$($e.GetType().FullName)] $($e.Message) "; $e = $e.InnerException }
+    }
     Close-UiHttp
     $err = $null
     try {
@@ -127,6 +151,7 @@ if ($mode -eq "real") {
         location = $r2.Location
         set_cookie = @($r1.SetCookie)
         loop = $loop
+        loop_error = $loopError
         max_redirects = $script:UiSeedMaxRedirects
         closed = $err } })
 } else {

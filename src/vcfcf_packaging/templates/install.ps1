@@ -685,6 +685,20 @@ function Test-BundleHasKey {
     return Test-Path -LiteralPath (Join-Path $Bundle.Dir $rel)
 }
 
+function Test-BundleRunsEntry {
+    param($Bundle, $Entry)
+    # install.py _bundle_runs_entry: the entry's install step runs for this
+    # bundle when it has an install function and the bundle carries its
+    # ManifestKey or one of its AlsoKeys.
+    if ($null -eq $Entry.InstallFn -or $null -eq $Entry.ManifestKey) { return $false }
+    $keys = @($Entry.ManifestKey)
+    if ($Entry.ContainsKey("AlsoKeys") -and $null -ne $Entry["AlsoKeys"]) { $keys += @($Entry["AlsoKeys"]) }
+    foreach ($k in $keys) {
+        if (Test-BundleHasKey -Bundle $Bundle -ManifestKey $k) { return $true }
+    }
+    return $false
+}
+
 function Get-BundleUninstallNames {
     param($Bundle, [string]$ContentType)
     $content = $Bundle.Manifest.content
@@ -832,20 +846,70 @@ function Authenticate {
         "Content-Type" = "application/json"
     }
     $params = @{
-        Method  = "POST"
-        Uri     = "$script:BaseUrl/api/auth/token/acquire"
-        Headers = $allHeaders
-        Body    = ($body | ConvertTo-Json -Compress)
+        Method          = "POST"
+        Uri             = "$script:BaseUrl/api/auth/token/acquire"
+        Headers         = $allHeaders
+        Body            = ($body | ConvertTo-Json -Compress)
+        UseBasicParsing = $true
     }
-    if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
-        $params["SkipCertificateCheck"] = $true
+    # install.py Client.authenticate: anything but a 200 is "Authentication
+    # failed (<status>): <answer>" on one line, the answer as the server sent
+    # it.  Invoke-WebRequest, not Invoke-RestMethod: on PowerShell 7 a refused
+    # request's body reaches the error record re-formatted (a one-line JSON
+    # answer comes back indented over several lines) and the response is
+    # disposed, so the raw text is only kept with -SkipHttpErrorCheck (6+).
+    # On Windows PowerShell 5.1 a non-2xx throws, and ErrorDetails carries
+    # the body as sent.  With no HTTP answer at all (a transport error) the
+    # line is the exception's own message.
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $params["SkipHttpErrorCheck"] = $true
+        if ($SkipSslVerify) { $params["SkipCertificateCheck"] = $true }
     }
+    $fail = $null
+    $status = $null
+    $text = ""
     try {
-        $resp = Invoke-RestMethod @params
-        $script:Token = $resp.token
+        $resp = Invoke-WebRequest @params
+        $status = [int]$resp.StatusCode
+        $text = [string]$resp.Content
     } catch {
-        Write-Fail "Authentication failed: $_"
+        $err = $_
+        $respProp = $err.Exception.PSObject.Properties["Response"]
+        if ($null -ne $respProp -and $null -ne $respProp.Value) {
+            try { $status = [int]$respProp.Value.StatusCode } catch { $status = $null }
+        }
+        if ($null -eq $status) {
+            $fail = "Authentication failed: $(ConvertTo-OneLine $err.Exception.Message)"
+        } elseif ($null -ne $err.ErrorDetails -and $err.ErrorDetails.Message) {
+            $text = [string]$err.ErrorDetails.Message
+        } else {
+            try {
+                $reader = New-Object System.IO.StreamReader($respProp.Value.GetResponseStream())
+                $text = $reader.ReadToEnd()
+            } catch { $text = "" }
+        }
     }
+    if (-not $fail -and $status -ne 200) {
+        $fail = "Authentication failed (${status}): $(ConvertTo-OneLine $text)"
+    }
+    if (-not $fail) {
+        $token = $null
+        try { $token = Get-PropValue ($text | ConvertFrom-Json) "token" } catch { $token = $null }
+        if ($token -is [string] -and $token) {
+            $script:Token = $token
+        } else {
+            $fail = "Authentication failed: the token answer is not JSON with a token"
+        }
+    }
+    if ($fail) { Write-Fail $fail }
+}
+
+function ConvertTo-OneLine {
+    param([string]$Text)
+    # install.py _one_line: trimmed, each line break (and the blanks around
+    # it) one space, so a pretty-printed answer is one message line.
+    if ($null -eq $Text) { return "" }
+    return ($Text.Trim() -replace '\s*[\r\n]+\s*', ' ')
 }
 
 function Get-OwnerId {
@@ -1685,8 +1749,14 @@ function New-DashboardInnerZip {
 function New-DashboardZip {
     param($ViewsXml, $DashJson, $Marker, $OwnerId, $NViews, $NDashboards, $DashboardIds)
 
-    $patchedJson = $DashJson -replace "PLACEHOLDER_USER_ID", $OwnerId
-    $innerDash = New-DashboardInnerZip -DashJson $patchedJson
+    # No dashboard (a views-only bundle): no dashboard members, as install.py
+    # _build_dashboard_zip.
+    $hasDash = [bool]$DashJson
+    $innerDash = $null
+    if ($hasDash) {
+        $patchedJson = $DashJson -replace "PLACEHOLDER_USER_ID", $OwnerId
+        $innerDash = New-DashboardInnerZip -DashJson $patchedJson
+    }
 
     $sharingList = @(@{
         groupName  = "Everyone"
@@ -1701,7 +1771,7 @@ function New-DashboardZip {
 
     $config = @{ type = "CUSTOM" }
     if ($NViews -gt 0) { $config["views"] = $NViews }
-    if ($NDashboards -gt 0) {
+    if ($hasDash -and $NDashboards -gt 0) {
         $config["dashboards"] = $NDashboards
         $config["dashboardsByOwner"] = @(@{ owner = $OwnerId; count = $NDashboards })
     }
@@ -1720,19 +1790,21 @@ function New-DashboardZip {
         $s = $e.Open(); $s.Write($viewsInner, 0, $viewsInner.Length); $s.Close()
     }
 
-    $outerZip.CreateEntry("dashboards/") | Out-Null
-    $outerZip.CreateEntry("dashboardsharings/") | Out-Null
+    if ($hasDash) {
+        $outerZip.CreateEntry("dashboards/") | Out-Null
+        $outerZip.CreateEntry("dashboardsharings/") | Out-Null
 
-    $e = $outerZip.CreateEntry("dashboards/$OwnerId", [System.IO.Compression.CompressionLevel]::Optimal)
-    $s = $e.Open(); $s.Write($innerDash, 0, $innerDash.Length); $s.Close()
+        $e = $outerZip.CreateEntry("dashboards/$OwnerId", [System.IO.Compression.CompressionLevel]::Optimal)
+        $s = $e.Open(); $s.Write($innerDash, 0, $innerDash.Length); $s.Close()
 
-    $sharingJson = [System.Text.Encoding]::UTF8.GetBytes(($sharingList | ConvertTo-Json -Depth 10))
-    $e = $outerZip.CreateEntry("dashboardsharings/$OwnerId", [System.IO.Compression.CompressionLevel]::Optimal)
-    $s = $e.Open(); $s.Write($sharingJson, 0, $sharingJson.Length); $s.Close()
+        $sharingJson = [System.Text.Encoding]::UTF8.GetBytes(($sharingList | ConvertTo-Json -Depth 10))
+        $e = $outerZip.CreateEntry("dashboardsharings/$OwnerId", [System.IO.Compression.CompressionLevel]::Optimal)
+        $s = $e.Open(); $s.Write($sharingJson, 0, $sharingJson.Length); $s.Close()
 
-    $umJson = [System.Text.Encoding]::UTF8.GetBytes(($userMappings | ConvertTo-Json -Depth 10))
-    $e = $outerZip.CreateEntry("usermappings.json", [System.IO.Compression.CompressionLevel]::Optimal)
-    $s = $e.Open(); $s.Write($umJson, 0, $umJson.Length); $s.Close()
+        $umJson = [System.Text.Encoding]::UTF8.GetBytes(($userMappings | ConvertTo-Json -Depth 10))
+        $e = $outerZip.CreateEntry("usermappings.json", [System.IO.Compression.CompressionLevel]::Optimal)
+        $s = $e.Open(); $s.Write($umJson, 0, $umJson.Length); $s.Close()
+    }
 
     $cfgJson = [System.Text.Encoding]::UTF8.GetBytes(($config | ConvertTo-Json -Depth 10 -Compress))
     $e = $outerZip.CreateEntry("configuration.json", [System.IO.Compression.CompressionLevel]::Optimal)
@@ -2394,9 +2466,13 @@ function Get-ImportTypeVerdict {
 function Add-ImportUnconfirmed {
     param($Ctx, [string]$Message)
     # install.py _record_unconfirmed: a WARN and a line in the attention list
-    # (neither OK nor an error).
+    # (neither OK nor an error).  The verdict is carried on its own in
+    # $Ctx.Unconfirmed, shared by every bundle of a run: the attention line
+    # is re-worded on its way to the summary (Invoke-InstallBundle puts the
+    # bundle name in front), so the summary must not read it back out.
     Write-Warn ($script:UnconfirmedPrefix + $Message)
     if ($null -ne $Ctx["Advisories"]) { $Ctx.Advisories.Add($script:UnconfirmedPrefix + $Message) }
+    if ($null -ne $Ctx["Unconfirmed"]) { $Ctx.Unconfirmed.Add($Message) }
 }
 
 function Add-ImportVerdict {
@@ -2983,8 +3059,17 @@ function Format-EpochMs {
     if ($null -eq $Ms) { return "an unknown date" }
     # Epoch arithmetic, not DateTimeOffset.FromUnixTimeMilliseconds: that is
     # .NET 4.6+, and Windows PowerShell 5.1 can run on 4.5.
+    # A value outside DateTime's range (years 1 to 9999, the same as Python's
+    # datetime), or one a long cannot hold, is an unknown date there and
+    # here; install.py adds a timedelta to the epoch for the same reason
+    # (fromtimestamp raises OSError on Windows for a negative value).
     $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
-    return $epoch.AddMilliseconds([double][long]$Ms).ToString(
+    try {
+        $stamp = $epoch.AddMilliseconds([double][long]$Ms)
+    } catch {
+        return "an unknown date"
+    }
+    return $stamp.ToString(
         "yyyy-MM-dd HH:mm 'UTC'", [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
@@ -3099,31 +3184,26 @@ function Invoke-LicensePreflight {
 }
 
 function Get-AttentionHeading {
-    param([object[]]$Advisories)
-    # install.py _attention_heading: over a NOT CONFIRMED line the installer
-    # does not know whether something failed, so it does not say nothing did.
-    foreach ($a in $Advisories) {
-        if (([string]$a).StartsWith($script:UnconfirmedPrefix, [System.StringComparison]::Ordinal)) {
-            return "(no failure was reported, but these need a look)"
-        }
-    }
+    param([bool]$Unconfirmed)
+    # install.py _attention_heading: when an import was NOT CONFIRMED (the
+    # run's verdict, not its text) the installer does not know whether
+    # something failed, so it does not say nothing did.
+    if ($Unconfirmed) { return "(no failure was reported, but these need a look)" }
     return "(nothing failed, but these need a look)"
 }
 
 function Get-AttentionDoneLine {
-    param([object[]]$Advisories)
+    param([bool]$Unconfirmed)
     # install.py _attention_done_line.
-    foreach ($a in $Advisories) {
-        if (([string]$a).StartsWith($script:UnconfirmedPrefix, [System.StringComparison]::Ordinal)) {
-            return ("Done. No failure was reported, but not every import is " +
-                "confirmed; see the attention list at the end of this output.")
-        }
+    if ($Unconfirmed) {
+        return ("Done. No failure was reported, but not every import is " +
+            "confirmed; see the attention list at the end of this output.")
     }
     return "Done. No failures, but see the attention list at the end of this output."
 }
 
 function Write-AdvisoryTrailer {
-    param([object[]]$Advisories)
+    param([object[]]$Advisories, [bool]$Unconfirmed = $false)
     # Trailer printed in BOTH summary branches.  Without it, a run whose
     # dashboard import changed nothing ends on "Done. All content installed
     # successfully.", which is the green-while-broken defect this check exists
@@ -3132,7 +3212,7 @@ function Write-AdvisoryTrailer {
     if ($null -eq $Advisories -or $Advisories.Count -eq 0) { return }
     Write-Host ""
     Write-Host ("$($Advisories.Count) item(s) need attention " +
-        "$(Get-AttentionHeading -Advisories $Advisories):")
+        "$(Get-AttentionHeading -Unconfirmed $Unconfirmed):")
     foreach ($a in $Advisories) { Write-Host "  ATTENTION  $a" }
 }
 
@@ -3939,7 +4019,7 @@ function Get-UiRefusalMessage {
 $script:UiHttp = $null
 
 function Invoke-UiHttp {
-    param([string]$Method, [string]$Uri, [string]$Body = $null)
+    param([string]$Method, [string]$Uri, [string]$Body)
     # The /ui/ login's HTTP seam: one request that never follows a redirect
     # (a 307/308 would re-send the password to the Location), sharing the
     # session's cookie container.  Start-UISession follows the seed GET's
@@ -3980,10 +4060,19 @@ function Invoke-UiHttp {
         }
         $script:UiHttp = New-Object System.Net.Http.HttpClient($handler)
         $null = $script:UiHttp.DefaultRequestHeaders.UserAgent.TryParseAdd((Get-UiUserAgent))
+        # .NET Framework (5.1) sends "Expect: 100-continue" on a POST by
+        # default and holds the form until the server answers it or a timer
+        # runs out; install.py sends no Expect, and neither does this.
+        $script:UiHttp.DefaultRequestHeaders.ExpectContinue = $false
     }
     $req = New-Object System.Net.Http.HttpRequestMessage(
         (New-Object System.Net.Http.HttpMethod($Method)), $Uri)
-    if ($null -ne $Body) {
+    # Content only when a body was passed.  Not "$null -ne $Body": a [string]
+    # parameter turns $null into "", so every GET carried an empty content
+    # object, which .NET Framework refuses ("Cannot send a content-body with
+    # this verb-type") and .NET sends as Content-Length: 0 with a form
+    # Content-Type.  That broke every /ui/ login on Windows PowerShell 5.1.
+    if ($PSBoundParameters.ContainsKey("Body")) {
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
         $req.Content = New-Object System.Net.Http.ByteArrayContent(,$bytes)
         $req.Content.Headers.ContentType =
@@ -4464,6 +4553,7 @@ function Remove-Reports {
 # Entry keys:
 #   ContentType     string   key in manifest content map (for uninstall names)
 #   ManifestKey     string   key in manifest.content (for install detection; $null = uninstall-only)
+#   AlsoKeys        string[] optional: more keys, any of which also runs the step (Test-BundleRunsEntry)
 #   InstallLabel    string   human-readable step description for install
 #   InstallFn       string   name of a function to call for install (or $null)
 #   InstallOrder    number   sorted numerically, lower runs first during install
@@ -4492,6 +4582,8 @@ $script:ContentRegistry = @(
     @{
         ContentType    = "views_and_dashboards"
         ManifestKey    = "dashboards"
+        # Or by views alone: a bundle with views and no dashboard.
+        AlsoKeys       = @("views")
         InstallLabel   = "Importing view + dashboard..."
         InstallFn      = "Install-Dashboard"
         InstallOrder   = 2
@@ -4646,8 +4738,16 @@ function Install-Supermetrics($Ctx) {
 }
 
 function Install-Dashboard($Ctx) {
-    $dashFile = Join-Path $Ctx.BundleDir $Ctx.Manifest.content.dashboards.file
-    $dashJson = Load-RawTextFile $dashFile
+    # A bundle with views and no dashboard imports its views alone, in the
+    # same zip shape less the dashboard members (install.py does the same).
+    # Before 2026-12-14 this step ran only on the dashboards key, so such a
+    # bundle imported nothing and said it had.
+    $dashJson = ""
+    $dashProp = $Ctx.Manifest.content.PSObject.Properties["dashboards"]
+    if ($dashProp -and $dashProp.Value) {
+        $dashFile = Join-Path $Ctx.BundleDir $dashProp.Value.file
+        $dashJson = Load-RawTextFile $dashFile
+    }
 
     $viewsXml = ""
     $viewsProp = $Ctx.Manifest.content.PSObject.Properties["views"]
@@ -4656,7 +4756,8 @@ function Install-Dashboard($Ctx) {
         if (Test-Path -LiteralPath $viewsFile) { $viewsXml = Load-RawTextFile $viewsFile }
     }
 
-    $dashIds = Get-DashboardIds -DashJson $dashJson -OwnerId $Ctx.OwnerId
+    $dashIds = @()
+    if ($dashJson) { $dashIds = Get-DashboardIds -DashJson $dashJson -OwnerId $Ctx.OwnerId }
     # The true count: configuration.json's "views" is what the server reports
     # as VIEW_DEFINITIONS total (measured, 2026-12-14 re-import note).  It was
     # 1 whatever the bundle carried.  The dashboards count stays 1: its effect
@@ -4668,7 +4769,8 @@ function Install-Dashboard($Ctx) {
     }
     $dashZip = New-DashboardZip -ViewsXml $viewsXml -DashJson $dashJson -Marker $Ctx.Marker `
         -OwnerId $Ctx.OwnerId -NViews $nViews -NDashboards 1 -DashboardIds $dashIds
-    $importResult = Import-ContentZip -ZipBytes $dashZip -Label "dashboard + view"
+    $importLabel = if ($dashJson) { "dashboard + view" } else { "views" }
+    $importResult = Import-ContentZip -ZipBytes $dashZip -Label $importLabel
 
     # A FINISHED import that imported nothing and skipped everything did not
     # put this run's content on the instance (the dashboard may be the old
@@ -4707,7 +4809,7 @@ function Install-Dashboard($Ctx) {
         "exists on the instance and holds this version, and report the skip" +
         " with the import envelope.")
 
-    if ($short -contains "DASHBOARDS") {
+    if ($dashJson -and ($short -contains "DASHBOARDS")) {
         # The by-id existence check at the end of the run names the absent
         # dashboards.
         if ($Ctx.ContainsKey("ImportedDashboards") -and $null -ne $Ctx["ImportedDashboards"]) {
@@ -4716,7 +4818,9 @@ function Install-Dashboard($Ctx) {
             }
         }
     }
-    if ($flagged.ContainsKey("DASHBOARDS")) {
+    if (-not $dashJson) {
+        # No dashboard was sent: nothing to report for DASHBOARDS.
+    } elseif ($flagged.ContainsKey("DASHBOARDS")) {
         $counts = $flagged["DASHBOARDS"]
         $dashNames = Get-DashboardAdvisoryNames -DashJson $dashJson -OwnerId $Ctx.OwnerId
         $named = if ($dashNames.Count -gt 0) { $dashNames -join ", " } else { "dashboard" }
@@ -5620,8 +5724,7 @@ function Invoke-InstallBundle {
     $bname = Get-BundleDisplayName $Bundle
 
     $active = @($script:ContentRegistry | Where-Object {
-        $_.InstallFn -ne $null -and $_.ManifestKey -ne $null -and
-        (Test-BundleHasKey -Bundle $Bundle -ManifestKey $_.ManifestKey)
+        Test-BundleRunsEntry -Bundle $Bundle -Entry $_
     } | Sort-Object { $_.InstallOrder })
 
     $warnings = [System.Collections.Generic.List[string]]::new()
@@ -5641,9 +5744,14 @@ function Invoke-InstallBundle {
         # Shared with $GlobalCtx (same List object), so every bundle's
         # dashboards land in one end-of-run materialization check.
         ImportedDashboards = $null
+        # Shared with $GlobalCtx too: every NOT CONFIRMED verdict of the run.
+        Unconfirmed = $null
     }
     if ($GlobalCtx.ContainsKey("ImportedDashboards")) {
         $ctx.ImportedDashboards = $GlobalCtx["ImportedDashboards"]
+    }
+    if ($GlobalCtx.ContainsKey("Unconfirmed")) {
+        $ctx.Unconfirmed = $GlobalCtx["Unconfirmed"]
     }
     $ctx.ReportFeatureVersion = $GlobalCtx["ReportFeatureVersion"]
     $ctx.LicenseHint = $GlobalCtx["LicenseHint"]
@@ -5709,8 +5817,7 @@ function Invoke-Install {
     $totalContentSteps = 0
     foreach ($b in $SelectedBundles) {
         $totalContentSteps += @($script:ContentRegistry | Where-Object {
-            $_.InstallFn -ne $null -and $_.ManifestKey -ne $null -and
-            (Test-BundleHasKey -Bundle $b -ManifestKey $_.ManifestKey)
+            Test-BundleRunsEntry -Bundle $b -Entry $_
         }).Count
     }
     $TOTAL = 3 + $totalContentSteps
@@ -5757,6 +5864,9 @@ function Invoke-Install {
         ReportFeatureVersion = $reportFeatureVersion
         # $false when the instance is known not to be 8.x (no 8.18.7 hint).
         LicenseHint = $license.LicenseHint
+        # Every NOT CONFIRMED verdict of the run (Add-ImportUnconfirmed); the
+        # summary's wording keys on this, never on the attention text.
+        Unconfirmed = [System.Collections.Generic.List[string]]::new()
     }
 
     $allWarnings = [System.Collections.Generic.List[string]]::new()
@@ -5773,6 +5883,7 @@ function Invoke-Install {
         -Skip:$SkipMaterializationCheck -RequestedWait $MaterializationWait
     foreach ($w in $mat.Warnings) { $allWarnings.Add($w) }
     $matNotes = $mat.Notes.ToArray()
+    $unconfirmed = $globalCtx.Unconfirmed.Count -gt 0
 
     Write-Host ""
     if ($allWarnings.Count -gt 0) {
@@ -5816,7 +5927,7 @@ function Invoke-Install {
             Write-Host "This is expected. Refresh after ~5 minutes."
         }
         Write-MaterializationTrailer -Notes $matNotes
-        Write-AdvisoryTrailer -Advisories $allAdvisories.ToArray()
+        Write-AdvisoryTrailer -Advisories $allAdvisories.ToArray() -Unconfirmed $unconfirmed
         foreach ($line in (Get-LostImportLines -Lost $lost.ToArray())) { Write-Host $line }
         exit 2
     } else {
@@ -5826,7 +5937,7 @@ function Invoke-Install {
             # immediately under.  The ordering is deliberate (NOTE is
             # boilerplate, the advisory is the delta and must be the last
             # thing the operator reads), so the wording moves.
-            Write-Host (Get-AttentionDoneLine -Advisories $allAdvisories.ToArray())
+            Write-Host (Get-AttentionDoneLine -Unconfirmed $unconfirmed)
         } else {
             Write-Host "Done. All content installed successfully."
         }
@@ -5838,7 +5949,7 @@ function Invoke-Install {
         Write-Host "  - Newly enabled super metrics will report no values"
         Write-Host "This is expected. Refresh after ~5 minutes."
         Write-MaterializationTrailer -Notes $matNotes
-        Write-AdvisoryTrailer -Advisories $allAdvisories.ToArray()
+        Write-AdvisoryTrailer -Advisories $allAdvisories.ToArray() -Unconfirmed $unconfirmed
     }
 }
 
@@ -5926,7 +6037,7 @@ function Invoke-Uninstall {
 
     if ($needUi) {
         $step++
-        Write-Step $step $TOTAL "Starting UI session (for dashboard/view delete)..."
+        Write-Step $step $TOTAL "Starting UI session (for dashboard/view/report delete)..."
         Start-UISession
         Write-Ok "UI session established"
     }

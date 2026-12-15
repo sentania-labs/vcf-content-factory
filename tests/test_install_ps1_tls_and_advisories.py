@@ -191,7 +191,9 @@ class TestAdvisoryFeature:
         assert body.count("Write-AdvisoryTrailer -Advisories") == 2, (
             "the trailer prints in the warning branch and the success branch"
         )
-        assert "Write-Host (Get-AttentionDoneLine -Advisories $allAdvisories.ToArray())" in body
+        assert "Write-Host (Get-AttentionDoneLine -Unconfirmed $unconfirmed)" in body
+        # The wording keys on the run's verdict, never on the attention text.
+        assert "$unconfirmed = $globalCtx.Unconfirmed.Count -gt 0" in body
         assert "Done. No failures, but see the attention list at the end of this output." in script_text
         assert "Done. All content installed successfully." in body
 
@@ -235,6 +237,44 @@ class TestPowerShellCompat:
             if hits:
                 offenders.append((i, hits, line.strip()))
         assert not offenders, f"PS 7-only syntax is a parse error on 5.1: {offenders[:5]}"
+
+    #: Cmdlet parameters and types that exist only on PowerShell 6+. On 5.1 a
+    #: parameter is "A parameter cannot be found that matches parameter name"
+    #: and a type is a runtime error, so each must sit behind a version guard.
+    PS6_ONLY = ("-NoEnumerate", "-AsHashtable", "-SkipHttpErrorCheck",
+                "-ResponseHeadersVariable", "-StatusCodeVariable", "SocketsHttpHandler",
+                "SkipCertificateCheck", "DangerousAcceptAnyServerCertificateValidator")
+
+    @staticmethod
+    def _unguarded(text: str, names) -> list:
+        """Lines using a 6+-only name with no `PSVersion.Major -ge 6` guard in
+        the eight lines above. Comments are skipped (they only mention it),
+        and so is `$<name>`, a stub declaring the parameter, not passing it."""
+        lines = text.splitlines()
+        out = []
+        for i, line in enumerate(lines):
+            if line.lstrip().startswith("#"):
+                continue
+            for name in names:
+                if re.search(r"(?<!\$)" + re.escape(name), line):
+                    window = "\n".join(lines[max(0, i - 8):i + 1])
+                    if "PSVersion.Major -ge 6" not in window:
+                        out.append((i + 1, name, line.strip()))
+        return out
+
+    def test_ps6_only_parameters_are_version_guarded(self, script_text: str) -> None:
+        bad = self._unguarded(script_text, self.PS6_ONLY)
+        assert not bad, f"6+-only name outside a version guard breaks 5.1: {bad[:5]}"
+
+    def test_harnesses_guard_ps6_only_parameters_too(self) -> None:
+        """The harnesses run on real Windows PowerShell 5.1 in CI: a 5.1
+        emulation shim that passed -NoEnumerate on 5.1 itself failed there."""
+        fixtures = Path(__file__).parent / "fixtures"
+        bad = []
+        for path in sorted(fixtures.glob("install_ps1_*harness.ps1")):
+            text = path.read_text(encoding="utf-8")
+            bad += [(path.name, *b) for b in self._unguarded(text, self.PS6_ONLY)]
+        assert not bad, bad[:5]
 
 
 # ---------------------------------------------------------------------------

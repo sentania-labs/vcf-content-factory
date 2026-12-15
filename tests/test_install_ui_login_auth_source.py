@@ -403,6 +403,11 @@ def test_the_two_templates_carry_the_same_login_rules(tmp_path, install_mod):
     assert got["seed_max_redirects"] == requests.Session().max_redirects == 30
 
 
+AUTH_REFUSAL_LINE = '{"message":"Invalid username or password.","httpStatusCode":401}'
+AUTH_REFUSAL_PRETTY = ('{\n  "message" : "Invalid username or password.",\n'
+                       '  "httpStatusCode" : 401\n}\n')
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     hits: list = []
 
@@ -413,7 +418,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode() if length else ""
         type(self).hits.append((self.command, self.path, self.headers.get("Content-Type"),
-                                self.headers.get("Cookie"), body, self.headers.get("User-Agent")))
+                                self.headers.get("Cookie"), body, self.headers.get("User-Agent"),
+                                self.headers.get("Content-Length"), self.headers.get("Expect"),
+                                self.headers.get("Transfer-Encoding")))
 
     def do_GET(self):
         self._record()
@@ -440,6 +447,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._record()
+        if self.path == "/ok/suite-api/api/auth/token/acquire":
+            body = b'{"token":"t-1","validity":1,"expiresAt":"x","roles":[]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.endswith("/api/auth/token/acquire"):
+            # A pretty-printed refusal (multi-line), and a one-line one.
+            body = (AUTH_REFUSAL_PRETTY if self.path.startswith("/pretty/")
+                    else AUTH_REFUSAL_LINE).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(307)
         self.send_header("Location", "/target")
         self.send_header("Content-Length", "0")
@@ -476,6 +501,7 @@ def test_install_ps1_http_seam_follows_no_redirect(tmp_path):
     assert res["closed"] == "threw"
     assert res["loop"] == "threw"
     paths = [h[1] for h in _Handler.hits]
+    assert paths[5:] == ["/seed-loop"] * 31, res["loop_error"]
     assert paths[:5] == ["/seed", "/redirect-get", "/redirect-post", "/seed-redirect", "/seed"]
     assert paths[5:] == ["/seed-loop"] * 31
     assert "/target" not in paths
@@ -486,3 +512,78 @@ def test_install_ps1_http_seam_follows_no_redirect(tmp_path):
     assert _Handler.hits[1][3] == "JSESSIONID=abc"
     post = _Handler.hits[2]
     assert post[2] == "application/x-www-form-urlencoded" and post[4] == "a=1&b=two"
+    # Windows PowerShell 5.1 (.NET Framework) refuses a GET that carries a
+    # content object ("Cannot send a content-body with this verb-type"); .NET
+    # sends one as Content-Length: 0 with a form Content-Type, which this
+    # catches on every host. Every GET goes out with no body headers.
+    gets = [h for h in _Handler.hits if h[0] == "GET"]
+    assert len(gets) == len(_Handler.hits) - 1
+    for h in gets:
+        assert (h[2], h[6], h[8], h[4]) == (None, None, None, ""), h
+    # No "Expect: 100-continue" on the form (.NET Framework adds it by default;
+    # install.py sends none).
+    assert post[7] is None
+
+
+def _serve():
+    _Handler.hits = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _py_auth_failure(install_mod, base, capsys):
+    client = install_mod.Client("127.0.0.1", "admin", "placeholder", "Local", False)
+    client.base = base
+    with pytest.raises(SystemExit) as exc:
+        client.authenticate()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and err.count("\n") == 1, err
+    return err[len("ERROR: "):].rstrip("\n")
+
+
+@needs_pwsh
+def test_install_ps1_token_failure_matches_install_py(tmp_path, install_mod, capsys):
+    """A refused Suite API token request prints one line in both installers:
+    "Authentication failed (401): <answer>", the answer on one line even when
+    the server pretty-prints it (live QA: install.ps1 printed "Authentication
+    failed:" and then the JSON over several lines)."""
+    server = _serve()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        scen = tmp_path / "scenario.json"
+        out = tmp_path / "out.json"
+        paths = ["/suite-api", "/pretty/suite-api"]
+        scen.write_text(json.dumps({"mode": "auth", "base": base, "paths": paths}),
+                        encoding="utf-8")
+        proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        rows = json.loads(out.read_text(encoding="utf-8-sig"))
+        got = [r["result"] for r in rows]
+        want = [_py_auth_failure(install_mod, base + p, capsys) for p in paths]
+        # The success path still takes the token (Invoke-WebRequest now).
+        scen.write_text(json.dumps({"mode": "auth", "base": base, "paths": ["/ok/suite-api"]}),
+                        encoding="utf-8")
+        proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        ok = json.loads(out.read_text(encoding="utf-8-sig"))[0]
+        client = install_mod.Client("127.0.0.1", "admin", "placeholder", "Local", False)
+        client.base = base + "/ok/suite-api"
+        client.authenticate()
+    finally:
+        server.shutdown()
+        server.server_close()
+    one = ('Authentication failed (401): {"message":"Invalid username or password.",'
+           '"httpStatusCode":401}')
+    pretty = ('Authentication failed (401): { "message" : "Invalid username or password.", '
+              '"httpStatusCode" : 401 }')
+    assert want == [one, pretty]
+    assert got == want
+    assert ok["result"] is None and ok["token"] == client._token == "t-1"
+
+
+def test_one_line_rule(install_mod):
+    assert install_mod._one_line(None) == ""
+    assert install_mod._one_line("  a\r\n  b \n\n c  ") == "a b c"
+    assert install_mod._one_line("a  b") == "a  b"

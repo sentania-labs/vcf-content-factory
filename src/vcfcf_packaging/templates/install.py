@@ -332,6 +332,13 @@ def _die(msg: str) -> None:
     sys.exit(1)
 
 
+def _one_line(text) -> str:
+    """*text* trimmed, each line break (and the blanks around it) one space,
+    so a pretty-printed server answer is one message line. install.ps1
+    ConvertTo-OneLine is the same rule."""
+    return re.sub(r"\s*[\r\n]+\s*", " ", (text or "").strip())
+
+
 def _ok(msg: str) -> None:
     print(f"  OK  {msg}")
 
@@ -405,8 +412,14 @@ class Client:
                   "authSource": self._auth_source},
         )
         if r.status_code != 200:
-            _die(f"Authentication failed ({r.status_code}): {r.text}")
-        self._token = r.json()["token"]
+            _die(f"Authentication failed ({r.status_code}): {_one_line(r.text)}")
+        try:
+            token = r.json()["token"]
+        except (ValueError, KeyError, TypeError):
+            token = None
+        if not isinstance(token, str) or not token:
+            _die("Authentication failed: the token answer is not JSON with a token")
+        self._token = token
         self._session.headers["Authorization"] = f"vRealizeOpsToken {self._token}"
 
     def _req(self, method: str, path: str, **kw) -> requests.Response:
@@ -2145,9 +2158,13 @@ _UNCONFIRMED_PREFIX = "NOT CONFIRMED: "
 
 def _record_unconfirmed(ctx: Dict, message: str) -> None:
     """A type the import result does not confirm: a WARN, and a line in the
-    attention list (it is neither OK nor an error)."""
+    attention list (it is neither OK nor an error). The verdict is carried
+    on its own in ctx["unconfirmed"], shared by every bundle of a run: the
+    attention line is re-worded on its way to the summary (the bundle name
+    is put in front), so the summary must not read it back out of the text."""
     _warn(_UNCONFIRMED_PREFIX + message)
     ctx.setdefault("advisories", []).append(_UNCONFIRMED_PREFIX + message)
+    ctx.setdefault("unconfirmed", []).append(message)
 
 
 def _record_verdict(ctx: Dict, verdict: tuple, ok_text: str) -> bool:
@@ -2672,8 +2689,18 @@ def _format_epoch_ms(ms) -> str:
     import datetime
     if ms is None:
         return "an unknown date"
-    stamp = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
-    return stamp.strftime("%Y-%m-%d %H:%M UTC")
+    # Epoch plus a timedelta, not fromtimestamp: Windows rejects a negative
+    # timestamp and one past the year 3000 with OSError (EINVAL). The range
+    # is datetime's (years 1 to 9999), which is also .NET DateTime's, so
+    # install.ps1 Format-EpochMs prints the same for the same value; outside
+    # it the date is unknown. No strftime: %Y is not zero-padded on glibc.
+    try:
+        stamp = (datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+                 + datetime.timedelta(milliseconds=ms))
+    except (OverflowError, TypeError, ValueError):
+        return "an unknown date"
+    return (f"{stamp.year:04d}-{stamp.month:02d}-{stamp.day:02d} "
+            f"{stamp.hour:02d}:{stamp.minute:02d} UTC")
 
 
 def _license_refusal_message(count: int, latest_ms, kinds: str, again: str,
@@ -3097,6 +3124,7 @@ def _prompt_credentials(args: argparse.Namespace, mode: str) -> tuple:
 # Registry entry keys:
 #   content_type   str   key in bundle.json content map (e.g. "supermetrics")
 #   manifest_key   str   same as content_type; key in manifest["content"]
+#   also_keys      tuple optional: more keys, any of which also runs the step
 #   install_fn     callable(ctx) -> None   runs the install step
 #   uninstall_fn   callable(ctx) -> None  runs the uninstall step
 #   install_label  str   human-readable step label for install
@@ -3105,8 +3133,9 @@ def _prompt_credentials(args: argparse.Namespace, mode: str) -> tuple:
 #   uninstall_order number sorted numerically, lower runs first (uninstall = reverse install order)
 #   needs_ui       bool  True if this type requires UIClient
 #
-# Detection predicate (install): manifest["content"].get(manifest_key) exists
-#   AND its file resolves on disk under bundle_dir.
+# Detection predicate (install): manifest["content"].get(manifest_key), or of
+#   one of also_keys, exists AND its file resolves on disk under bundle_dir
+#   (_bundle_runs_entry).
 # Detection predicate (uninstall): manifest["content"].get(content_type) has
 #   items with names.
 #
@@ -3175,8 +3204,14 @@ def _views_not_imported_message(n_dashboards, view_names) -> str:
 def _install_dashboards(ctx: Dict) -> None:
     bundle_dir = ctx["bundle_dir"]
     manifest = ctx["manifest"]
-    dash_file = bundle_dir / manifest["content"]["dashboards"]["file"]
-    dash_json = dash_file.read_text(encoding="utf-8")
+    # A bundle with views and no dashboard imports its views alone, in the
+    # same zip shape less the dashboard members (the factory's view sync
+    # sends that shape). Before 2026-12-14 this step ran only on the
+    # dashboards key, so such a bundle imported nothing and said it had.
+    dash_json = ""
+    if (manifest.get("content") or {}).get("dashboards"):
+        dash_file = bundle_dir / manifest["content"]["dashboards"]["file"]
+        dash_json = dash_file.read_text(encoding="utf-8")
 
     # Views XML (in same bundle content dir, via views manifest key if present)
     views_xml = ""
@@ -3186,7 +3221,8 @@ def _install_dashboards(ctx: Dict) -> None:
             views_xml = views_file.read_text(encoding="utf-8")
 
     owner_id = ctx["owner_id"]
-    dash_ids = _extract_dashboard_ids(dash_json.replace("PLACEHOLDER_USER_ID", owner_id))
+    dash_ids = (_extract_dashboard_ids(dash_json.replace("PLACEHOLDER_USER_ID", owner_id))
+                if dash_json else [])
     # The true count: configuration.json's "views" is what the server reports
     # as VIEW_DEFINITIONS total (measured, 2026-12-14 re-import note). It was
     # 1 whatever the bundle carried. The dashboards count stays 1: its effect
@@ -3196,7 +3232,8 @@ def _install_dashboards(ctx: Dict) -> None:
         views_xml, dash_json, ctx["marker"], owner_id, ctx["username"],
         n_views=n_views, n_dashboards=1, dashboard_ids=dash_ids,
     )
-    result = ctx["client"].import_content_zip(dash_zip, "dashboard + view") or {}
+    result = ctx["client"].import_content_zip(
+        dash_zip, "dashboard + view" if dash_json else "views") or {}
 
     # A FINISHED import that imported nothing and skipped everything did
     # not put this run's content on the instance (the dashboard may be the
@@ -3215,7 +3252,7 @@ def _install_dashboards(ctx: Dict) -> None:
     short = _record_import_shortfalls(ctx, result, {"VIEW_DEFINITIONS": _count_view_defs(views_xml)})
     dash_names = _extract_dashboard_names(
         dash_json.replace("PLACEHOLDER_USER_ID", owner_id)
-    )
+    ) if dash_json else []
     # Not "the existing dashboard was NOT updated": under the owner-mapping
     # cause the dashboard was never created, and this import sends
     # force=true, so the create-only cause does not apply. Same text as the
@@ -3239,7 +3276,7 @@ def _install_dashboards(ctx: Dict) -> None:
         " with the import envelope."
     )
 
-    if "DASHBOARDS" not in flagged or "DASHBOARDS" in short:
+    if dash_json and ("DASHBOARDS" not in flagged or "DASHBOARDS" in short):
         # Post-import materialization check (#244) runs once at the end of
         # the run. A dashboard the import skipped is not what this run put
         # on the instance, so it is not checked (same rule as the factory).
@@ -3249,7 +3286,9 @@ def _install_dashboards(ctx: Dict) -> None:
             _extract_dashboard_id_names(dash_json.replace("PLACEHOLDER_USER_ID", owner_id))
         )
 
-    if "DASHBOARDS" in flagged:
+    if not dash_json:
+        pass  # no dashboard was sent: nothing to report for DASHBOARDS
+    elif "DASHBOARDS" in flagged:
         imp, skp = flagged["DASHBOARDS"]
         advisory = (
             f"Import changed no dashboards (DASHBOARDS imported={imp} "
@@ -4162,6 +4201,16 @@ def _bundle_has_key(bundle: Dict, manifest_key: str) -> bool:
     return (bundle["dir"] / rel).exists()
 
 
+def _bundle_runs_entry(bundle: Dict, entry: Dict) -> bool:
+    """True if this registry entry's install step runs for the bundle: it
+    has an install function and the bundle carries its manifest key or one
+    of its also_keys."""
+    if entry["install_fn"] is None or entry["manifest_key"] is None:
+        return False
+    keys = (entry["manifest_key"],) + tuple(entry.get("also_keys") or ())
+    return any(_bundle_has_key(bundle, k) for k in keys)
+
+
 def _bundle_uninstall_names(bundle: Dict, content_type: str) -> List[str]:
     """Return the list of names to uninstall for a given content type."""
     content = bundle["manifest"].get("content") or {}
@@ -4189,6 +4238,8 @@ _CONTENT_REGISTRY: List[Dict] = [
     {
         "content_type": "views_and_dashboards",  # synthetic: triggered by dashboards key
         "manifest_key": "dashboards",
+        # Or by views alone: a bundle with views and no dashboard.
+        "also_keys": ("views",),
         "install_label": "Importing view + dashboard...",
         "install_fn": _install_dashboards,
         "install_order": 2,
@@ -4333,12 +4384,7 @@ def _install_one_bundle(bundle: Dict, global_ctx: Dict, step_base: int,
     bundle_dir = bundle["dir"]
     name = _bundle_display_name(bundle)
 
-    active = [
-        e for e in _CONTENT_REGISTRY
-        if e["install_fn"] is not None
-        and e["manifest_key"] is not None
-        and _bundle_has_key(bundle, e["manifest_key"])
-    ]
+    active = [e for e in _CONTENT_REGISTRY if _bundle_runs_entry(bundle, e)]
     active.sort(key=lambda e: e["install_order"])
 
     warnings: List[str] = []
@@ -4412,11 +4458,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
     total_content_steps = 0
     for bundle in selected_bundles:
         total_content_steps += sum(
-            1 for e in _CONTENT_REGISTRY
-            if e["install_fn"] is not None
-            and e["manifest_key"] is not None
-            and _bundle_has_key(bundle, e["manifest_key"])
-        )
+            1 for e in _CONTENT_REGISTRY if _bundle_runs_entry(bundle, e))
 
     TOTAL_STEPS = 3 + total_content_steps   # auth + marker + owner + content
     print(f"\nInstalling {len(selected_bundles)} bundle(s) onto {host}...")
@@ -4463,6 +4505,9 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         "report_feature_version": report_feature_version,
         # False when the instance is known not to be 8.x (no 8.18.7 hint).
         "license_hint": license_hint,
+        # Every NOT CONFIRMED verdict of the run (_record_unconfirmed); the
+        # summary's wording keys on this, never on the attention text.
+        "unconfirmed": [],
     }
 
     all_warnings: List[str] = []
@@ -4479,6 +4524,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         client, global_ctx["imported_dashboards"], args
     )
     all_warnings.extend(mat_warnings)
+    unconfirmed = bool(global_ctx["unconfirmed"])
 
     def _print_advisories() -> None:
         """Trailer printed in BOTH summary branches.
@@ -4499,7 +4545,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
             return
         print()
         print(f"{len(all_advisories)} item(s) need attention "
-              f"{_attention_heading(all_advisories)}:")
+              f"{_attention_heading(unconfirmed)}:")
         for a in all_advisories:
             print(f"  ATTENTION  {a}")
 
@@ -4543,7 +4589,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
             # away, not immediately under. The ordering is deliberate
             # (NOTE is boilerplate, the advisory is the delta and must be
             # the last thing the operator reads), so the wording moves.
-            print(_attention_done_line(all_advisories))
+            print(_attention_done_line(unconfirmed))
         else:
             print("Done. All content installed successfully.")
         print()
@@ -4556,17 +4602,18 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         _print_advisories()
 
 
-def _attention_heading(advisories) -> str:
-    """The attention list's heading. Over a NOT CONFIRMED line the installer
-    does not know whether something failed, so it does not say nothing did."""
-    if any(a.startswith(_UNCONFIRMED_PREFIX) for a in advisories):
+def _attention_heading(unconfirmed: bool) -> str:
+    """The attention list's heading. When an import was NOT CONFIRMED
+    (*unconfirmed*, the run's verdict, not its text) the installer does not
+    know whether something failed, so it does not say nothing did."""
+    if unconfirmed:
         return "(no failure was reported, but these need a look)"
     return "(nothing failed, but these need a look)"
 
 
-def _attention_done_line(advisories) -> str:
+def _attention_done_line(unconfirmed: bool) -> str:
     """The closing line of a run with an attention list and no failure."""
-    if any(a.startswith(_UNCONFIRMED_PREFIX) for a in advisories):
+    if unconfirmed:
         return ("Done. No failure was reported, but not every import is "
                 "confirmed; see the attention list at the end of this output.")
     return "Done. No failures, but see the attention list at the end of this output."

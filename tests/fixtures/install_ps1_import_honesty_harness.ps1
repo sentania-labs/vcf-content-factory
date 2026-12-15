@@ -196,9 +196,9 @@ foreach ($case in @($scenario.http_dates)) {
 }
 
 foreach ($case in @($scenario.attention)) {
-    $a = @($case | ForEach-Object { [string]$_ })
-    $results.Add([ordered]@{ kind = "attention"; result = @((Get-AttentionHeading -Advisories $a),
-        (Get-AttentionDoneLine -Advisories $a)) })
+    $u = [bool]$case
+    $results.Add([ordered]@{ kind = "attention"; result = @((Get-AttentionHeading -Unconfirmed $u),
+        (Get-AttentionDoneLine -Unconfirmed $u)) })
 }
 
 foreach ($case in @($scenario.views_not_imported)) {
