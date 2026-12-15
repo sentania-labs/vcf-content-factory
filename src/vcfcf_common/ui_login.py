@@ -24,9 +24,12 @@ Client rules (review 2026-12-14, same note §Client rules):
 - Neither the lookup nor the login POST follows a redirect. A redirected
   POST (307/308) would re-send the password to the ``Location``, plain
   http included; a redirected lookup would resolve the id on another host.
-- No answer text that could echo the posted form reaches a message or an
-  exception attribute: the password is redacted from it, and an HTML
-  answer is reported only as "an HTML page (N bytes)".
+- Never print unmatched answer text. A login answer reaches a message, an
+  exception attribute or a ``repr`` only as a recognised token (``?``, a
+  page keyword, a page marker's name) or as its kind and size ("an HTML
+  page (N bytes)", "an unrecognised answer (N bytes)"), so an answer that
+  echoes the form, literally, URL-encoded or cut mid-value, cannot leak the
+  password (:func:`classify_answer`).
 
 These are unsupported internal UI endpoints, not the Suite API.
 
@@ -86,8 +89,8 @@ _BODY_MEANINGS = {
 
 class UILoginError(RuntimeError):
     """The ``/ui/`` login failed. ``posted`` says whether credentials were
-    sent; ``body`` is a safe summary of the server's login answer (password
-    redacted, HTML reduced to its size), never its raw text."""
+    sent; ``body`` is the answer's label (:func:`classify_answer`): a
+    recognised token, or the answer's kind and size; never its text."""
 
     def __init__(self, message: str, *, posted: bool, status: Optional[int] = None,
                  body: Optional[str] = None):
@@ -228,40 +231,63 @@ def login_form(user: str, password: str, entry: Optional[Dict[str, Any]]) -> Dic
     }
 
 
-def safe_answer(text: Optional[str], password: Optional[str]) -> str:
-    """A login answer fit for a message (review W1): the password redacted
-    wherever it appears, and an HTML answer reduced to "an HTML page (N
-    bytes)" with none of its text."""
-    body = (text or "").strip()
-    if password:
-        body = body.replace(password, "<redacted>")
-    if body.startswith("<"):
-        return f"an HTML page ({len(body.encode('utf-8', 'replace'))} bytes)"
-    return body[:200]
+def _size(text: str) -> int:
+    return len(text.encode("utf-8", "replace"))
+
+
+def classify_answer(text: Optional[str]) -> Tuple[str, str]:
+    """``(label, meaning)`` for a login answer that is not ``ok``; *label*
+    is the only form of the answer that may reach a message, ``.body`` or
+    a ``repr`` (review 2026-12-14 W1, and the template review after it).
+
+    The label is the recognised token itself (``?``, a keyword such as
+    ``role``, or an HTML page marker's name), or, for anything unmatched,
+    its kind and size only: ``an HTML page (N bytes)`` or ``an unrecognised
+    answer (N bytes)``. No unmatched answer text ever leaves this function,
+    so a server or proxy that echoes the form (literally, URL-encoded, or
+    cut mid-value) cannot leak the password through a message; the
+    guarantee does not rest on redaction. *meaning* is the page JS's
+    meaning for a recognised answer, else "".
+    """
+    raw = (text or "").strip()
+    if raw == "?":
+        return "?", ""
+    # Matched by content, as the page JS does (review N2).
+    for marker, meaning in _PAGE_MARKERS.items():
+        if marker in raw:
+            return marker.strip("<!-> "), meaning
+    if raw.startswith("<"):
+        return f"an HTML page ({_size(raw)} bytes)", ""
+    for key, meaning in _BODY_MEANINGS.items():
+        if key in raw:
+            return key, meaning
+    return f"an unrecognised answer ({_size(raw)} bytes)", ""
+
+
+def safe_answer(text: Optional[str], password: Optional[str] = None) -> str:
+    """The label of a login answer (:func:`classify_answer`); never its
+    text. *password* is accepted for callers of the earlier signature and
+    is not needed: no answer text is returned to redact."""
+    return classify_answer(text)[0]
 
 
 def _refusal_message(host: str, user: str, source: Optional[str], local: bool,
-                     raw: str, safe: str) -> str:
+                     raw: str) -> str:
     where = f"UI login on {host} as {user!r}"
     src = SUITE_LOCAL_SOURCE if local else source
-    if raw == "?":
+    label, meaning = classify_answer(raw)
+    if label == "?":
         if local:
             return (f"{where} refused: credentials refused for source {src!r} (the "
                     f"local account). Check the profile's USER and PASSWORD.")
         return (f"{where} refused: credentials or user form refused for source "
                 f"{src!r} (the server gives one answer for both). A NETBIOS "
                 f"DOMAIN\\user name is refused; user@domain (UPN) works.")
-    # Matched by content, as the page JS does (review N2). Only keys are
-    # named, never the answer's text.
-    for marker, meaning in _PAGE_MARKERS.items():
-        if marker in raw:
-            return f"{where} (source {src!r}) not completed: {meaning}."
-    if not raw.startswith("<"):
-        for key, meaning in _BODY_MEANINGS.items():
-            if key in raw:
-                return f"{where} (source {src!r}) refused: {meaning} (answer {key!r})."
-    shown = safe if safe.startswith("an HTML page") else repr(safe)
-    return f"{where} (source {src!r}) failed: unexpected answer {shown}."
+    if meaning and label in {m.strip("<!-> ") for m in _PAGE_MARKERS}:
+        return f"{where} (source {src!r}) not completed: {meaning}."
+    if meaning:
+        return f"{where} (source {src!r}) refused: {meaning} (answer {label!r})."
+    return f"{where} (source {src!r}) failed: unexpected answer, {label}."
 
 
 class UILoginResult(NamedTuple):
@@ -351,11 +377,10 @@ def login(session, host: str, user: str, password: str,
                 f"of it.", posted=True, status=status)
         raw = (r.text or "").strip()
         if raw != "ok":
-            safe = safe_answer(raw, password)
             raise UILoginError(
                 _refusal_message(host, user, entry.get("name") if entry else None,
-                                 local, raw, safe),
-                posted=True, status=status, body=safe)
+                                 local, raw),
+                posted=True, status=status, body=classify_answer(raw)[0])
 
         # Step 3: OPS_SESSION from the 302, never following it (the redirect
         # target clears the cookie). A GET with no body: cookies only.

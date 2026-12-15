@@ -329,7 +329,7 @@ def test_an_echoed_answer_never_carries_the_password(monkeypatch, answer):
     if answer.startswith("<"):
         assert "an HTML page (" in str(ei.value) and "you sent" not in str(ei.value)
     else:
-        assert "<redacted>" in ei.value.body
+        assert ei.value.body.startswith("an unrecognised answer (")
     # And through the dashboards client, whose callers print .body.
     from vcfcf_dashboards import ui_client
     monkeypatch.setattr(ui_client, "new_session", lambda v: http)
@@ -652,3 +652,82 @@ def test_dashboards_session_user_uses_the_login_result(monkeypatch):
     monkeypatch.setattr(dcli, "get_current_user", lambda c: {"username": "admin"})
     assert dcli._session_user("devel", "devel", "Local") == "admin"
     assert built == ["Local"]
+
+
+
+# ---------------------------------------------------------------------------
+# Template review follow-up: no unmatched answer text reaches any output, so
+# an encoded or partial echo of the form cannot leak the password
+# ---------------------------------------------------------------------------
+
+from urllib.parse import quote, quote_plus  # noqa: E402
+
+PW_SPECIAL = "S3c$t!pw@1 x&y=z"
+_ECHOES = {
+    "literal": lambda form: f"bad request: password={form['password']}",
+    "quote_plus": lambda form: f"bad request: password={quote_plus(form['password'])}",
+    "quote": lambda form: f"bad request: password={quote(form['password'], safe='')}",
+    # The urlencoded form body cut mid-value, as a proxy error might echo it.
+    "partial": lambda form: ("error near: userName=u&password="
+                             + quote_plus(form["password"])[:9]),
+    "html": lambda form: f"<html><pre>password={quote_plus(form['password'])}</pre></html>",
+}
+
+
+def _forms_of(pw):
+    return {pw, quote_plus(pw), quote(pw, safe=""), quote_plus(pw)[:9], pw[:9]}
+
+
+def _assert_clean(text, pw=PW_SPECIAL):
+    for leaked in _forms_of(pw):
+        assert leaked not in (text or ""), leaked
+
+
+@pytest.mark.parametrize("kind", sorted(_ECHOES))
+def test_echoed_password_in_any_form_never_leaks(kind, monkeypatch, capsys):
+    http = _http(post_answer=lambda form: FakeResp(200, _ECHOES[kind](form)))
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW_SPECIAL, "ad")
+    for t in (str(ei.value), ei.value.body, repr(ei.value), repr(ei.value.args)):
+        _assert_clean(t)
+    want = "an HTML page (" if kind == "html" else "an unrecognised answer ("
+    assert ei.value.body.startswith(want) and want in str(ei.value)
+    # Through the dashboards client.
+    from vcfcf_dashboards import ui_client
+    monkeypatch.setattr(ui_client, "new_session", lambda v: http)
+    with pytest.raises(ui_client.UIClientError) as e2:
+        ui_client.VCFOpsUIClient(H902, UPN, PW_SPECIAL, auth_source="ad").login()
+    for t in (str(e2.value), e2.value.body, repr(e2.value)):
+        _assert_clean(t)
+    # Through the installer's wrapper, which prints and exits.
+    from vcfcf_common import client as common_client
+    from vcfcf_managementpacks import installer
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    with pytest.raises(RuntimeError) as e3:
+        installer._UISession(H902, UPN, PW_SPECIAL, auth_source="ad").login()
+    _assert_clean(str(e3.value))
+    with pytest.raises(SystemExit):
+        installer._abort(str(e3.value))
+    out = capsys.readouterr()
+    _assert_clean(out.out + out.err)
+
+
+@pytest.mark.parametrize("kind", sorted(_ECHOES))
+def test_extractor_login_failure_never_leaks(kind, monkeypatch, capsys):
+    from vcfcf_common import client as common_client
+    from vcfcf_extractor import extractor
+    http = _http(post_answer=lambda form: FakeResp(200, _ECHOES[kind](form)))
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    assert extractor.list_dashboards(host=H902, user=UPN, password=PW_SPECIAL,
+                                     verify_ssl=True, auth_source="ad") == 1
+    out = capsys.readouterr()
+    _assert_clean(out.out + out.err)
+
+
+def test_a_keyword_answer_names_only_the_keyword():
+    http = _http(post_answer=lambda form: FakeResp(
+        200, f"role password={quote_plus(form['password'])}"))
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW_SPECIAL, "ad")
+    assert ei.value.body == "role" and "(answer 'role')" in str(ei.value)
+    _assert_clean(str(ei.value))

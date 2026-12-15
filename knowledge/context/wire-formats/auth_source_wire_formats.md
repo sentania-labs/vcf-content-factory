@@ -541,9 +541,14 @@ the distribution installers (`src/vcfcf_packaging/templates/install.py`,
 2. **Never follow a redirect on `getAuthSources`.** Ids are per instance; only
    the target host's own HTTP 200 JSON list counts. Anything else stops the
    login before a credential is posted.
-3. **Never echo an answer that could contain the form.** Redact the password
-   from any answer text before it reaches a message or exception attribute,
-   and report an HTML answer only as "an HTML page (N bytes)".
+3. **Never print unmatched answer text.** A login answer that is not `?`, a
+   recognised keyword (rule 4) or a page marker is reported by kind and
+   size only: "an HTML page (N bytes)" or "an unrecognised answer (N
+   bytes)", in every message, exception attribute and `repr`. Redaction is
+   not enough: an answer can echo the form URL-encoded (`quote_plus`,
+   `quote`) or cut mid-value, and redacting the literal password misses
+   all of those (reproduced on the template copy). A recognised answer is
+   named by its token only, never with the text around it.
 4. **Match answers by content, as the page JS does**: the HTML markers
    `<!-- SessionResolve_Page -->` and `<!-- Index_Page -->`, then the keyword
    answers (`role`, `locked`, `forceLogin`, `concurrentSessionDetected`,
