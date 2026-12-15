@@ -37,7 +37,9 @@ parsed, not that it took effect. After any delete through the UI session:
 - delete by id: a name can match several copies;
 - compare the listed owner with the session user (`/api/auth/currentuser`)
   before the call, and name the difference as the cause when an id
-  survives (measured on 8.18.7, 9.0.2 and 9.1.1);
+  survives (measured on 8.18.7 and 9.0.2 in
+  `knowledge/context/investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md`,
+  on 9.1.1 in `dashboard_delete_non_owner_2026-11-18.md` beside it);
 - know the re-list's blind spot: when two owners hold one id, each account
   lists only the other's copy, so deleting your own copy looks like
   nothing happened. That errs safe (never "deleted" for a survivor); a
