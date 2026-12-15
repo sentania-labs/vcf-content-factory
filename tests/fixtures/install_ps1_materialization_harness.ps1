@@ -66,7 +66,15 @@ $want = @(
     "ConvertFrom-ReleaseName", "ConvertTo-VersionTuple", "Compare-VersionTuple",
     "Format-VersionTuple", "Get-ImportCheck",
     # issue #369: the report feature preflight Invoke-Install runs
-    "Invoke-ReportFeaturePreflight", "Test-ReportsHaveFeatures")
+    "Invoke-ReportFeaturePreflight", "Test-ReportsHaveFeatures",
+    # 2026-12-14: OK only from the result's own count; the license preflight
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount",
+    # 2026-12-14 review: one shape table, judged against the count sent
+    "Get-EntryCounts", "Get-StateKey", "Test-ShapeCounter", "Get-StrictImportShape", "Get-TailText",
+    "Get-StrictCounts", "Get-StrictImportVerdict", "Get-CtxLicenseHint", "Add-ImportVerdict",
+    "Get-ViewsNotImportedMessage", "Get-LostImportReason", "Get-AttentionHeading", "Get-AttentionDoneLine",
+    "Invoke-LicensePreflight", "Get-RawMember", "Test-JsonObject",
+    "Test-ExpiredLicense", "Format-EpochMs", "Get-LicenseRefusalMessage")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -89,7 +97,8 @@ foreach ($a in $assignments) {
     $left = $a.Left.Extent.Text
     if ($left -like '$script:Mat*' -or $left -like '$script:Advisory*' -or
         $left -like '$script:Shortfall*' -or $left -like '$script:WidgetType*' -or
-        $left -eq '$script:ImportLossSentence' -or $left -eq '$script:VersionUnreadableNote') {
+        $left -eq '$script:ImportLossSentence' -or $left -eq '$script:VersionUnreadableNote' -or
+        $left -eq '$script:UnconfirmedPrefix' -or $left -like '$script:License*') {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }
@@ -358,6 +367,7 @@ switch ($scenario.mode) {
         $script:OpsHost = "ops.example.test"; $script:User = "admin"; $script:AuthSource = "local"
         $SkipMaterializationCheck = [switch][bool]$scenario.skip
         $MaterializationWait = [Nullable[int]]0
+        $IgnoreExpiredLicense = [switch]$false
         function Authenticate { }
         function Get-MarkerFilename { return "1L.v1" }
         function Get-OwnerId { return "u1" }

@@ -278,6 +278,35 @@ PowerShell cannot pass by skipping. Harnesses write results to a file and
 pin `[Console]::OutputEncoding` to UTF-8, because 5.1 writes the OEM code
 page to a redirected stdout.
 
+### A `[string]` parameter is never `$null` (2026-12-14)
+`param([string]$Body = $null)` gives `$Body -eq ""`, not `$null`, so
+`if ($null -ne $Body)` is always true. In `install.ps1:Invoke-UiHttp` that
+attached an empty `ByteArrayContent` to every GET. .NET (pwsh 7) sends it as
+`Content-Length: 0` with a form `Content-Type`; .NET Framework (5.1) refuses
+the request with "Cannot send a content-body with this verb-type", which broke
+every /ui/ login on 5.1. Test for a passed argument with
+`$PSBoundParameters.ContainsKey("Body")`. Under load the empty GET body also
+made pwsh 7 on Linux fail mid-loop with "The response ended prematurely"
+(measured locally, 5 of 24 parallel runs; gone with the fix), which is what
+CI's short seed-redirect count was.
+
+`tests/test_install_ui_login_auth_source.py::test_install_ps1_http_seam_follows_no_redirect`
+asserts every GET goes out with no body headers and the form with no
+`Expect` (.NET Framework adds `Expect: 100-continue` to a POST by default;
+`HttpClient.DefaultRequestHeaders.ExpectContinue = $false` turns it off).
+
+### pwsh 7 re-formats a refused request's JSON body (2026-12-14)
+Measured under pwsh 7.5.1: after `Invoke-RestMethod` throws on a 401 whose
+body is the one-line `{"message":"x","httpStatusCode":401}`,
+`$_.ErrorDetails.Message` is that JSON re-indented over four lines, and
+`$_.Exception.Response.Content` is already disposed. To print the body as
+sent, use `Invoke-WebRequest -SkipHttpErrorCheck` (6+ only, version-guarded)
+and read `.StatusCode` and `.Content`; on 5.1 the cmdlet throws and
+`ErrorDetails.Message` is expected to carry the body unchanged (not measured
+on a 5.1 host; the parity test
+`test_install_ps1_token_failure_matches_install_py` proves it in CI's 5.1
+job) (`install.ps1:Authenticate`).
+
 ### Typed collection parameters
 Typed params reject unwrapped scalars. Accept `[object[]]` or wrap at
 call site.

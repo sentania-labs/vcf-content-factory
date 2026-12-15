@@ -602,8 +602,8 @@ def test_plan_two_copy_dashboard_lists_every_copy_and_its_blockers():
     assert rs.state == "two-copy"
     assert [c[0] for c in rs.copies] == ["R1", "N2", "N3"]
     assert rs.blockers == [("R1", "admin", "listed owner 'admin' differs from session "
-                            "user 'svc-factory'; on 9.1.1 only the owner's delete deletes "
-                            "(8.18.7 and 9.0.2 not measured)")]
+                            "user 'svc-factory'; only the owner's delete deletes "
+                            "(measured on 8.18.7, 9.0.2 and 9.1.1)")]
     assert "2 new-named copies" in plan.actions[1].reason
     # Locked but owned by the session user: not a blocker by itself.
     live = [_live("r1", OLD + "D", owner=me, locked=True), _live("N2", NEW + "D", owner=me)]

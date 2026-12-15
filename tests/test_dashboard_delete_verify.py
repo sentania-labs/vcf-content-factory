@@ -169,8 +169,8 @@ def test_blockers_name_the_owner_only():
     # Owner matches, locked: not a blocker by itself.
     assert dashboard_delete_blockers(_mine(U1, "a", locked=True, edit=False), ME) == []
     assert dashboard_delete_blockers(_theirs(U1, "a"), ME) == [
-        "listed owner 'admin' differs from session user 'svc-factory'; on 9.1.1 only "
-        "the owner's delete deletes (8.18.7 and 9.0.2 not measured)"]
+        "listed owner 'admin' differs from session user 'svc-factory'; only "
+        "the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1)"]
     # Session user unknown: nothing compared, nothing claimed.
     assert dashboard_delete_blockers(_theirs(U1, "a"), None) == []
 
@@ -201,7 +201,7 @@ def test_a_200_that_deleted_nothing_exits_non_zero(run_cli, capsys):
     assert "WARNING: 2 target(s) list an owner other than the session user" in cap.err
     assert "NOT DELETED (still listed after the delete, which answered 200): 2" in cap.err
     assert ("likely cause: listed owner 'admin' differs from session user 'svc-factory'; "
-            "on 9.1.1 only the owner's delete deletes (8.18.7 and 9.0.2 not measured). "
+            "only the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1). "
             "Run the delete on a profile that signs in as 'admin'") in cap.err
     assert "a copy under the same id owned by another account also produces this" in cap.err
     assert "A DASHBOARDS content export, or a listing as the owner, settles it" in cap.err

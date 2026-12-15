@@ -51,7 +51,12 @@ def _stub_network(monkeypatch, imported):
     monkeypatch.setattr(rep_handler, "discover_marker_filename", lambda s: "1L.v1")
     monkeypatch.setattr(rep_handler, "build_import_zip",
                         lambda reports, **k: imported.extend(r.name for r in reports) or b"zip")
-    monkeypatch.setattr(rep_handler, "import_reports_zip", lambda s, b: {"state": "FINISHED"})
+    # The measured healthy shape (9.0.2): a result with no REPORT_DEFINITIONS
+    # summary does not confirm the import and now warns instead of ok.
+    monkeypatch.setattr(rep_handler, "import_reports_zip", lambda s, b: {
+        "state": "FINISHED", "operationSummaries": [
+            {"contentType": "REPORT_DEFINITIONS", "total": 1, "imported": 1, "skipped": 0,
+             "failed": 0, "state": "FINISHED"}]})
 
 
 def test_third_party_report_syncs_with_bundle_context(tmp_path, monkeypatch, capsys):
