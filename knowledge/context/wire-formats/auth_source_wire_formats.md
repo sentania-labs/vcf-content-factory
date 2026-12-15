@@ -562,6 +562,22 @@ the distribution installers (`src/vcfcf_packaging/templates/install.py`,
    used by `vcfcf_managementpacks install`/`uninstall` and `vcfcf_extractor`.)
 8. The `index.action` step after `ok` is a `GET` with no body that does not
    follow its 302; it sends only the session cookies.
+9. **Downstream Suite API sessions use what the login authenticated as,
+   never the profile string** (Codex P2 on PR #390). The login reports
+   the source it used: `Local` when the name was a local spelling *or the
+   lookup resolved it to the `localItem` entry* (a localized display name
+   such as `Lokale Benutzer` is only recognisable through the lookup), else
+   the source's `name` as the instance spells it (`AD` in the profile hands
+   on `ad`). The account watch, the post-install checks and any session-user
+   read build their Suite API client from that. A Suite API client built
+   before or without a `/ui/` login (the extractor's) resolves the name with
+   the same anonymous `getAuthSources` lookup, posting nothing. The Suite
+   API matched the source name case-insensitively on all three versions
+   (`AD` minted a token, Discovery above), so passing the instance's
+   spelling changes nothing that was measured; it keeps the UI and Suite
+   sides naming one source. For the local entry it matters: the Suite API
+   was measured only with `Local`, never with a local display name, so the
+   login's `Local` is the one value known to work.
 
 ### Attempts and cleanup
 

@@ -1428,3 +1428,59 @@ def test_help_states_the_auth_source_rule(capsys, cmd):
     assert "--auth-source NAME" in out
     assert "logs in against the profile's AUTH_SOURCE unless --auth-source is given" in out
     assert "a --host different from the profile's host uses Local" in out
+
+
+# ---------------------------------------------------------------------------
+# Codex P2 on PR #390: the watch and the post-install checks use the source
+# the /ui/ login authenticated as, not the profile string
+# ---------------------------------------------------------------------------
+
+_SOURCES_LOCALIZED = [
+    {"id": "localItem", "name": "Lokale Benutzer", "type": None},
+    {"id": "4d4d7264-0000-4000-8000-0000000000de", "name": "ad",
+     "type": "ACTIVE_DIRECTORY"},
+]
+
+
+@pytest.mark.parametrize("profile_source, user, want", [
+    # A localized local display name: legacy local form, watch "Local".
+    ("Lokale Benutzer", "admin", "Local"),
+    # A case-insensitive directory match: the instance's spelling.
+    ("AD", "svc-ops@int.example.net", "ad"),
+])
+def test_watch_and_post_install_use_the_login_result(monkeypatch, tmp_path, capsys,
+                                                     profile_source, user, want):
+    from ui_login_fakes import FakeUIHttp
+    from vcfcf_common import client as common_client
+    from vcfcf_managementpacks import post_install, post_install_content
+    pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_USER", user)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", _SECRET_318)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", profile_source)
+    http = FakeUIHttp({_HOST_91: _SOURCES_LOCALIZED})
+    session_cls, _ = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(common_client, "VCFOpsClient", _Client)
+    seen = {}
+    monkeypatch.setattr(post_install, "report_pak_dashboards",
+                        lambda p, **kw: seen.setdefault("dash", kw["auth_source"]) and 0)
+    monkeypatch.setattr(post_install_content, "report_pak_content",
+                        lambda p, **kw: seen.setdefault("content", kw["auth_source"]) and 0)
+    installer.install_pak(str(pak), profile="devel_9_1")
+    (form,) = [c[3] for c in http.logins()]
+    if want == "Local":
+        assert form["authSourceId"] == "localItem"
+        assert form["authSourceName"] == "Local Account"
+    else:
+        assert form["authSourceId"] == _SOURCES_LOCALIZED[1]["id"]
+    # The watch, before and after the install, and both post-install checks.
+    assert built == [want, want]
+    assert seen == {"dash": want, "content": want}
+    assert _SECRET_318 not in capsys.readouterr().err

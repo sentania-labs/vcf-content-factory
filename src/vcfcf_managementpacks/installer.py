@@ -323,10 +323,10 @@ class ProfileAuth(NamedTuple):
 # the target (vcfcf_common.ui_login), and the account watch and the
 # post-install checks pass the same name to the Suite API, so the watch runs
 # exactly when the login it follows succeeded. A Local profile is unchanged.
-def _watch_note(auth: ProfileAuth) -> str:
-    """Added to the account watch's failure lines for a non-Local profile:
-    the source the Suite API session used. Empty for Local."""
-    return "" if auth.is_local else f" (Suite API auth source {auth.suite_source!r})"
+def _watch_note(suite_source: str) -> str:
+    """Added to the account watch's failure lines when the Suite API session
+    is not Local: the source it used. Empty for Local."""
+    return "" if suite_source == "Local" else f" (Suite API auth source {suite_source!r})"
 
 
 def _source_label(auth: ProfileAuth) -> str:
@@ -475,6 +475,9 @@ class _UISession:
         self._auth_source = auth_source
         self._session: Optional[requests.Session] = None
         self._csrf: Optional[str] = None
+        #: The Suite API source the login authenticated as ("Local", or the
+        #: source's name as the instance spells it); None before login().
+        self.suite_source: Optional[str] = None
 
     def login(self) -> None:
         """Three-step /ui/ login: JSESSIONID seed → credentials → OPS_SESSION CSRF.
@@ -493,7 +496,7 @@ class _UISession:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         from vcfcf_common.client import new_session
-        from vcfcf_common.ui_login import ui_login
+        from vcfcf_common.ui_login import login as ui_login
 
         # new_session: an explicit verify_ssl=False must beat REQUESTS_CA_BUNDLE (#174).
         s = new_session(self._verify_ssl)
@@ -501,8 +504,8 @@ class _UISession:
         # to its id on this host before any credential is posted. Its
         # UILoginError is a RuntimeError, the type every caller handles.
         try:
-            csrf = ui_login(s, self._host, self._user, self._password,
-                            self._auth_source)
+            result = ui_login(s, self._host, self._user, self._password,
+                              self._auth_source)
         except requests.exceptions.ConnectionError as e:
             # Only the seed GET or the source lookup raise here (ui_login
             # reports a failure from the POST on itself): nothing was sent.
@@ -512,7 +515,8 @@ class _UISession:
             ) from e
 
         self._session = s
-        self._csrf = csrf
+        self._csrf = result.csrf_token
+        self.suite_source = result.suite_source
 
     def logout(self) -> None:
         """Clean logout from /ui/ session."""
@@ -1255,10 +1259,9 @@ def install_pak(
     # checks all use the profile's auth source; a non-Local one is named on
     # the login line and on the watch's failure lines. A Local profile prints
     # nothing new.
-    watch_note = _watch_note(auth)
-    if suite_factory is default_suite_factory:
-        suite_factory = functools.partial(default_suite_factory,
-                                          auth_source=auth.suite_source)
+    # The Suite API source is the one the /ui/ login authenticated as
+    # (Codex P2 on PR #390): set after the login below.
+    default_suite = suite_factory is default_suite_factory
     # CLI --skip-ssl-verify forces skip; profile VERIFY_SSL=false also forces skip.
     # An explicit CLI flag takes precedence but the profile fills in when no flag
     # was passed.  Default (no flag, no profile setting) is to verify SSL.
@@ -1292,6 +1295,15 @@ def install_pak(
         ui.login()
     except RuntimeError as e:
         _abort(str(e))
+    # Every Suite API session and post-install check from here on uses the
+    # source the login authenticated as: "Local" when the name resolved to
+    # the local entry (a localized display name included), else the
+    # instance's spelling of the source (Codex P2 on PR #390).
+    suite_source = getattr(ui, "suite_source", None) or auth.suite_source
+    watch_note = _watch_note(suite_source)
+    if default_suite:
+        suite_factory = functools.partial(default_suite_factory,
+                                          auth_source=suite_source)
 
     try:
         # Unsigned-pak preflight (issue #216): stop before uploading when the
@@ -1486,7 +1498,7 @@ def install_pak(
         dashboards_rc = report_pak_dashboards(
             p, host=host, user=user, password=password,
             verify_ssl=effective_verify_ssl, wait_s=materialization_wait,
-            summary_rebind=summary_rebind, auth_source=auth.source,
+            summary_rebind=summary_rebind, auth_source=suite_source,
         )
     content_rc = 0
     if content_check:
@@ -1497,7 +1509,7 @@ def install_pak(
 
         content_rc = report_pak_content(
             p, host=host, user=user, password=password,
-            verify_ssl=effective_verify_ssl, auth_source=auth.source,
+            verify_ssl=effective_verify_ssl, auth_source=suite_source,
         )
     return content_rc or dashboards_rc or accounts_rc
 

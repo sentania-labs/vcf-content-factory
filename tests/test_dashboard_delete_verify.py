@@ -93,7 +93,7 @@ def run_cli(monkeypatch):
     def _run(fake, targets, dry_run=False, all_copies=False, session_user=ME):
         monkeypatch.setattr(cli.VCFOpsUIClient, "from_env",
                             classmethod(lambda cls, **kw: fake))
-        monkeypatch.setattr(cli, "_session_user", lambda p, d: session_user)
+        monkeypatch.setattr(cli, "_session_user", lambda p, d, s=None: session_user)
         args = SimpleNamespace(targets=targets, dry_run=dry_run, all_copies=all_copies,
                                profile=None, _profile_default="devel")
         return cli.cmd_delete_dashboard(args)

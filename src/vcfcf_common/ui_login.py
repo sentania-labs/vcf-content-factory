@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 #: The UI form's id for the local-account entry (every version).
 LOCAL_SOURCE_ID = "localItem"
@@ -264,9 +264,62 @@ def _refusal_message(host: str, user: str, source: Optional[str], local: bool,
     return f"{where} (source {src!r}) failed: unexpected answer {shown}."
 
 
+class UILoginResult(NamedTuple):
+    """What a successful :func:`login` authenticated as.
+
+    ``suite_source``: the Suite API ``authSource`` every client built after
+    this login must use (Codex P2 on PR #390): ``Local`` when the name was
+    a local spelling or resolved to the ``localItem`` entry (a localized
+    display name included), else the source's name as the instance spells
+    it. ``local``: the login was the local account. Carries no credential
+    (``csrf_token`` is a session token; never print it)."""
+    csrf_token: str
+    suite_source: str
+    local: bool
+
+
+def _resolve_entry(session, host: str,
+                   auth_source: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The source entry to log in with on *host*, or None for the local
+    account (a local spelling, or a name the lookup resolves to
+    ``localItem``). Raises :class:`UILoginError` (nothing posted)."""
+    if is_local_source(auth_source):
+        return None
+    entry = resolve_auth_source(get_auth_sources(session, host), str(auth_source), host)
+    if str(entry.get("id")) == LOCAL_SOURCE_ID:
+        # A name that resolves to the local entry (a localized display
+        # name, say) is the local account: post the legacy form (N1) and
+        # hand the Suite API "Local" (Codex P2).
+        return None
+    return entry
+
+
+def _suite_source_for(entry: Optional[Dict[str, Any]]) -> str:
+    return SUITE_LOCAL_SOURCE if entry is None else str(entry.get("name") or "")
+
+
+def lookup_suite_source(session, host: str, auth_source: Optional[str]) -> str:
+    """The Suite API ``authSource`` for *auth_source* on *host*, for a Suite
+    API client built without (or before) a ``/ui/`` login: ``Local`` for a
+    local spelling (no request), else the anonymous ``getAuthSources``
+    lookup's answer, the same resolution :func:`login` uses. Posts nothing.
+    Raises :class:`UILoginError` (``posted=False``) as the login would."""
+    if is_local_source(auth_source):
+        return SUITE_LOCAL_SOURCE
+    session.get(f"https://{host}/ui/login.action", params={"vcf": "1"})
+    return _suite_source_for(_resolve_entry(session, host, auth_source))
+
+
 def ui_login(session, host: str, user: str, password: str,
              auth_source: Optional[str] = SUITE_LOCAL_SOURCE) -> str:
-    """Log *session* in to ``https://<host>/ui/`` and return the CSRF token.
+    """:func:`login`, returning only the CSRF token."""
+    return login(session, host, user, password, auth_source).csrf_token
+
+
+def login(session, host: str, user: str, password: str,
+          auth_source: Optional[str] = SUITE_LOCAL_SOURCE) -> UILoginResult:
+    """Log *session* in to ``https://<host>/ui/``; return the CSRF token and
+    the source that authenticated (:class:`UILoginResult`).
 
     *auth_source* is the profile's source name (``Local``/unset for the
     local account, or a directory source name such as ``ad``). A non-local
@@ -278,18 +331,11 @@ def ui_login(session, host: str, user: str, password: str,
     """
     import requests
 
-    local = is_local_source(auth_source)
     # Step 1: seed JSESSIONID (and, for a directory source, resolve its id
     # in the same session before any credential is posted).
     session.get(f"https://{host}/ui/login.action", params={"vcf": "1"})
-    entry = None
-    if not local:
-        entry = resolve_auth_source(get_auth_sources(session, host),
-                                    str(auth_source), host)
-        if str(entry.get("id")) == LOCAL_SOURCE_ID:
-            # A name that resolves to the local entry (a localized display
-            # name, say) is the local account: post the legacy form (N1).
-            entry, local = None, True
+    entry = _resolve_entry(session, host, auth_source)
+    local = entry is None
 
     try:
         # Step 2: the form. Never follow a redirect: a 307/308 would re-send
@@ -338,4 +384,4 @@ def ui_login(session, host: str, user: str, password: str,
             f"csrfToken not found in the OPS_SESSION payload from {host}; keys "
             f"present: {sorted(ops_data) if isinstance(ops_data, dict) else []}",
             posted=True)
-    return csrf
+    return UILoginResult(csrf, _suite_source_for(entry), local)

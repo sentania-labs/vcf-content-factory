@@ -659,16 +659,21 @@ def report_pak_dashboards(
             # the client resolves it on this host at login (issue #318).
             return VCFOpsUIClient(host=h, username=u, password=pw,
                                   auth_source=auth_source, verify_ssl=v)
+    # The UI client this check logs in with; the default Suite API factory
+    # reads the source that login authenticated as (Codex P2 on PR #390).
+    logged_in: dict = {}
     if suite_factory is None:
         from vcfcf_common.client import VCFOpsClient
         from vcfcf_common.ui_login import suite_auth_source
 
         def suite_factory(h, u, pw, v):
-            # The same source by name ("Local" for any local spelling), as
-            # the account watch (issue #318).
+            # Built only after ui.login(): the source it authenticated as
+            # ("Local" when the name resolved to the local entry, else the
+            # instance's spelling); the name itself only as a fallback.
+            source = (getattr(logged_in.get("ui"), "suite_source", None)
+                      or suite_auth_source(auth_source))
             return VCFOpsClient(host=h, username=u, password=pw,
-                                auth_source=suite_auth_source(auth_source),
-                                verify_ssl=v)
+                                auth_source=source, verify_ssl=v)
 
     def _adapter_kinds() -> Optional[set]:
         try:
@@ -700,6 +705,7 @@ def report_pak_dashboards(
     try:
         try:
             ui.login()
+            logged_in["ui"] = ui
             statuses, unknown = check_pak_dashboards(
                 ui, dashboards, wait_s=wait, adapter_kinds=_adapter_kinds,
                 on_wait=_on_wait, sleep=sleep, poll_s=poll,

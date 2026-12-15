@@ -218,6 +218,11 @@ class VCFOpsUIClient:
         self._username = username
         self._password = password
         self._auth_source = auth_source
+        #: The Suite API source the last login() authenticated as ("Local",
+        #: or the source's name as the instance spells it); None before it.
+        #: A Suite API client built after the login uses this, never the
+        #: profile string (Codex P2 on PR #390).
+        self.suite_source: str | None = None
         self._verify_ssl = verify_ssl
         self._session: requests.Session | None = None
         self._csrf_token: str | None = None
@@ -277,15 +282,18 @@ class VCFOpsUIClient:
         response from step 3 but CLEARED if the redirect is followed, so we
         must capture it without following the redirect.
         """
-        from vcfcf_common.ui_login import UILoginError, ui_login
+        from vcfcf_common.ui_login import UILoginError
+        from vcfcf_common.ui_login import login as ui_login
 
         # new_session: an explicit verify_ssl=False must beat REQUESTS_CA_BUNDLE (#174).
         s = new_session(self._verify_ssl)
         try:
-            csrf_token = ui_login(s, self._host, self._username, self._password,
-                                  self._auth_source)
+            result = ui_login(s, self._host, self._username, self._password,
+                              self._auth_source)
         except UILoginError as exc:
             raise UIClientError(str(exc), status=exc.status, body=exc.body) from None
+        csrf_token = result.csrf_token
+        self.suite_source = result.suite_source
 
         self._session = s
         self._csrf_token = csrf_token

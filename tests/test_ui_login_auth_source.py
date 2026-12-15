@@ -504,3 +504,151 @@ def test_extractor_list_dashboards_passes_the_source(monkeypatch):
     assert extractor.list_dashboards(host=H902, user=UPN, password=PW, verify_ssl=True,
                                      auth_source="ad") == 1
     assert seen == ["ad"]
+
+
+# ---------------------------------------------------------------------------
+# Codex P2 on PR #390: every Suite API client built after the login uses the
+# source the login authenticated as, not the profile string
+# ---------------------------------------------------------------------------
+
+from vcfcf_common.ui_login import login, lookup_suite_source  # noqa: E402
+
+#: A localized local entry (the name is outside LOCAL_SPELLINGS, so only the
+#: lookup knows it is the local account).
+SOURCES_LOCALIZED = [
+    {"id": "localItem", "name": "Lokale Benutzer", "type": None},
+    {"id": "4d4d7264-0000-4000-8000-0000000000de", "name": "ad",
+     "type": "ACTIVE_DIRECTORY"},
+]
+
+
+@pytest.mark.parametrize("source, sources, want_local, want_suite", [
+    ("Lokale Benutzer", SOURCES_LOCALIZED, True, "Local"),
+    ("lokale benutzer", SOURCES_LOCALIZED, True, "Local"),
+    ("Local Users", SOURCES_8_18, True, "Local"),
+    ("AD", SOURCES_9_0, False, "ad"),
+    ("ad", SOURCES_9_0, False, "ad"),
+])
+def test_login_result_names_the_source_that_authenticated(source, sources, want_local,
+                                                          want_suite):
+    http = FakeUIHttp({H902: sources})
+    result = login(http, H902, "admin" if want_local else UPN, PW, source)
+    assert (result.local, result.suite_source) == (want_local, want_suite)
+    assert result.csrf_token == DUMMY_CSRF
+    # The lookup-only form (a Suite API client built without a login) agrees
+    # and posts nothing.
+    http2 = FakeUIHttp({H902: sources})
+    assert lookup_suite_source(http2, H902, source) == want_suite
+    assert http2.posts() == []
+
+
+def test_dashboard_ui_client_exposes_the_authenticated_source(monkeypatch):
+    from vcfcf_dashboards import ui_client
+    http = FakeUIHttp({H902: SOURCES_LOCALIZED})
+    monkeypatch.setattr(ui_client, "new_session", lambda v: http)
+    c = ui_client.VCFOpsUIClient(H902, "admin", PW, auth_source="Lokale Benutzer")
+    assert c.suite_source is None
+    c.login()
+    assert c.suite_source == "Local"
+    assert http.logins()[0][3] == _LEGACY_LOCAL_FORM
+
+
+def _record_suite_clients(monkeypatch):
+    from vcfcf_common import client as common_client
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(common_client, "VCFOpsClient", _Client)
+    return built
+
+
+@pytest.mark.parametrize("profile_source, sources, want", [
+    ("Lokale Benutzer", SOURCES_LOCALIZED, "Local"),
+    ("AD", SOURCES_9_0, "ad"),
+])
+def test_post_install_dashboards_suite_uses_the_login_result(monkeypatch, profile_source,
+                                                             sources, want):
+    from vcfcf_dashboards import ui_client
+    from vcfcf_managementpacks import post_install
+    http = FakeUIHttp({H902: sources}, local_users=("admin", UPN))
+    monkeypatch.setattr(ui_client, "new_session", lambda v: http)
+    built = _record_suite_clients(monkeypatch)
+    monkeypatch.setattr(post_install, "read_pak_dashboards",
+                        lambda p, warn=None: [__import__("types").SimpleNamespace(id="d1", name="D1")])
+    monkeypatch.setattr(post_install, "read_pak_bindings", lambda p, d, warn=None: [])
+
+    def check(ui, dashboards, *, adapter_kinds, **kw):
+        adapter_kinds()
+        return [], []
+
+    monkeypatch.setattr(post_install, "check_pak_dashboards", check)
+    post_install.report_pak_dashboards("x.pak", host=H902, user=UPN, password=PW,
+                                       verify_ssl=True, auth_source=profile_source)
+    assert built == [want]
+
+
+@pytest.mark.parametrize("profile_source, sources, want", [
+    ("Lokale Benutzer", SOURCES_LOCALIZED, "Local"),
+    ("AD", SOURCES_9_0, "ad"),
+])
+def test_post_install_content_suite_uses_the_login_result(monkeypatch, profile_source,
+                                                          sources, want):
+    import types
+    from vcfcf_dashboards import ui_client
+    from vcfcf_managementpacks import post_install_content as pic
+    http = FakeUIHttp({H902: sources}, local_users=("admin", UPN))
+    monkeypatch.setattr(ui_client, "new_session", lambda v: http)
+    built = _record_suite_clients(monkeypatch)
+    inv = types.SimpleNamespace(views=["v"], reports=[], symptoms=[], alerts=[])
+    monkeypatch.setattr(pic._pak_content, "read_pak_content_inventory", lambda p: inv)
+    monkeypatch.setattr(pic, "check_installed_content", lambda *a, **k: 0)
+    pic.report_pak_content("x.pak", host=H902, user=UPN, password=PW, verify_ssl=True,
+                           auth_source=profile_source)
+    assert built == [want]
+    assert len(http.logins()) == 1
+
+
+@pytest.mark.parametrize("profile_source, sources, want", [
+    ("Lokale Benutzer", SOURCES_LOCALIZED, "Local"),
+    ("AD", SOURCES_9_0, "ad"),
+    ("Local", SOURCES_9_0, "Local"),
+])
+def test_extractor_suite_client_resolves_like_the_login(monkeypatch, profile_source,
+                                                        sources, want):
+    from vcfcf_common import client as common_client
+    from vcfcf_extractor import extractor
+    http = FakeUIHttp({H902: sources})
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    c = extractor._build_sm_client(H902, UPN, PW, True, profile_source)
+    assert c._auth_source == want
+    assert http.posts() == []
+    if profile_source == "Local":
+        assert http.calls == []  # a local spelling needs no request
+
+
+def test_dashboards_session_user_uses_the_login_result(monkeypatch):
+    """delete-dashboard reads /api/auth/currentuser after its UI login; that
+    Suite API client takes the login's source, not the profile string."""
+    import os
+    from vcfcf_common import _env
+    from vcfcf_dashboards import cli as dcli
+    monkeypatch.setattr(_env, "_LOADED", True)
+    for key in [k for k in os.environ if k.startswith("VCFOPS_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("VCFOPS_DEVEL_HOST", H902)
+    monkeypatch.setenv("VCFOPS_DEVEL_USER", "admin")
+    monkeypatch.setenv("VCFOPS_DEVEL_PASSWORD", PW)
+    monkeypatch.setenv("VCFOPS_DEVEL_AUTH_SOURCE", "Lokale Benutzer")
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(dcli, "VCFOpsClient", _Client)
+    monkeypatch.setattr(dcli, "get_current_user", lambda c: {"username": "admin"})
+    assert dcli._session_user("devel", "devel", "Local") == "admin"
+    assert built == ["Local"]

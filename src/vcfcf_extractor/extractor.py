@@ -69,13 +69,22 @@ def _build_sm_client(host: str, user: str, password: str, verify_ssl: bool,
                      auth_source: str = "Local"):
     """Build an authenticated VCFOpsClient (suite-api) for super metric calls.
 
-    ``auth_source`` is the run's source name; the Suite API gets ``Local``
-    for any local spelling, else the name (issue #318)."""
-    from vcfcf_common.ui_login import suite_auth_source
+    ``auth_source`` is the run's source name (issue #318). This client is
+    built before the UI login (and without one when --dashboard-id is
+    given), so it resolves the name with the same anonymous
+    ``getAuthSources`` lookup the login uses (Codex P2 on PR #390): ``Local``
+    for a local spelling or a name that resolves to the local entry, else
+    the source's name as the instance spells it. The lookup posts nothing.
+    """
+    from vcfcf_common.client import new_session
+    from vcfcf_common.ui_login import is_local_source, lookup_suite_source
     from vcfcf_supermetrics.client import VCFOpsClient
+    source = "Local"
+    if not is_local_source(auth_source):
+        source = lookup_suite_source(new_session(verify_ssl), host, auth_source)
     return VCFOpsClient(
         host=host, username=user, password=password, verify_ssl=verify_ssl,
-        auth_source=suite_auth_source(auth_source),
+        auth_source=source,
     )
 
 
