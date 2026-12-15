@@ -16,10 +16,10 @@
 
 ## Vision
 
-A report template a customer runs against one compute cluster to get the five OCVS sizing views as CSV.
+A report template a customer runs against one compute cluster to get the OCVS sizing data as CSV.
 
 - Subject types: `VMWARE` / `ClusterComputeResource` first; also Datacenter, the vCenter adapter instance and vSphere World so several clusters can be covered in one run (host, VM and vSAN rows carry their cluster name; datastores have no cluster property on any version).
-- Sections, in order: the five views `[VCF CF] OCVS Sizing - Cluster 30 Day`, `... - Host 30 Day`, `... - VM 30 Day`, `... - Datastore 30 Day`, `... - vSAN Cluster 30 Day`. No cover page or table of contents: they add nothing to a CSV.
-- Output formats: csv and pdf (csv is the deliverable).
+- Sections, in order, all View, Landscape, colorize false: nine views, because a list view outputs only its first 50 columns (`knowledge/lessons/list-view-50-column-cap.md`), so the original cluster, VM and vSAN views were split. Each is `[VCF CF] OCVS Sizing - <name> 30 Day`: 1 Cluster Performance, 2 Cluster Capacity and Config, 3 Host, 4 VM Config and Capacity, 5 VM CPU and Memory, 6 VM Storage Performance, 7 Datastore, 8 vSAN Performance, 9 vSAN Capacity and Config. No cover page or table of contents: they add nothing to a CSV.
+- Output formats: csv only. A real run measured that with csv + pdf every run ended COMPLETED_PARTIALLY and the PDF was 0 bytes on 9.0.2 and 9.1.1; the CSV is the deliverable.
 - Must import on 8.18 and 9.x: use only template features at or below the measured 8.18 floor.
-- The description tells the customer: run on the target cluster, choose CSV, the statistics cover the last 30 days over whatever sample resolution Operations still retains, empty cells mean not collected.
+- The description tells the customer to run on the target cluster and choose CSV, and states the measured CSV shape: one file, the nine sections one after another in the order above, each with its own header row and a blank line between them, no section titles, first column `Name`, an empty value is `-`, numbers carry thousands separators and no unit (the unit is in the header), statistics cover the 5-minute samples that exist in the last 30 days.

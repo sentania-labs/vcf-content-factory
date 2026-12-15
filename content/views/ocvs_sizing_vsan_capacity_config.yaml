@@ -1,14 +1,17 @@
-id: f8657cb1-792f-473c-a5ff-c2df8379a179
-name: "[VCF CF] OCVS Sizing - vSAN Cluster 30 Day"
+id: 98f184bc-ffdf-47f0-81d8-863fef38fe9e
+name: "[VCF CF] OCVS Sizing - vSAN Capacity and Config 30 Day"
 description: >
-  OCVS host-reduction sizing extract, one row per vSAN cluster. Statistics cover the last
-  30 days at whatever resolution Operations retains; Avg, P95 and Max columns are computed
-  over that window, Current columns are the latest value. An empty cell means the value
-  was not collected. Intended for CSV export. This row carries the vSAN datastore
-  performance. The Compute Cluster column is empty before VCF Operations 9.1, where the
-  vSAN cluster object is named vSAN Cluster() and has no cluster name property. The
-  effective capacity columns and some vSAN statistics are not defined on older versions
-  and are then empty.
+  OCVS host-reduction sizing extract, one row per vSAN cluster: disk space, dedup and
+  compression, data protection snapshots, effective capacity, reserves, vSAN configuration and
+  the default storage policy. Statistics are computed over the raw 5-minute samples that exist
+  in the last 30 days; if Operations holds fewer days of 5-minute data the statistic covers
+  only those days. Avg, P95 and Max columns are computed over that window and Current columns
+  are the latest value. An empty value renders as -. The first CSV column is always Name.
+  Intended for CSV export. The Compute Cluster column is empty before VCF Operations 9.1,
+  where the vSAN cluster object is named vSAN Cluster() and has no cluster name property. Some
+  vSAN keys are not defined on older versions and are then empty. The effective capacity
+  columns are not defined on older versions and are then empty. Performance is in the vSAN
+  Performance view.
 
 subject:
   adapter_kind: VirtualAndPhysicalSANAdapter
@@ -26,150 +29,6 @@ columns:
     unit: ""
     is_property: true
     is_string_attribute: true
-
-  - attribute: vsan|performance|iopsRead
-    display_name: "Read IOPS Avg"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|iopsRead
-    display_name: "Read IOPS P95"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|iopsRead
-    display_name: "Read IOPS Max"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|performance|iopsWrite
-    display_name: "Write IOPS Avg"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|iopsWrite
-    display_name: "Write IOPS P95"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|iopsWrite
-    display_name: "Write IOPS Max"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|performance|throughputRead
-    display_name: "Read Throughput Avg (KBps)"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|throughputRead
-    display_name: "Read Throughput P95 (KBps)"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|throughputRead
-    display_name: "Read Throughput Max (KBps)"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|performance|throughputWrite
-    display_name: "Write Throughput Avg (KBps)"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|throughputWrite
-    display_name: "Write Throughput P95 (KBps)"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|throughputWrite
-    display_name: "Write Throughput Max (KBps)"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|performance|latencyAvgRead
-    display_name: "Read Latency Avg (ms)"
-    unit: "msec"
-    transformation: AVG
-
-  - attribute: vsan|performance|latencyAvgRead
-    display_name: "Read Latency P95 (ms)"
-    unit: "msec"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|latencyAvgRead
-    display_name: "Read Latency Max (ms)"
-    unit: "msec"
-    transformation: MAX
-
-  - attribute: vsan|performance|latencyAvgWrite
-    display_name: "Write Latency Avg (ms)"
-    unit: "msec"
-    transformation: AVG
-
-  - attribute: vsan|performance|latencyAvgWrite
-    display_name: "Write Latency P95 (ms)"
-    unit: "msec"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|latencyAvgWrite
-    display_name: "Write Latency Max (ms)"
-    unit: "msec"
-    transformation: MAX
-
-  - attribute: vsan|performance|congestion
-    display_name: "Congestion Avg"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|congestion
-    display_name: "Congestion P95"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|congestion
-    display_name: "Congestion Max"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|performance|oio
-    display_name: "Outstanding IO Avg"
-    unit: ""
-    transformation: AVG
-
-  - attribute: vsan|performance|oio
-    display_name: "Outstanding IO P95"
-    unit: ""
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|performance|oio
-    display_name: "Outstanding IO Max"
-    unit: ""
-    transformation: MAX
-
-  - attribute: vsan|resync|bytesLeftToResync
-    display_name: "Resync Bytes Left Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: vsan|resync|bytesLeftToResync
-    display_name: "Resync Bytes Left P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: vsan|resync|bytesLeftToResync
-    display_name: "Resync Bytes Left Max (GB)"
-    unit: "gb"
-    transformation: MAX
 
   - attribute: vsan|diskSpace|totalDiskSpace
     display_name: "Total Disk Space Current (GB)"

@@ -1,11 +1,12 @@
 id: a74c0bbe-6d4d-4464-a995-af016c7bb8d0
 name: "[VCF CF] OCVS Sizing - Host 30 Day"
 description: >
-  OCVS host-reduction sizing extract, one row per host. Statistics cover the last 30 days
-  at whatever resolution Operations retains; Avg, P95 and Max columns are computed over
-  that window, Current columns are the latest value. An empty cell means the value was not
-  collected. Intended for CSV export. The Cluster column is the host's parent cluster and
-  is empty for hosts outside a cluster.
+  OCVS host-reduction sizing extract, one row per host. Statistics are computed over the raw
+  5-minute samples that exist in the last 30 days; if Operations holds fewer days of 5-minute
+  data the statistic covers only those days. Avg, P95 and Max columns are computed over that
+  window and Current columns are the latest value. An empty value renders as -. The first CSV
+  column is always Name. Intended for CSV export. The Cluster column is the host's parent
+  cluster and is empty for hosts outside a cluster.
 
 subject:
   adapter_kind: VMWARE

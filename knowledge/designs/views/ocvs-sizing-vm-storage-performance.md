@@ -1,8 +1,8 @@
-# [VCF CF] OCVS Sizing - vSAN Cluster 30 Day
+# [VCF CF] OCVS Sizing - VM Storage Performance 30 Day
 
 - **Type:** view
-- **Slug:** ocvs-sizing-vsan-cluster
-- **Authored YAML:** views/ocvs_sizing_vsan_cluster.yaml
+- **Slug:** ocvs-sizing-vm-storage-performance
+- **Authored YAML:** views/ocvs_sizing_vm_storage_performance.yaml (42 columns)
 - **Date:** 2026-12-15
 - **Status:** drafted
 
@@ -16,17 +16,21 @@
 
 ## Vision
 
-Subject: `VirtualAndPhysicalSANAdapter` / `VirtualSANDCCluster`.
+Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50 and the wide extracts are split in two. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
 
-First columns: vSAN cluster object name, compute cluster name (`summary|clusterName`; present on 9.1.1, absent on 9.0.2 where the cell will be empty and the object name is `vSAN Cluster()`; the report is run per compute cluster, which identifies it).
+Subject: `VMWARE` / `VirtualMachine`. Per-VM disk throughput, IOPS and latency for block volume sizing. First columns after Name: cluster, host, power state.
 
-AVG / P95 / MAX over 30 days: `vsan|performance|iopsRead`, `vsan|performance|iopsWrite`, `vsan|performance|throughputRead`, `vsan|performance|throughputWrite`, `vsan|performance|latencyAvgRead`, `vsan|performance|latencyAvgWrite`, `vsan|performance|congestion`, `vsan|performance|oio`, `vsan|resync|bytesLeftToResync`.
+The per-VM IOPS and latency key that carries data differs by environment, and the customer's Operations version is unknown (probably 8.18, unmeasured), so the view carries every stock candidate and the consumer uses the populated family. Headers name the source. Do not add families together.
 
-Current + 30-day AVG + MAX: `vsan|diskSpace|totalDiskSpace`, `vsan|diskSpace|usedDiskSpace`, `vsan|diskSpace|diskSpaceUsed`, `vsan|diskSpace|usableCapacity`, `vsan|dedupCompressOverview|usedBefore`, `vsan|dedupCompressOverview|usedAfter`, `vsan|dedupCompressOverview|ratio`, `vsan|dpSnapshotUsageOverview|dpSnapshotUsage`.
+AVG / P95 / MAX over 30 days:
+- throughput: `virtualDisk|read_average`, `virtualDisk|write_average` (KBps)
+- IOPS, vDisk aggregate: `virtualDisk:Aggregate of all instances|numberReadAveraged_average`, `numberWriteAveraged_average`, `commandsAveraged_average` (Total IOPS)
+- IOPS, plain vDisk: `virtualDisk|numberReadAveraged_average`, `virtualDisk|numberWriteAveraged_average`
+- IOPS, datastore: `datastore|numberReadAveraged_average`, `datastore|numberWriteAveraged_average`
+- latency, vDisk aggregate: `virtualDisk:Aggregate of all instances|totalReadLatency_average`, `totalWriteLatency_average` (ms)
+- latency, storage: `storage|totalReadLatency_average`, `storage|totalWriteLatency_average` (ms)
 
-Current only: `vsan|diskSpace|effectiveTotalCapacity`, `effectiveUsedCapacity`, `effectiveFreeCapacity`, `effectiveProvisionedCapacity` (not defined on 9.0.2: must degrade to empty cells), `vsan|slackSpace|hostRebuildCapacity`, `vsan|slackSpace|minSpaceRequiredForVsanOp`.
-
-Properties (recon saw `configuration|vSAN|...` in object data and lowercase `configuration|vsan|...` in describe; use the casing stock content uses and report which you chose): `configuration|vSAN|vsanEsaConfig`, `vSANConfiguration`, `stretchedCluster`, `deduplicationAndCompressionEnabled`, `encryption`, `dataInTransitEncryption`, `reservations|operationsReserve`, `reservations|hostRebuildReserve`, `capacityThresholds|warningThreshold`, `capacityThresholds|errorThreshold`, and `vsan|WhatIfDefaultPolicy|vSANClusterDefaultPolicyName`.
+Measured 2026-12-15 (30 days, 5-minute): real VMs on `devel` (9.0.2) and on `devel_9_1` cluster `vcf-lab-mgmt-cl01` carry the vDisk aggregate IOPS and latency (and `storage|` latency, identical on `devel`, present on those 9.1.1 real VMs); the plain `virtualDisk|number...` form exists only on the simulated 9.1.1 VMs; the `datastore|number...` pair is mostly zero or sparse on real VMs and real elsewhere. The Aggregate form is the documented working form for instanced families (`knowledge/context/wire-formats/wire_formats.md`).
 
 Shared constraints for all five views and the report (recon 2026-12-15 on 9.0.2 and 9.1.1, `knowledge/context/investigations/recon_log.md`):
 

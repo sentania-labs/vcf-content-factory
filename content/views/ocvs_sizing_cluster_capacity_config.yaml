@@ -1,10 +1,13 @@
-id: 99a7b2e6-a1f2-4e2a-9520-4aa34d1a58dc
-name: "[VCF CF] OCVS Sizing - Cluster 30 Day"
+id: 225ef5a6-3f5f-42da-af36-c9e046a74878
+name: "[VCF CF] OCVS Sizing - Cluster Capacity and Config 30 Day"
 description: >
-  OCVS host-reduction sizing extract, one row per cluster. Statistics cover the last 30
-  days at whatever resolution Operations retains; Avg, P95 and Max columns are computed
-  over that window, Current columns are the latest value. An empty cell means the value
-  was not collected. Intended for CSV export.
+  OCVS host-reduction sizing extract, one row per cluster: host and VM counts, vCPU
+  allocation, CPU and memory capacity, disk space, and HA and DRS configuration. Statistics
+  are computed over the raw 5-minute samples that exist in the last 30 days; if Operations
+  holds fewer days of 5-minute data the statistic covers only those days. Avg, P95 and Max
+  columns are computed over that window and Current columns are the latest value. An empty
+  value renders as -. The first CSV column is always Name. Intended for CSV export. The CPU
+  and memory performance statistics are in the Cluster Performance view.
 
 subject:
   adapter_kind: VMWARE
@@ -17,166 +20,6 @@ time_window:
   count: 30
 
 columns:
-  - attribute: cpu|demandmhz
-    display_name: "CPU Demand Avg (GHz)"
-    unit: "ghz"
-    transformation: AVG
-
-  - attribute: cpu|demandmhz
-    display_name: "CPU Demand P95 (GHz)"
-    unit: "ghz"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: cpu|demandmhz
-    display_name: "CPU Demand Max (GHz)"
-    unit: "ghz"
-    transformation: MAX
-
-  - attribute: cpu|usagemhz_average
-    display_name: "CPU Usage Avg (GHz)"
-    unit: "ghz"
-    transformation: AVG
-
-  - attribute: cpu|usagemhz_average
-    display_name: "CPU Usage P95 (GHz)"
-    unit: "ghz"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: cpu|usagemhz_average
-    display_name: "CPU Usage Max (GHz)"
-    unit: "ghz"
-    transformation: MAX
-
-  - attribute: cpu|capacity_contentionPct
-    display_name: "CPU Contention Avg (%)"
-    unit: "percent"
-    transformation: AVG
-
-  - attribute: cpu|capacity_contentionPct
-    display_name: "CPU Contention P95 (%)"
-    unit: "percent"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: cpu|capacity_contentionPct
-    display_name: "CPU Contention Max (%)"
-    unit: "percent"
-    transformation: MAX
-
-  - attribute: mem|host_demand
-    display_name: "Memory Demand Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|host_demand
-    display_name: "Memory Demand P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|host_demand
-    display_name: "Memory Demand Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
-  - attribute: mem|consumed_average
-    display_name: "Memory Consumed Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|consumed_average
-    display_name: "Memory Consumed P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|consumed_average
-    display_name: "Memory Consumed Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
-  - attribute: mem|active_average
-    display_name: "Memory Active Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|active_average
-    display_name: "Memory Active P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|active_average
-    display_name: "Memory Active Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
-  - attribute: mem|host_contentionPct
-    display_name: "Memory Contention Avg (%)"
-    unit: "percent"
-    transformation: AVG
-
-  - attribute: mem|host_contentionPct
-    display_name: "Memory Contention P95 (%)"
-    unit: "percent"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|host_contentionPct
-    display_name: "Memory Contention Max (%)"
-    unit: "percent"
-    transformation: MAX
-
-  - attribute: mem|vmmemctl_average
-    display_name: "Memory Ballooned Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|vmmemctl_average
-    display_name: "Memory Ballooned P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|vmmemctl_average
-    display_name: "Memory Ballooned Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
-  - attribute: mem|swapout_average
-    display_name: "Memory Swapped Out Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|swapout_average
-    display_name: "Memory Swapped Out P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|swapout_average
-    display_name: "Memory Swapped Out Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
-  - attribute: mem|reservedCapacity_average
-    display_name: "Memory Reserved Capacity Avg (GB)"
-    unit: "gb"
-    transformation: AVG
-
-  - attribute: mem|reservedCapacity_average
-    display_name: "Memory Reserved Capacity P95 (GB)"
-    unit: "gb"
-    transformation: PERCENTILE
-    percentile: 95
-
-  - attribute: mem|reservedCapacity_average
-    display_name: "Memory Reserved Capacity Max (GB)"
-    unit: "gb"
-    transformation: MAX
-
   - attribute: summary|total_number_hosts
     display_name: "Hosts Total Current"
     unit: ""

@@ -1,0 +1,159 @@
+id: 3ecbf948-4ff7-4991-bc4a-9ef8c3b478c5
+name: "[VCF CF] OCVS Sizing - VM Config and Capacity 30 Day"
+description: >
+  OCVS host-reduction sizing extract, one row per virtual machine: identity, template flag,
+  sizing properties, guest OS, hardware version, disk space and snapshots. Statistics are
+  computed over the raw 5-minute samples that exist in the last 30 days; if Operations holds
+  fewer days of 5-minute data the statistic covers only those days. Avg, P95 and Max columns
+  are computed over that window and Current columns are the latest value. An empty value
+  renders as -. The first CSV column is always Name. Intended for CSV export. The Cluster and
+  Host columns are empty for VMs outside a cluster or not placed on a host. Powered-off VMs
+  and templates stay in the list with empty performance cells. Join to the VM Storage
+  Performance and VM CPU and Memory views on Name.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: VirtualMachine
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|parentHost
+    display_name: "Host"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|runtime|powerState
+    display_name: "Power State"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|config|isTemplate
+    display_name: "Is Template"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: config|hardware|numCpu
+    display_name: "vCPUs"
+    unit: ""
+    is_property: true
+
+  - attribute: config|hardware|numSockets
+    display_name: "Sockets"
+    unit: ""
+    is_property: true
+
+  - attribute: config|hardware|numCoresPerSocket
+    display_name: "Cores per Socket"
+    unit: ""
+    is_property: true
+
+  - attribute: config|hardware|memoryKB
+    display_name: "Configured Memory (GB)"
+    unit: "gb"
+    is_property: true
+
+  - attribute: config|guestFullName
+    display_name: "Guest OS"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: config|version
+    display_name: "Hardware Version"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: diskspace|provisionedSpace
+    display_name: "Disk Provisioned Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|provisionedSpace
+    display_name: "Disk Provisioned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|provisionedSpace
+    display_name: "Disk Provisioned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|used
+    display_name: "Disk Used Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|used
+    display_name: "Disk Used Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|used
+    display_name: "Disk Used Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|notshared
+    display_name: "Disk Not Shared Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|notshared
+    display_name: "Disk Not Shared Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|notshared
+    display_name: "Disk Not Shared Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|snapshot|used
+    display_name: "Snapshot Space Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|snapshot|used
+    display_name: "Snapshot Space Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|snapshot|used
+    display_name: "Snapshot Space Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|vsanOverhead
+    display_name: "vSAN Overhead Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|vsanOverhead
+    display_name: "vSAN Overhead Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|vsanOverhead
+    display_name: "vSAN Overhead Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: summary|snapshot_count
+    display_name: "Snapshot Count"
+    unit: ""
+    transformation: CURRENT

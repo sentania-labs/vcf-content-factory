@@ -1,8 +1,8 @@
-# [VCF CF] OCVS Sizing - VM 30 Day
+# [VCF CF] OCVS Sizing - VM Config and Capacity 30 Day
 
 - **Type:** view
-- **Slug:** ocvs-sizing-vm
-- **Authored YAML:** views/ocvs_sizing_vm.yaml
+- **Slug:** ocvs-sizing-vm-config-capacity
+- **Authored YAML:** views/ocvs_sizing_vm_config_capacity.yaml (26 columns)
 - **Date:** 2026-12-15
 - **Status:** drafted
 
@@ -16,19 +16,15 @@
 
 ## Vision
 
-Subject: `VMWARE` / `VirtualMachine`. This is the per-VM sizing row, including what block volume sizing needs: peak and P95 IOPS and throughput.
+Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50 and the wide extracts are split in two. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
 
-First columns: VM name, cluster name (`summary|parentCluster`), host (`summary|parentHost`), power state (`summary|runtime|powerState`), template flag (`summary|config|isTemplate`).
+Subject: `VMWARE` / `VirtualMachine`. Per-VM identity, sizing and storage capacity. The VM extract is three views (Config and Capacity, Storage Performance, CPU and Memory) so each stays under the 50-column cap; all three start with cluster, host and power state after Name so rows join and filter.
 
-Sizing (current): `config|hardware|numCpu`, `config|hardware|numSockets`, `config|hardware|numCoresPerSocket`, `config|hardware|memoryKB`, `config|cpuAllocation|reservation`, `config|cpuAllocation|limit`, `config|cpuAllocation|shares|shares`, `config|memoryAllocation|reservation`, `config|memoryAllocation|limit`, `config|memoryAllocation|shares|shares`, `config|guestFullName`, `config|version`.
+First columns after Name: cluster (`summary|parentCluster`), host (`summary|parentHost`), power state (`summary|runtime|powerState`); then template flag (`summary|config|isTemplate`).
 
-Storage capacity, current + 30-day MAX: `diskspace|provisionedSpace`, `diskspace|used`, `diskspace|notshared`, `diskspace|snapshot|used`, `diskspace|vsanOverhead`; current `summary|snapshot_count`.
+Sizing (current): `config|hardware|numCpu`, `config|hardware|numSockets`, `config|hardware|numCoresPerSocket`, `config|hardware|memoryKB` (shown in GB), `config|guestFullName`, `config|version`.
 
-AVG / P95 / MAX over 30 days: `virtualDisk|read_average`, `virtualDisk|write_average` (KBps), `datastore|numberReadAveraged_average`, `datastore|numberWriteAveraged_average` (IOPS), `storage|totalReadLatency_average`, `storage|totalWriteLatency_average` (ms), `cpu|demandmhz`, `cpu|usagemhz_average`, `cpu|readyPct`, `cpu|capacity_contentionPct`, `cpu|costopPct`, `mem|guest_demand`, `mem|host_demand`, `mem|active_average`, `mem|consumed_average`, `mem|balloonPct`, `mem|swapped_average`, `mem|overhead_average`.
-
-30-day AVG of `sys|poweredOn` (share of the window the VM was on).
-
-Use the aggregate keys only, never the per-disk instanced forms. This view is wide (about 90 columns); that is accepted for a CSV extract. Powered-off VMs and templates stay in the list with empty performance cells.
+Storage capacity, current + 30-day AVG + MAX: `diskspace|provisionedSpace`, `diskspace|used`, `diskspace|notshared`, `diskspace|snapshot|used`, `diskspace|vsanOverhead`; current `summary|snapshot_count`.
 
 Shared constraints for all five views and the report (recon 2026-12-15 on 9.0.2 and 9.1.1, `knowledge/context/investigations/recon_log.md`):
 

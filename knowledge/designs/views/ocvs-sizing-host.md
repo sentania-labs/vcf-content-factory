@@ -16,6 +16,9 @@
 
 ## Vision
 
+Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50; this one declares 47. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
+
+
 Subject: `VMWARE` / `HostSystem`.
 
 First columns: host name, cluster name (`summary|parentCluster`).

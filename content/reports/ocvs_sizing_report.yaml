@@ -1,20 +1,25 @@
 id: 82425bdc-b20e-4738-97a8-9ea1bac1314d
 name: '[VCF CF] OCVS Sizing Report'
-description: 'Run this report on the compute cluster you are sizing (or on a datacenter,
-  the vCenter adapter instance or vSphere World to cover several clusters in one run)
-  and choose CSV as the output format. It holds five tables: cluster, host, VM, datastore
-  and vSAN cluster CPU, memory and storage usage, contention, IOPS, throughput and
-  latency, plus capacity and inventory facts, for OCVS sizing. The statistics cover
-  the last 30 days over whatever sample resolution VCF Operations still retains. An
-  empty cell means the value was not collected. Host, VM and vSAN rows carry their
-  cluster name; datastores have no cluster property.
-
-  '
+description: Run this report on the compute cluster you are sizing (or on a datacenter, the
+  vCenter adapter instance or vSphere World to cover several clusters in one run) and choose
+  CSV. It covers cluster, host, VM, datastore and vSAN CPU, memory and storage usage, contention,
+  IOPS, throughput and latency, plus capacity and inventory facts, for OCVS sizing. The CSV
+  is one file holding nine sections one after another (cluster performance, cluster capacity
+  and config, host, VM config and capacity, VM CPU and memory, VM storage performance, datastore,
+  vSAN performance, vSAN capacity and config), each with its own header row and a blank line
+  between them, and no section titles. The first column is Name. An empty value is -. Numbers
+  carry thousands separators and no unit; the unit is in the header. Statistics cover the
+  5-minute samples that exist in the last 30 days. Host, VM and vSAN rows carry their cluster
+  name; datastores have no cluster property.
 sections:
 - colorize: false
   orientation: Landscape
   type: View
-  view: '[VCF CF] OCVS Sizing - Cluster 30 Day'
+  view: '[VCF CF] OCVS Sizing - Cluster Performance 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - Cluster Capacity and Config 30 Day'
 - colorize: false
   orientation: Landscape
   type: View
@@ -22,7 +27,15 @@ sections:
 - colorize: false
   orientation: Landscape
   type: View
-  view: '[VCF CF] OCVS Sizing - VM 30 Day'
+  view: '[VCF CF] OCVS Sizing - VM Config and Capacity 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - VM CPU and Memory 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - VM Storage Performance 30 Day'
 - colorize: false
   orientation: Landscape
   type: View
@@ -30,11 +43,14 @@ sections:
 - colorize: false
   orientation: Landscape
   type: View
-  view: '[VCF CF] OCVS Sizing - vSAN Cluster 30 Day'
+  view: '[VCF CF] OCVS Sizing - vSAN Performance 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - vSAN Capacity and Config 30 Day'
 settings:
   output_formats:
   - csv
-  - pdf
   show_page_footer: true
 subject_types:
 - adapter_kind: VMWARE

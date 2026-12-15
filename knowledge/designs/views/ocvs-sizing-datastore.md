@@ -16,6 +16,9 @@
 
 ## Vision
 
+Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50; this one declares 44. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
+
+
 Subject: `VMWARE` / `Datastore`.
 
 First columns: datastore name, type (`summary|type`), datacenter (`summary|parentDatacenter`). A datastore has no cluster property on any version, so there is no cluster column: the cluster is the object the report is run on, and a shared datastore correctly appears under every cluster that mounts it. Say this in the view description.

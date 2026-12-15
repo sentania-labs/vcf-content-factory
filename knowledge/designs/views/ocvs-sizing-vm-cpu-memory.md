@@ -1,8 +1,8 @@
-# [VCF CF] OCVS Sizing - Cluster 30 Day
+# [VCF CF] OCVS Sizing - VM CPU and Memory 30 Day
 
 - **Type:** view
-- **Slug:** ocvs-sizing-cluster
-- **Authored YAML:** views/ocvs_sizing_cluster.yaml
+- **Slug:** ocvs-sizing-vm-cpu-memory
+- **Authored YAML:** views/ocvs_sizing_vm_cpu_memory.yaml (46 columns)
 - **Date:** 2026-12-15
 - **Status:** drafted
 
@@ -16,17 +16,17 @@
 
 ## Vision
 
-Subject: `VMWARE` / `ClusterComputeResource`.
+Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50 and the wide extracts are split in two. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
 
-First column: cluster name (the resource name).
+Subject: `VMWARE` / `VirtualMachine`. Per-VM CPU and memory statistics and allocation settings.
 
-AVG / P95 / MAX over 30 days: `cpu|demandmhz`, `cpu|usagemhz_average`, `cpu|capacity_contentionPct`, `mem|host_demand`, `mem|consumed_average`, `mem|active_average`, `mem|host_contentionPct`, `mem|vmmemctl_average`, `mem|swapout_average`, `mem|reservedCapacity_average`.
+First columns after Name (same as the Config and Storage view): cluster, host, power state.
 
-Current + 30-day AVG + MAX: `summary|total_number_hosts`, `summary|number_running_hosts`, `summary|total_number_vms`, `summary|number_running_vms`, `cpu|vcpus_allocated_on_all_powered_on_vms`, `diskspace|total_capacity`, `diskspace|total_usage`, `diskspace|total_provisioned`, `diskspace|snapshot`.
+Allocation (current): `config|cpuAllocation|reservation` (MHz), `config|cpuAllocation|limit` (MHz, -1 unlimited), `config|cpuAllocation|shares|shares`, `config|memoryAllocation|reservation` (KB), `config|memoryAllocation|limit` (KB, -1 unlimited), `config|memoryAllocation|shares|shares`. Measured 2026-12-15: the memory reservation and limit properties hold KB (the earlier "MB" header was wrong); headers now say KB and no unit conversion is applied.
 
-Current only (capacity): `cpu|capacity_provisioned`, `cpu|haTotalCapacity_average`, `cpu|corecount_provisioned`, `mem|totalCapacity_average`, `mem|host_usable`, `mem|haTotalCapacity_average`.
+AVG / P95 / MAX over 30 days: `cpu|demandmhz`, `cpu|usagemhz_average`, `cpu|readyPct`, `cpu|capacity_contentionPct`, `cpu|costopPct`, `mem|guest_demand`, `mem|host_demand`, `mem|active_average`, `mem|consumed_average`, `mem|balloonPct`, `mem|swapped_average`, `mem|overhead_average`.
 
-Properties: `configuration|dasConfig|enabled`, `configuration|dasConfig|admissionControlEnabled`, `configuration|dasConfig|admissionControlPolicyId`, `configuration|dasConfig|cpuFailoverPercent`, `configuration|dasConfig|memFailoverPercent`, metric `configuration|dasConfig|failoverLevel`, `configuration|drsConfig|enabled`, `configuration|drsConfig|defaultVmBehavior`.
+30-day AVG of `sys|poweredOn` (share of the window the VM was on).
 
 Shared constraints for all five views and the report (recon 2026-12-15 on 9.0.2 and 9.1.1, `knowledge/context/investigations/recon_log.md`):
 
