@@ -226,32 +226,62 @@ for super metrics and reports (views go through the dashboards path).
 6. **Tests:** fixtures for the three verbatim 8.18.7 envelopes in section 3
    and the three healthy 9.0.2 ones in section 4.
 
-### 6a. As implemented (installer template 2026-12-14-2)
+### 6a. As implemented (installer template 2026-12-14-2, after the framework review)
 
-- Shared rule, three copies (`vcfcf_dashboards.client.import_type_verdict`,
-  `install.py _import_type_verdict`, `install.ps1 Get-ImportTypeVerdict`):
-  `ok` only when the type's summed `imported` equals its summed `total`
-  (and not `total == 0` with something sent), or with no `total`, equals the
-  count sent. An error finding for the type (shortfall, per-type state not
-  FINISHED, or `imported < total` for the strict types) makes it `error`. Anything
-  else, including no summary for the type, non-whole counters or `imported >
-  total`, is `unconfirmed`: a `NOT CONFIRMED:` WARN plus an attention-list
-  entry, exit 0. None of those shapes has been measured.
-- No skip is treated as healthy for the strict types: every measured
-  `force=true` import that worked had `skipped 0`. The dashboards
-  all-skipped advisory (unmapped owner) is kept as it was.
-- Item 3 is broader than written: `imported < total` (not only `== 0`)
-  is an error for the three types.
-- Item 4: the installers refuse the **whole run** (exit 1) rather than
-  only those three types, because views ship inside the dashboards' import.
-  In sync, each handler fails its own items. The rule is "every
-  `solutionLicenses[]` entry expired". If an entry has status strings, it
-  is expired when one of them contains `expired`. If it has none, it is
-  expired when `expirationDate` is in the past. Anything else, including a
-  404, a non-200 status, a body that is not JSON, or a transport error,
-  skips the check.
+Review: `reviews/framework/packaging-installer-import-honesty-auth-source-2026-12-14.md`.
+Re-import evidence: `investigations/2026-12-14-content-import-reimport-envelopes.md`.
+
+- **Strict types** (SUPER_METRICS, VIEW_DEFINITIONS, REPORT_DEFINITIONS):
+  one shape table per implementation (`vcfcf_dashboards.client.STRICT_IMPORT_SHAPES`,
+  `install.py _STRICT_IMPORT_SHAPES`, `install.ps1 $script:ShortfallShapes`;
+  a test pins the three equal). The type's summaries are summed; the state
+  is the first that is not FINISHED (absent reads as FINISHED); `sent` is
+  the number of objects the import carried (`len(sm_dict)`, `<ViewDef `
+  count, `<ReportDef ` count), and the result's `total` is not used.
+
+  | Content type | State | imported | skipped | failed | Verdict | Tail |
+  |---|---|---|---|---|---|---|
+  | any | FINISHED | sent | 0 | 0 | ok | |
+  | SUPER_METRICS | FINISHED | 0 | 0 | 0 | error | license |
+  | VIEW_DEFINITIONS | FAILED | 0 | sent | 0 | error | license |
+  | REPORT_DEFINITIONS | FAILED | 0 | sent | 0 | error | license |
+  | any | FINISHED | more than sent | 0 | 0 | unconfirmed | |
+  | anything else | | | | | error | neutral |
+
+  Counters that are not whole numbers are `unconfirmed` (an error when the
+  state is not FINISHED). A top-level task state other than FINISHED is an
+  error. A total that differs from `sent` appears only inside an error
+  message. "More imported than sent" is NOT CONFIRMED, not an error: it is
+  not measured and does not mean anything was dropped.
+- **The license tail** names the expired 8.x license only on the three
+  measured 8.18.7 signatures above, and only when the instance could be 8.x
+  (the licenses request did not answer 404). Otherwise the tail is neutral.
+- **Super metric ghost retry** fires on any `skipped > 0` (all three sites:
+  `vcfcf_supermetrics.client`, `install.py`, `install.ps1`); the verdict is
+  taken from the retry's result.
+- **Dashboards** keep the shortfall rule against `total`. Dashboards
+  imported while the views in the same import were not are a WARN plus an
+  attention line (installers) or a `warn` item (sync), not a clean OK.
+- **The installers write the true views count** into the import's
+  `configuration.json` (`install.py _install_dashboards` `n_views`,
+  `install.ps1 Install-Dashboard` `$nViews`), previously a hard-coded 1.
+  The dashboards count stays 1 (unmeasured).
+- **License preflight**: the installers refuse the whole run (exit 1)
+  because views ship inside the dashboards' import; in sync, each handler
+  fails its own items. Every `solutionLicenses[]` entry must be expired: by
+  a status string containing `expired`, or with none, by an
+  `expirationDate` before the server's `Date` header (without the header,
+  such an entry is not counted). A 404, a non-200 status, a body that is
+  not JSON or a transport error skips the check. A failed re-authentication
+  on a 401 stops the run.
+- **Override**: `--ignore-expired-license` (`install.py`),
+  `-IgnoreExpiredLicense` (`install.ps1`), `VCFOPS_IGNORE_EXPIRED_LICENSE=1`
+  (sync). With it the refusal becomes a WARN plus an attention line, the
+  import goes ahead, and the result decides. The refusal names the
+  override.
 - Exit codes are unchanged: 0 success, 1 refused before import, 2 partial
-  failure.
+  failure. An `error` verdict always goes to the ERROR list (exit 2) and the
+  closing ERROR line says what was found.
 
 ## 7. For lab-admin
 

@@ -1,7 +1,6 @@
 """The installers' /ui/ login with a non-local auth source (2026-12-14).
 
-Rules: knowledge/context/wire-formats/auth_source_wire_formats.md, "Client
-rules (review 2026-12-14)" (measured on 8.18.7, 9.0.2 and 9.1.1):
+Rules (stated in install.py's /ui/ login block and install.ps1's twin):
 
 - a local spelling posts the legacy ``localItem`` form, byte for byte, with
   no lookup;
@@ -11,11 +10,12 @@ rules (review 2026-12-14)" (measured on 8.18.7, 9.0.2 and 9.1.1):
 - not found, ambiguous, unreadable, or a redirect-flow type (SSO_SAML, VIDM,
   VIDB) stops before any credential is posted, names the sources, and says
   "No credential was sent";
-- neither the lookup nor the POST follows a redirect; a 3xx on the POST is
-  an error that does not name the Location;
+- the seed GET (no credential) follows redirects, in both installers, up to
+  requests' limit of 30; neither the lookup nor the POST follows one; a 3xx
+  on the POST is an error that does not name the Location;
 - ``?`` is "credentials or user form refused" with the UPN hint;
-- the server's answer never reaches a message raw (password redacted, HTML
-  reduced to its size);
+- an answer the installer does not recognise is reported by kind and size
+  only, never its text (so no echo of the password in any encoding);
 - a connection failure after the POST started is not "cannot connect".
 
 install.py is driven through a fake requests session; install.ps1 through a
@@ -30,10 +30,11 @@ import base64
 import http.server
 import importlib.util
 import json
+import re
 import sys
 import threading
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, quote_plus
 
 import pytest
 import requests
@@ -98,6 +99,14 @@ CASES = [
     _case("post-html-echo", "ad",
           post={"status": 200, "content": f"<html><input value='{PW}'></html>"}),
     _case("post-text-echo", "ad", post={"status": 200, "content": f"bad\n{PW} answer"}),
+    _case("post-quote-plus-echo", "ad",
+          post={"status": 200, "content": f"userName=admin&password={quote_plus(PW)}"}),
+    _case("post-quote-echo", "ad", post={"status": 200, "content": f"pw={quote(PW)}"}),
+    _case("post-partial-echo", "ad", post={"status": 200, "content": f"pw={PW[:9]}..."}),
+    _case("lookup-zero", "ad", lookup={"status": 200, "content": "[]"}),
+    _case("lookup-one", "ad", lookup={"status": 200, "content": json.dumps([SOURCES[1]])}),
+    _case("lookup-two", "ad", lookup={"status": 200, "content": json.dumps(SOURCES[:2])}),
+    _case("lookup-one-missing", "ldap", lookup={"status": 200, "content": json.dumps([SOURCES[1]])}),
     _case("post-locked", "ad", post={"status": 200, "content": "locked"}),
     _case("post-session-page", "ad",
           post={"status": 200, "content": "<html><!-- SessionResolve_Page --></html>"}),
@@ -206,8 +215,16 @@ def test_a_directory_source_posts_its_id_name_and_type(install_mod, monkeypatch,
     form = got["calls"][2][2]
     assert (form["authSourceId"], form["authSourceName"], form["authSourceType"]) == (
         "5e1f0c3a-ad", "ad", "ACTIVE_DIRECTORY")
-    # No step follows a redirect after the seed.
+    # The seed follows redirects (no credential); no step after it does.
+    assert got["calls"][0][3] is True
     assert [c[3] for c in got["calls"][1:]] == [False, False, False]
+
+
+@pytest.mark.parametrize("name", ["lookup-one", "lookup-two"])
+def test_a_short_source_list_still_resolves(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"] is None
+    assert got["calls"][2][2]["authSourceId"] == "5e1f0c3a-ad"
 
 
 def test_a_name_resolving_to_the_local_entry_posts_the_legacy_form(install_mod, monkeypatch, capsys):
@@ -238,6 +255,11 @@ REFUSALS = {
     "lookup-redirect": "UI login: could not read the auth sources on ops.example.test "
                        "(getAuthSources answered HTTP 302, not a JSON list)",
     "seed-throws": "UI login: cannot connect to ops.example.test. No credential was sent.",
+    "lookup-zero": "UI login: auth source 'ad' not found on ops.example.test; available: (none). "
+                   "Give one of these names as the auth source. No credential was sent.",
+    "lookup-one-missing": "UI login: auth source 'ldap' not found on ops.example.test; available: "
+                          "'ad'. Give one of these names as the auth source. No credential was "
+                          "sent.",
     "lookup-throws": "UI login: cannot connect to ops.example.test. No credential was sent.",
 }
 
@@ -279,15 +301,30 @@ def test_post_failures(install_mod, monkeypatch, capsys, name, want):
     assert "No credential was sent" not in got["failed"]
 
 
-@pytest.mark.parametrize("name", ["post-html-echo", "post-text-echo"])
+ECHOES = ["post-html-echo", "post-text-echo", "post-quote-plus-echo", "post-quote-echo",
+          "post-partial-echo"]
+
+
+def _echo_message(case):
+    body = case["responses"]["post"]["content"].strip()
+    size = len(body.encode("utf-8"))
+    kind = f"an HTML page ({size} bytes)" if body.startswith("<") else \
+        f"an unrecognised answer ({size} bytes)"
+    return (f"UI login on ops.example.test as 'admin' (source 'ad') failed: the server "
+            f"answered {kind}, not 'ok'; it is not shown, because it could echo the login "
+            f"form.")
+
+
+@pytest.mark.parametrize("name", ECHOES)
 def test_the_answer_never_carries_the_password(install_mod, monkeypatch, capsys, name):
-    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
-    assert PW not in got["failed"]
-    if name == "post-html-echo":
-        assert "failed: unexpected answer an HTML page (" in got["failed"]
-        assert "<html" not in got["failed"]
-    else:
-        assert got["failed"].endswith("failed: unexpected answer 'bad <redacted> answer'.")
+    """Literal, quote_plus, quote and partial echoes: the message is exactly
+    the kind and the byte count, so no encoding of the password and no part of
+    the answer can be in it (no redaction is relied on)."""
+    case = _by_name(name)
+    got = _run_py(install_mod, monkeypatch, capsys, case)
+    assert got["failed"] == _echo_message(case)
+    for form in (PW, quote_plus(PW), quote(PW), PW[:9]):
+        assert form not in got["failed"]
 
 
 def test_suite_api_token_login_uses_the_same_name(install_mod):
@@ -303,13 +340,21 @@ def _ps_body_fields(body):
 
 
 @needs_pwsh
-def test_install_ps1_matches_install_py(tmp_path, install_mod, monkeypatch, capsys):
+@pytest.mark.parametrize("emulate51", [False, True], ids=["native", "emulate-5.1"])
+def test_install_ps1_matches_install_py(tmp_path, install_mod, monkeypatch, capsys, emulate51):
+    """Every case through install.ps1 and install.py. emulate-5.1 runs the
+    template under a ConvertFrom-Json that never enumerates a top-level
+    array, as Windows PowerShell 5.1 does: the zero-, one- and two-source
+    lookups are the cases that broke there."""
     scen = tmp_path / "scenario.json"
     out = tmp_path / "out.json"
-    scen.write_text(json.dumps({"mode": "scripted", "cases": CASES}), encoding="utf-8")
+    scen.write_text(json.dumps({"mode": "scripted", "cases": CASES, "emulate51": emulate51}),
+                    encoding="utf-8")
     proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
-    got_all = [r["result"] for r in json.loads(out.read_text(encoding="utf-8-sig"))]
+    rows = json.loads(out.read_text(encoding="utf-8-sig"))
+    assert rows[-1]["kind"] == "constants" and rows[-1]["result"]["emulated"] is emulate51
+    got_all = [r["result"] for r in rows if r["kind"] == "case"]
     assert len(got_all) == len(CASES)
     for case, ps in zip(CASES, got_all):
         py = _run_py(install_mod, monkeypatch, capsys, case)
@@ -340,6 +385,24 @@ def test_install_ps1_local_form_is_byte_for_byte_the_legacy_one(tmp_path):
                            "&forceLogin=false&timezone=0&languageCode=us")
 
 
+@needs_pwsh
+def test_the_two_templates_carry_the_same_login_rules(tmp_path, install_mod):
+    """The login constants of install.ps1 against install.py's, value for
+    value, so the two copies cannot drift apart."""
+    scen = tmp_path / "scenario.json"
+    out = tmp_path / "out.json"
+    scen.write_text(json.dumps({"mode": "scripted", "cases": []}), encoding="utf-8")
+    proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    got = json.loads(out.read_text(encoding="utf-8-sig"))[-1]["result"]
+    assert got["local_spellings"] == list(install_mod._LOCAL_SPELLINGS)
+    assert got["redirect_source_types"] == list(install_mod._UI_REDIRECT_SOURCE_TYPES)
+    assert got["page_markers"] == [list(m) for m in install_mod._UI_PAGE_MARKERS]
+    assert got["body_meanings"] == [list(m) for m in install_mod._UI_BODY_MEANINGS]
+    # requests.Session's redirect limit, which install.py's seed GET runs under.
+    assert got["seed_max_redirects"] == requests.Session().max_redirects == 30
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     hits: list = []
 
@@ -350,7 +413,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode() if length else ""
         type(self).hits.append((self.command, self.path, self.headers.get("Content-Type"),
-                                self.headers.get("Cookie"), body))
+                                self.headers.get("Cookie"), body, self.headers.get("User-Agent")))
 
     def do_GET(self):
         self._record()
@@ -363,6 +426,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/redirect-get":
             self.send_response(302)
             self.send_header("Location", "/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path in ("/seed-redirect", "/seed-loop"):
+            self.send_response(302)
+            self.send_header("Location", "/seed" if self.path == "/seed-redirect" else "/seed-loop")
             self.send_header("Content-Length", "0")
             self.end_headers()
         else:
@@ -384,7 +452,9 @@ def test_install_ps1_http_seam_follows_no_redirect(tmp_path):
     on a POST come back as statuses, /target is never requested, the
     session's cookie rides the next request, the form goes out with no
     charset, and a refused connection throws (Start-UISession turns that
-    into its own message)."""
+    into its own message). Invoke-UiSeed follows a redirect, and gives up
+    after 30 as requests does. Every request carries the cmdlets' product
+    token as its User-Agent, nothing more."""
     _Handler.hits = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -401,11 +471,18 @@ def test_install_ps1_http_seam_follows_no_redirect(tmp_path):
         server.server_close()
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     res = json.loads(out.read_text(encoding="utf-8-sig"))[0]["result"]
-    assert res["statuses"] == [200, 302, 307]
+    assert res["statuses"] == [200, 302, 307, 200]
+    assert res["location"].endswith("/target")
     assert res["closed"] == "threw"
+    assert res["loop"] == "threw"
     paths = [h[1] for h in _Handler.hits]
-    assert paths == ["/seed", "/redirect-get", "/redirect-post"]
+    assert paths[:5] == ["/seed", "/redirect-get", "/redirect-post", "/seed-redirect", "/seed"]
+    assert paths[5:] == ["/seed-loop"] * 31
     assert "/target" not in paths
+    agents = {h[5] for h in _Handler.hits}
+    assert len(agents) == 1
+    agent = agents.pop()
+    assert re.fullmatch(r"(Windows)?PowerShell/[0-9][0-9A-Za-z.\-]*", agent), agent
     assert _Handler.hits[1][3] == "JSESSIONID=abc"
     post = _Handler.hits[2]
     assert post[2] == "application/x-www-form-urlencoded" and post[4] == "a=1&b=two"

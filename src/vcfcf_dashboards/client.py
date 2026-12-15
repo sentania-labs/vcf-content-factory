@@ -48,43 +48,72 @@ def all_skipped_content_types(result: dict, content_types=None) -> dict:
     return flagged
 
 
-#: Severity of a counter shortfall per content type. DASHBOARDS, SUPER_METRICS,
-#: VIEW_DEFINITIONS and REPORT_DEFINITIONS are errors: for each, a healthy
-#: import result's ``total`` is measured to count the objects sent
-#: (DASHBOARDS: ``investigations/2026-11-13-section-widget-on-8x-and-90.md``;
-#: the other three: 9.0.2 ``imported 1 of total 1`` and the 8.18.7 round trip
-#: ``total 16`` for 16 sent,
-#: ``investigations/2026-12-14-devel-8-18-import-shortfall-expired-license.md``
-#: §3 and §4). Every other type's shortfall is a loud warning that changes no
-#: exit code or item status, because its ``total`` is not verified. The same
-#: table is in install.py ``_SHORTFALL_SEVERITY`` and install.ps1
-#: ``$script:ShortfallSeverity``.
+#: Severity of a counter shortfall for the types not in STRICT_IMPORT_TYPES.
+#: DASHBOARDS is an error: a healthy import result's ``total`` is measured to
+#: count the dashboards sent
+#: (``investigations/2026-11-13-section-widget-on-8x-and-90.md``). Every other
+#: type's shortfall is a loud warning that changes no exit code or item
+#: status, because its ``total`` is not verified. The strict types are judged
+#: by STRICT_IMPORT_SHAPES instead. The same table is in install.py
+#: ``_SHORTFALL_SEVERITY`` and install.ps1 ``$script:ShortfallSeverity``.
 SHORTFALL_SEVERITY = {
     "DASHBOARDS": "error",
-    "REPORT_DEFINITIONS": "error",
-    "SUPER_METRICS": "error",
-    "VIEW_DEFINITIONS": "error",
 }
 
-#: Types for which ``imported < total`` is an error even when the counters
-#: add up (the rest skipped or failed). Every factory import and both
-#: installers send ``force=true``, under which every measured healthy import
-#: of these types counted each object as imported (``skipped 0``); the
-#: measured skips are failures (8.18.7 with an expired license: views and
-#: reports ``skipped=N`` with type state ``FAILED``; a view description over
-#: 1024 characters on 9.1: ``skipped=1``, task ``FAILED``). The SM
-#: ghost-state skip is
-#: retried by the caller first. DASHBOARDS is not here: its one demonstrated
-#: ``force=true`` skip (an unmappable owner) stays the all-skipped advisory.
+#: The types whose import result is judged by STRICT_IMPORT_SHAPES, against
+#: the number of objects the import carried. Every factory import and both
+#: installers send ``force=true``.
 STRICT_IMPORT_TYPES = ("REPORT_DEFINITIONS", "SUPER_METRICS", "VIEW_DEFINITIONS")
 
-#: Appended to an error for one of STRICT_IMPORT_TYPES. The license is the
-#: inferred cause on 8.18.7 (timing and a 403 on super metric create), not a
-#: proven one, and the wording says so.
+#: Every import-result shape a STRICT_IMPORT_TYPES type is judged by, in one
+#: place: the first row that matches decides. The counters are the type's
+#: summaries summed, compared with *sent*, the number of objects of that type
+#: the import carried; the result's ``total`` is not used (for views it is
+#: the ``views`` count the zip's configuration.json declares, which the
+#: installers wrote as 1 whatever they carried until 2026-12-14). Columns:
+#: content type (``*`` any strict type), per-type state (``FINISHED`` also
+#: matches an absent or empty state; ``*`` any), imported, skipped, failed
+#: (``sent`` equal to the count sent, ``0``, ``>sent``, ``*`` any), verdict
+#: (``ok``, ``error``, ``unconfirmed``), tail (``license``: the measured 8.18.7
+#: expired-license signature; ``neutral``; empty for no message), evidence.
+#: A newly measured healthy shape is one more row above the last, with its
+#: fixture in tests/test_install_import_honesty.py. install.py
+#: ``_STRICT_IMPORT_SHAPES`` and install.ps1 ``$script:ShortfallShapes`` carry
+#: the same rows.
+STRICT_IMPORT_SHAPES = (
+    ("*", "FINISHED", "sent", "0", "0", "ok", "",
+     "healthy: 9.0.2 and 9.1.1, first import, identical re-import, edited "
+     "re-import, one existing plus one new; SM deleted then re-imported "
+     "(investigations/2026-12-14-content-import-reimport-envelopes.md)"),
+    ("SUPER_METRICS", "FINISHED", "0", "0", "0", "error", "license",
+     "8.18.7, every license expired: 1 and 16 sent, nothing counted "
+     "(investigations/2026-12-14-devel-8-18-import-shortfall-expired-license.md)"),
+    ("VIEW_DEFINITIONS", "FAILED", "0", "sent", "0", "error", "license",
+     "8.18.7, every license expired: 1 and 11 sent, all skipped (same note)"),
+    ("REPORT_DEFINITIONS", "FAILED", "0", "sent", "0", "error", "license",
+     "8.18.7, every license expired: 1 sent, skipped (same note)"),
+    ("*", "FINISHED", ">sent", "0", "0", "unconfirmed", "",
+     "unmeasured: more imported than sent, nothing skipped or failed"),
+    ("*", "*", "*", "*", "*", "error", "neutral",
+     "anything else: fewer imported than sent, a skip or a failure under "
+     "force=true, or a type state other than FINISHED; no healthy import or "
+     "re-import of it is measured"),
+)
+
+#: Appended to an error whose shape is a measured 8.18.7 expired-license
+#: signature (STRICT_IMPORT_SHAPES tail ``license``), when the instance could
+#: be 8.x. The license is the inferred cause (timing and a 403 on super metric
+#: create), not a proven one, and the wording says so.
 EXPIRED_LICENSE_HINT = (
-    "On Aria Operations 8.18.7 the same signatures came from an instance "
+    "On Aria Operations 8.18.7 the same signature came from an instance "
     "whose license had expired (inferred, not proven); check its license "
     "under Administration > Management > Licensing."
+)
+
+#: Appended to any other error for a strict type.
+NEUTRAL_IMPORT_TAIL = (
+    "Check on the instance which objects exist, and report it with the "
+    "import envelope."
 )
 
 #: The per-type ``state`` text shown in a message: a plain word, else this.
@@ -106,31 +135,124 @@ def _whole(value):
     return False
 
 
-def import_count_findings(result: dict, content_types=None) -> list:
+def _state_key(state) -> str:
+    """A per-type state as the shape table reads it: an absent, empty or
+    non-string state says nothing, so it reads as FINISHED."""
+    return state if isinstance(state, str) and state else "FINISHED"
+
+
+def _shape_counter_matches(pattern: str, value: int, sent: int) -> bool:
+    if pattern == "*":
+        return True
+    if pattern == "sent":
+        return value == sent
+    if pattern == ">sent":
+        return value > sent
+    return value == int(pattern)
+
+
+def strict_import_shape(content_type: str, state, counts) -> tuple:
+    """``(verdict, tail)`` from the first STRICT_IMPORT_SHAPES row matching
+    a strict type's result. *counts* is ``(sent, imported, skipped,
+    failed)``, whole numbers."""
+    sent, imported, skipped, failed = counts
+    key = _state_key(state)
+    for ct, st, imp, skp, fld, verdict, tail, _evidence in STRICT_IMPORT_SHAPES:
+        if ct not in ("*", content_type):
+            continue
+        if st != "*" and st != key:
+            continue
+        if (_shape_counter_matches(imp, imported, sent)
+                and _shape_counter_matches(skp, skipped, sent)
+                and _shape_counter_matches(fld, failed, sent)):
+            return verdict, tail
+    return "error", "neutral"  # unreachable: the last row matches everything
+
+
+def _tail_text(tail: str, license_hint: bool) -> str:
+    """The sentence after a strict-type error. The license hint only for its
+    measured signature, and only when the instance could be 8.x."""
+    if tail == "license" and license_hint:
+        return " " + EXPIRED_LICENSE_HINT
+    return " " + NEUTRAL_IMPORT_TAIL
+
+
+def _strict_counts(entries):
+    """``(state_entry, total, imported, skipped, failed)`` summed over one
+    strict type's summaries; *state_entry* is the first summary whose state
+    is not FINISHED (else the first). ``None`` when a counter is not a whole
+    number; *total* is None when a summary has none."""
+    state_entry = next((e for e in entries if _state_key(e.get("state")) != "FINISHED"),
+                       entries[0])
+    sums = [0, 0, 0, 0]
+    has_total = True
+    for e in entries:
+        counts = [_whole(e.get(k)) for k in ("total", "imported", "skipped", "failed")]
+        if any(c is False for c in counts):
+            return None
+        if e.get("total") is None:
+            has_total = False
+        sums = [a + b for a, b in zip(sums, counts)]
+    return (state_entry, sums[0] if has_total else None, sums[1], sums[2], sums[3])
+
+
+def strict_import_verdict(content_type: str, entries, sent: int,
+                          license_hint: bool = True) -> tuple:
+    """``(verdict, message)`` for a strict type's summaries (non-empty) and
+    the number of its objects the import carried: ``ok`` (empty message),
+    ``error``, ``unconfirmed``, or ``unreadable`` (a counter that is not a
+    whole number). The one rule: STRICT_IMPORT_SHAPES."""
+    ct = content_type
+    agg = _strict_counts(entries)
+    if agg is None:
+        state = next((e.get("state") for e in entries
+                      if _state_key(e.get("state")) != "FINISHED"), None)
+        if state is not None:
+            return ("error", import_state_message(ct, state, {}, tail=" " + NEUTRAL_IMPORT_TAIL))
+        return ("unreadable", import_uninterpretable_message(ct))
+    state_entry, total, imported, skipped, failed = agg
+    state = state_entry.get("state")
+    verdict, tail = strict_import_shape(ct, state, (sent, imported, skipped, failed))
+    if verdict == "ok":
+        return ("ok", "")
+    if verdict == "unconfirmed":
+        return ("unconfirmed",
+                f"{ct}: not confirmed imported: the import result says "
+                f"imported={imported} for the {sent} sent, none skipped or "
+                f"failed; more imported than sent is not a measured shape. "
+                f"Check on the instance which of them exist.")
+    text = _tail_text(tail, license_hint)
+    if _state_key(state) != "FINISHED":
+        return ("error", import_state_message(ct, state, state_entry, tail=text))
+    return ("error", import_not_imported_message(ct, sent, (total, imported, skipped, failed),
+                                                 tail=text))
+
+
+def import_count_findings(result: dict, content_types=None, license_hint: bool = True,
+                          sent=None) -> list:
     """``[(severity, contentType, message), ...]`` for a content import result.
 
     Only a FINISHED task is checked (a FAILED one reports its own failure).
-    Per summary:
+    A STRICT_IMPORT_TYPES type is judged by :func:`strict_import_verdict`
+    against ``sent[type]``, the number of its objects the import carried (an
+    ``error`` is a finding; counters that are not whole numbers are a
+    warning). Without a count in *sent*, its summed ``total`` stands in (the
+    factory's sync builders write the true count there), and a type with no
+    total is not judged here. For the other types:
 
     - a per-type ``state`` that is a non-empty string other than
-      ``FINISHED``: an error, whatever the counters say (8.18.7 with an
-      expired license: VIEW_DEFINITIONS and REPORT_DEFINITIONS
-      ``imported=0 skipped=N`` with type state ``FAILED`` under a FINISHED
-      task). An absent or empty state says nothing.
-
-    Then, per summary that carries ``total``:
-
-    - a counter that is not a whole number: a warning that the envelope
-      cannot be read.
+      ``FINISHED``: an error, whatever the counters say.
+    - a counter that is not a whole number (with a total): a warning that
+      the envelope cannot be read.
     - ``imported + skipped + failed < total``: objects the importer neither
       imported, skipped nor failed. On 8.18.7 and 9.0.2 a dashboard with a
       widget type the build does not know aborts the whole dashboards batch,
       and the task still reports FINISHED with ``imported=0 skipped=0
-      failed=0`` and no message; 8.18.7 with an expired license does the
-      same to super metrics. Severity from ``SHORTFALL_SEVERITY`` (default
-      warning).
-    - otherwise ``imported < total`` for a type in ``STRICT_IMPORT_TYPES``:
-      an error (the rest were skipped or failed).
+      failed=0`` and no message. Severity from ``SHORTFALL_SEVERITY``
+      (default warning).
+
+    *license_hint* False (the instance is known not to be 8.x) keeps the
+    8.18.7 expired-license hint off every message.
 
     The one definition of the check: every factory reader of a content
     import result calls it; the installer templates carry a pinned copy.
@@ -139,7 +261,9 @@ def import_count_findings(result: dict, content_types=None) -> list:
     if not isinstance(result, dict) or result.get("state") != "FINISHED":
         return []
     wanted = tuple(content_types) if content_types else None
+    sent = sent or {}
     found: dict = {}
+    strict: dict = {}
     for s in result.get("operationSummaries") or []:
         if not isinstance(s, dict):
             continue
@@ -147,6 +271,9 @@ def import_count_findings(result: dict, content_types=None) -> list:
         if not isinstance(ct, str):
             ct = "?"
         if wanted is not None and ct not in wanted:
+            continue
+        if ct in STRICT_IMPORT_TYPES:
+            strict.setdefault(ct, []).append(s)
             continue
         state = s.get("state")
         if isinstance(state, str) and state and state != "FINISHED":
@@ -162,15 +289,24 @@ def import_count_findings(result: dict, content_types=None) -> list:
         if imported + skipped + failed < total:
             severity = SHORTFALL_SEVERITY.get(ct, "warning")
             found[ct] = (severity, import_shortfall_message(ct, tuple(counts)))
-        elif ct in STRICT_IMPORT_TYPES and imported < total:
-            found[ct] = ("error", import_not_imported_message(ct, tuple(counts)))
+    for ct, entries in strict.items():
+        n = sent.get(ct)
+        if n is None:
+            agg = _strict_counts(entries)
+            if agg is not None and agg[1] is None:
+                if _state_key(agg[0].get("state")) == "FINISHED":
+                    continue
+                n = agg[2]
+            elif agg is not None:
+                n = agg[1]
+            else:
+                n = 0
+        verdict, msg = strict_import_verdict(ct, entries, n, license_hint)
+        if verdict == "error":
+            found[ct] = ("error", msg)
+        elif verdict == "unreadable":
+            found[ct] = ("warning", msg)
     return [(sev, ct, msg) for ct, (sev, msg) in sorted(found.items())]
-
-
-def _strict_tail(content_type: str) -> str:
-    """What to say after an error for one of STRICT_IMPORT_TYPES (the same
-    for each of them; the argument keeps the call sites uniform)."""
-    return " " + EXPIRED_LICENSE_HINT
 
 
 def _state_word(state) -> str:
@@ -181,9 +317,10 @@ def _state_word(state) -> str:
     return "an unrecognised value"
 
 
-def import_state_message(content_type: str, state, summary: dict) -> str:
+def import_state_message(content_type: str, state, summary: dict, tail=None) -> str:
     """The text for a per-type state other than FINISHED under a FINISHED
-    task. The installer templates carry the same text (pinned by a test)."""
+    task. *tail* None: the per-type default. The installer templates carry
+    the same text (pinned by a test)."""
     counts = [_whole(summary.get(k)) for k in ("total", "imported", "skipped", "failed")]
     shown = ""
     if summary.get("total") is not None and not any(c is False for c in counts):
@@ -193,44 +330,48 @@ def import_state_message(content_type: str, state, summary: dict) -> str:
     head = (f"{content_type}: the import result gives this content type the "
             f"state {_state_word(state)}, not FINISHED{shown}, while the task "
             f"reported FINISHED.")
-    if content_type in STRICT_IMPORT_TYPES:
-        return head + _strict_tail(content_type)
+    if tail is not None:
+        return head + tail
     if content_type == "DASHBOARDS":
         return head + " Check which dashboards exist on the instance."
-    return head + (" Check on the instance which objects exist, and report it "
-                   "with the import envelope.")
+    return head + " " + NEUTRAL_IMPORT_TAIL
 
 
-def import_not_imported_message(content_type: str, counts) -> str:
-    """The text for a STRICT_IMPORT_TYPES summary whose counters add up but
-    import fewer than ``total``. Same text in the installer templates."""
+def import_not_imported_message(content_type: str, sent: int, counts,
+                                tail: str = " " + NEUTRAL_IMPORT_TAIL) -> str:
+    """The text for a strict type whose result is not the healthy shape:
+    fewer imported than sent, or a skip or a failure. *counts* is ``(total,
+    imported, skipped, failed)``; *total* (None when absent) is shown only
+    when it differs from *sent*. Same text in the installer templates."""
     total, imported, skipped, failed = counts
+    note = "" if total is None or total == sent else f"; the result's total says {total}"
     return (
-        f"{content_type}: the import imported {imported} of {total} "
-        f"(skipped={skipped} failed={failed}), and the task still reported "
-        f"FINISHED. Under force=true, which this import sent, a healthy import "
-        f"counts every object as imported." + _strict_tail(content_type)
+        f"{content_type}: the import imported {imported} of the {sent} sent "
+        f"(skipped={skipped} failed={failed}{note}), and the task still "
+        f"reported FINISHED. Under force=true, which this import sent, no "
+        f"measured healthy import or re-import left an object of this type "
+        f"skipped, failed or not imported." + tail
     )
 
 
-def import_type_verdict(result: dict, content_type: str, sent: int) -> tuple:
+def import_type_verdict(result: dict, content_type: str, sent: int,
+                        license_hint: bool = True) -> tuple:
     """``(verdict, imported, message)`` for one content type of an import:
     whether to say it imported. *sent* is how many objects of that type the
     import carried.
 
-    - ``("ok", imported, "")``: the type's summaries carry whole-number
-      counters and ``imported`` equals ``total`` (or, with no ``total`` in
-      the result, equals *sent*). Measured healthy: every type ``imported
-      N of total N`` (9.0.2, 2026-12-14; DASHBOARDS also 8.18.7 and 9.0.2,
-      2026-11-13).
-    - ``("error", None, message)``: the task did not finish, or
-      :func:`import_count_findings` has an error for the type.
-    - ``("unconfirmed", None, message)``: the result does not say. No
-      summary for the type, a counter that is not a whole number, no
-      ``total`` and ``imported`` other than *sent*, ``imported`` above
-      ``total``, ``total`` 0 for objects sent, or (DASHBOARDS only) some
-      skipped. None of these shapes is measured; they are never "ok" and
-      never an error.
+    - ``("ok", imported, "")``: strict types, STRICT_IMPORT_SHAPES says
+      ``ok`` (state FINISHED, nothing skipped or failed, ``imported`` equal
+      to *sent*); other types, whole-number counters and ``imported`` equal
+      to ``total`` (with no ``total``, to *sent*), never for ``total`` 0
+      with objects sent.
+    - ``("error", None, message)``: the task did not finish, or the type's
+      result is an error (strict: the table; others:
+      :func:`import_count_findings`).
+    - ``("unconfirmed", None, message)``: the result does not say (no
+      summary for the type, a counter that is not a whole number, a shape
+      the table calls ``unconfirmed``, or, for a non-strict type,
+      ``imported`` other than ``total``). Never "ok" and never an error.
 
     Never "ok" from *sent* alone. The installer templates carry a pinned copy.
     """
@@ -240,9 +381,6 @@ def import_type_verdict(result: dict, content_type: str, sent: int) -> tuple:
         return ("error", None,
                 f"{ct}: the import task finished with the state "
                 f"{_state_word(state)}, not FINISHED.")
-    for sev, _ct, msg in import_count_findings(result, (ct,)):
-        if sev == "error":
-            return ("error", None, msg)
     entries = [s for s in result.get("operationSummaries") or []
                if isinstance(s, dict) and s.get("contentType") == ct]
     check = " Check on the instance which of them exist."
@@ -251,22 +389,30 @@ def import_type_verdict(result: dict, content_type: str, sent: int) -> tuple:
                 f"{ct}: not confirmed imported: the import result has no {ct} "
                 f"summary, so it does not say whether the {sent} sent were "
                 f"imported." + check)
-    imported = 0
-    total = 0
-    has_total = True
-    for s in entries:
-        got = _whole(s.get("imported"))
-        tot = s.get("total")
-        tot_n = _whole(tot) if tot is not None else 0
-        if got is False or tot_n is False:
+    if ct in STRICT_IMPORT_TYPES:
+        verdict, msg = strict_import_verdict(ct, entries, sent, license_hint)
+        if verdict == "ok":
+            return ("ok", sent, "")
+        if verdict == "unreadable":
             return ("unconfirmed", None,
                     f"{ct}: not confirmed imported: the import result's {ct} "
                     f"counters are not all whole numbers." + check)
-        imported += got
-        if tot is None:
+        return (verdict, None, msg)
+    for sev, _ct, msg in import_count_findings(result, (ct,), license_hint):
+        if sev == "error":
+            return ("error", None, msg)
+    sums = [0, 0, 0, 0]  # total, imported, skipped, failed
+    has_total = True
+    for s in entries:
+        counts = [_whole(s.get(k)) for k in ("total", "imported", "skipped", "failed")]
+        if any(c is False for c in counts):
+            return ("unconfirmed", None,
+                    f"{ct}: not confirmed imported: the import result's {ct} "
+                    f"counters are not all whole numbers." + check)
+        if s.get("total") is None:
             has_total = False
-        else:
-            total += tot_n
+        sums = [a + b for a, b in zip(sums, counts)]
+    total, imported, skipped, failed = sums
     if not has_total:
         if imported == sent:
             return ("ok", imported, "")
@@ -280,7 +426,7 @@ def import_type_verdict(result: dict, content_type: str, sent: int) -> tuple:
             f"imported={imported} of total {total} for the {sent} sent." + check)
 
 
-def expired_license_check(status, body, now_ms: int):
+def expired_license_check(status, body, now_ms):
     """``(count, latest_expiry_ms or None)`` when ``GET
     /api/deployment/licenses`` clearly says every license has expired, else
     None (the check is skipped; it never blocks).
@@ -288,10 +434,12 @@ def expired_license_check(status, body, now_ms: int):
     Clear means: HTTP 200, a JSON object whose ``solutionLicenses`` is a
     non-empty list of objects, each of them expired. An entry is expired when
     one of its ``statuses`` strings contains ``expired`` (any case; 8.18.7:
-    "License expired on Mon Dec 14 09:41:19 CST 2026"); an entry with no
-    status strings is expired when its ``expirationDate`` (epoch ms) is in
-    the past. 9.x answers 404 here (measured on 9.0.2 and 9.1.1).
-    Never reads or returns the license key.
+    "License expired on Mon Dec 14 09:41:19 CST 2026"). An entry with no
+    status strings is expired when its ``expirationDate`` (epoch ms) is before
+    *now_ms*, the server's time (the response ``Date`` header); with no
+    server time (*now_ms* None) that entry is unclear and the check is
+    skipped: the client clock is never the judge. 9.x answers 404 here
+    (measured on 9.0.2 and 9.1.1). Never reads or returns the license key.
     """
     if status != 200 or not isinstance(body, dict):
         return None
@@ -310,7 +458,7 @@ def expired_license_check(status, body, now_ms: int):
         if texts:
             expired = any("expired" in t.lower() for t in texts)
         else:
-            expired = date_ok and date < now_ms
+            expired = date_ok and now_ms is not None and date < now_ms
         if not expired:
             return None
         if date_ok and (latest is None or date > latest):
@@ -322,6 +470,20 @@ def expired_license_check(status, body, now_ms: int):
 _MAX_EPOCH_MS = 253402300799999
 
 
+def http_date_ms(value):
+    """Epoch ms from an HTTP ``Date`` header (RFC 1123), or None."""
+    from email.utils import parsedate_to_datetime
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        stamp = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if stamp is None or stamp.tzinfo is None:
+        return None
+    return int(stamp.timestamp() * 1000)
+
+
 def format_epoch_ms(ms) -> str:
     """``YYYY-MM-DD HH:MM UTC`` for an epoch-ms value, or "an unknown date"."""
     import datetime
@@ -331,10 +493,18 @@ def format_epoch_ms(ms) -> str:
     return stamp.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def license_refusal_message(count: int, latest_ms, kinds: str, again: str) -> str:
+#: Setting this to 1 lets a sync go ahead on an instance whose every license
+#: reads as expired (the cause is inferred, not proven): the refusal becomes
+#: a warning and the import result decides.
+LICENSE_OVERRIDE_ENV = "VCFOPS_IGNORE_EXPIRED_LICENSE"
+
+
+def license_refusal_message(count: int, latest_ms, kinds: str, again: str,
+                            override: str) -> str:
     """The refusal for an instance whose every license has expired. *kinds*
-    names what would have been imported; *again* is the retry step. The
-    installer templates carry the same text (pinned by a test)."""
+    names what would have been imported; *again* is the retry step;
+    *override* says how to go ahead anyway. The installer templates carry
+    the same text (pinned by a test)."""
     return (
         f"refused before import: every license on this instance has expired "
         f"({count} license(s), the latest expired on {format_epoch_ms(latest_ms)}; "
@@ -343,25 +513,72 @@ def license_refusal_message(count: int, latest_ms, kinds: str, again: str) -> st
         f"report definitions from content imports while reporting them "
         f"finished; the license as the cause is inferred, not proven. Nothing "
         f"was imported ({kinds}). Apply a valid license (Administration > "
-        f"Management > Licensing), then {again}."
+        f"Management > Licensing), then {again}. To import anyway and let the "
+        f"import result decide, {override}."
     )
 
 
-def expired_license_refusal(client: VCFOpsClient, kinds: str, again: str = "sync again"):
-    """The refusal text when every license on the instance has expired, else
-    None. Any failure to read or understand the answer returns None: this
-    check never blocks on its own uncertainty (the import result check is
-    what guarantees honesty)."""
+def license_override_message(count: int, latest_ms, kinds: str, override: str) -> str:
+    """The warning that replaces the refusal when the override is set.
+    Same text in the installer templates (pinned by a test)."""
+    return (
+        f"every license on this instance has expired ({count} license(s), the "
+        f"latest expired on {format_epoch_ms(latest_ms)}; GET "
+        f"/api/deployment/licenses). On Aria Operations 8.18.7 that went with "
+        f"super metrics, views and report definitions silently dropped from "
+        f"imports (inferred, not proven). Going ahead because {override} is "
+        f"set: {kinds} are imported and the import result decides."
+    )
+
+
+class LicenseCheck:
+    """What the license preflight learned. ``found``: ``(count,
+    latest_expiry_ms)`` when every license reads as expired, else None.
+    ``could_be_8x``: False only when the licenses endpoint answered 404, as
+    9.0.2 and 9.1.1 do (measured), so the 8.18.7 hint stays off."""
+
+    def __init__(self, found=None, could_be_8x=True):
+        self.found = found
+        self.could_be_8x = could_be_8x
+
+    def refusal(self, kinds: str, again: str = "sync again"):
+        """The refusal text, or None. None also when the override is set."""
+        if self.found is None or license_override_set():
+            return None
+        return license_refusal_message(self.found[0], self.found[1], kinds, again,
+                                       f"set {LICENSE_OVERRIDE_ENV}=1 and {again}")
+
+    def warning(self, kinds: str):
+        """The warning to print when the override let the sync go ahead."""
+        if self.found is None or not license_override_set():
+            return None
+        return license_override_message(self.found[0], self.found[1], kinds,
+                                        f"{LICENSE_OVERRIDE_ENV}=1")
+
+
+def license_preflight(client: VCFOpsClient) -> LicenseCheck:
+    """Read ``GET /api/deployment/licenses`` before a sync of super metrics,
+    views or reports. Any failure to read or understand the answer finds
+    nothing: this check never blocks on its own uncertainty (the import
+    result check is what guarantees honesty). "Now" is the response's
+    ``Date`` header, never the client clock."""
     try:
         r = client._request("GET", "/api/deployment/licenses")
         status = r.status_code
+        if status == 404:
+            return LicenseCheck(None, could_be_8x=False)
         body = r.json() if status == 200 else None
-        found = expired_license_check(status, body, int(time.time() * 1000))
+        headers = getattr(r, "headers", None) or {}
+        return LicenseCheck(expired_license_check(status, body,
+                                                  http_date_ms(headers.get("Date"))))
     except Exception:  # noqa: BLE001  unreadable is "not a clear all-expired"
-        return None
-    if found is None:
-        return None
-    return license_refusal_message(found[0], found[1], kinds, again)
+        return LicenseCheck()
+
+
+def license_override_set() -> bool:
+    """True when the operator set the sync override."""
+    import os
+    return os.environ.get(LICENSE_OVERRIDE_ENV, "").strip() == "1"
 
 
 def import_shortfalls(result: dict, content_types=None) -> dict:
@@ -388,9 +605,11 @@ def import_shortfalls(result: dict, content_types=None) -> dict:
     return short
 
 
-def import_shortfall_message(content_type: str, counts) -> str:
-    """The text for one shortfall. The installer templates carry the same
-    text verbatim (pinned by a test)."""
+def import_shortfall_message(content_type: str, counts, tail=None) -> str:
+    """The text for one shortfall of a non-strict type (strict types are
+    judged against the count sent, by :func:`strict_import_verdict`). *tail*
+    None: the per-type default. The installer templates carry the same text
+    verbatim (pinned by a test)."""
     total, imported, skipped, failed = counts
     missing = total - imported - skipped - failed
     head = (
@@ -399,6 +618,8 @@ def import_shortfall_message(content_type: str, counts) -> str:
         f"{missing} were neither imported, skipped nor failed, and the task "
         f"still reported FINISHED."
     )
+    if tail is not None:
+        return head + tail
     if content_type == "DASHBOARDS":
         return head + (
             " The likely cause is a widget type this instance's version "
@@ -408,8 +629,6 @@ def import_shortfall_message(content_type: str, counts) -> str:
             "'restoreData failed to import Dashboards'. Check which dashboards "
             "exist on the instance."
         )
-    if content_type in STRICT_IMPORT_TYPES:
-        return head + _strict_tail(content_type)
     return head + (
         f" What total counts for {content_type} has not been verified (no "
         f"healthy {content_type} import result with a total is recorded), so "
@@ -428,9 +647,12 @@ def import_uninterpretable_message(content_type: str) -> str:
     )
 
 
-def import_shortfall_errors(result: dict, content_types=None) -> list:
-    """The error-severity messages of :func:`import_count_findings`."""
-    return [m for sev, _ct, m in import_count_findings(result, content_types) if sev == "error"]
+def import_shortfall_errors(result: dict, content_types=None, license_hint: bool = True,
+                            sent=None) -> list:
+    """The error-severity messages of :func:`import_count_findings`; *sent*
+    is ``{contentType: objects carried}`` for the strict types."""
+    return [m for sev, _ct, m in import_count_findings(result, content_types, license_hint, sent)
+            if sev == "error"]
 
 
 def import_shortfall_warnings(result: dict, content_types=None) -> list:

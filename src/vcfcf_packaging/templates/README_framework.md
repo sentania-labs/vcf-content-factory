@@ -79,6 +79,14 @@ VIDB); the message lists the available sources and says no credential was
 sent.  Give a directory user as `user@domain` (UPN): a `DOMAIN\user` name
 is refused.
 
+**Known limit: the Suite API sign-in sends the name as typed.**  Before any
+UI sign-in, both installers sign in to the Suite API with the auth source
+exactly as given (the local spellings above become `Local`).  A local
+source's name in another language, which only the UI's lookup recognises,
+is sent to the Suite API unchanged, and how the Suite API answers that is
+not measured.  For a local account, give `Local` (or leave the auth source
+unset).
+
 > The auth-source landscape evolves with each Ops release. Watch this
 > README and the framework's documentation for updates.
 
@@ -108,6 +116,8 @@ Both scripts:
 - Accept environment variables (`VCFOPS_HOST`, `VCFOPS_USER`,
   `VCFOPS_PASSWORD`, `VCFOPS_AUTH_SOURCE`).
 - Support `--uninstall` / `-Uninstall` to remove all content.
+- Support `--ignore-expired-license` / `-IgnoreExpiredLicense` (see
+  "Expired license" below).
 - Exit 0 on success (possibly with an attention list at the end); 1 when
   the installer refuses before importing anything (the instance's version
   is below a measured floor for content in the bundle, every license on an
@@ -117,13 +127,21 @@ Both scripts:
   the import result shows as not imported (the run then ends on
   `ERROR: <type> were not imported`).
 
-**OK means the instance said so.**  A content type prints `OK  Imported N
-...` only when the import result's own count of imported objects equals the
-total it reports.  A type the result shows short, or with a state other
-than FINISHED, is an error (exit 2).  A result that does not say (no
-summary for the type, no total that matches what was sent) is listed as
-`NOT CONFIRMED` in the attention list and does not change the exit code:
-check on the instance which objects exist.
+**OK means the instance said so.**  For super metrics, views and report
+definitions, a content type prints `OK  Imported N ...` only when the import
+result gives it the state FINISHED, nothing skipped or failed, and an
+imported count equal to the number of objects the installer put in the
+import.  The result's own `total` is not used for these three types: on a
+healthy re-import it can differ from what was sent (measured on 9.0.2 and
+9.1.1, 2026-12-14).  Anything else is an error (exit 2), except more
+imported than sent, which is not a measured shape.  For dashboards, the
+imported count is compared with the result's total; fewer is an error.  A
+result that does not say (no summary for the type, a count that is not a
+number, more imported than sent) is listed as `NOT CONFIRMED` in the
+attention list and does not change the exit code: check on the instance
+which objects exist.  Dashboards imported while the views shipped with
+them were not are listed in the attention list too: their view widgets
+stay empty until the views exist.
 
 **Expired license (8.x).**  On Aria Operations 8.18.7, an instance whose
 license had expired dropped super metrics, views and report definitions
@@ -132,8 +150,14 @@ cause is inferred, not proven).  Before importing, the installer reads the
 instance's licenses; when every one has expired and the bundle carries
 those types, it refuses before importing anything and exits 1.  Apply a
 valid license (Administration > Management > Licensing) and run it again.
-A VCF Operations 9.x instance answers that request 404; the check is then
-skipped.
+To import anyway, run it again with `--ignore-expired-license`
+(`install.py`) or `-IgnoreExpiredLicense` (`install.ps1`): the refusal is
+then a `WARN` and an attention-list line, the import goes ahead, and the
+import result decides as above.  The refusal message names the flag.  A
+VCF Operations 9.x instance answers that request 404; the check is then
+skipped, and an import failure carries no license hint.  The installer
+takes the time from the server's `Date` header; without one, a license
+whose only sign of expiry is its date is not counted as expired.
 
 **Report elements an older version refuses.**  Some report template
 elements (the cover page font colour, `<FontColor>`) are refused by older
@@ -226,8 +250,10 @@ Report definitions are deleted via the Ext.Direct UI session endpoint
 whether or not it removed anything (a dashboard owned by another account
 is left in place), so the uninstaller lists the dashboards again afterwards.
 A dashboard still listed is reported as `NOT DELETED`, with its listed
-owner, and the run exits 2 (a delete by an account other than the
-dashboard's owner deletes nothing; measured on 8.18.7, 9.0.2 and 9.1.1).  Delete it in the VCF Operations UI (Manage
+owner, and the run exits 2.  A delete by an account other than the
+dashboard's owner deleted nothing on 8.18.7 and 9.0.2 (2026-12-14) and on
+9.1.1 (2026-11-18); an owner's delete that worked answered 200 with an
+HTML page on 9.0.2, so only the second listing decides.  Delete it in the VCF Operations UI (Manage
 Dashboards) signed in as that owner, then run the uninstall again.
 
 **Same-named dashboard copies are not deleted.**  When several dashboards

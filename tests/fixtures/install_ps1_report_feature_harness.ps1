@@ -48,7 +48,11 @@ $want = @(
     "Test-ReportsHaveFeatures", "Invoke-ReportFeaturePreflight", "Install-Reports",
     "Add-ImportShortfalls", "Get-ImportCountFindings", "ConvertTo-WholeCount",
     "Get-ImportShortfallMessage", "Get-ImportUninterpretableMessage",
-    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount")
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount",
+    # 2026-12-14 review: one shape table, judged against the count sent
+    "Get-EntryCounts", "Get-StateKey", "Test-ShapeCounter", "Get-StrictImportShape", "Get-TailText",
+    "Get-StrictCounts", "Get-StrictImportVerdict", "Get-CtxLicenseHint", "Add-ImportVerdict",
+    "Get-ViewsNotImportedMessage", "Get-LostImportReason", "Get-AttentionHeading", "Get-AttentionDoneLine")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {

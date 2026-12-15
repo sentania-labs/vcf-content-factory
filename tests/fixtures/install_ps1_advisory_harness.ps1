@@ -45,7 +45,11 @@ $want = @("Write-Ok", "Write-Warn", "Get-PropValue", "Get-BoundedNames",
           "Format-PyRepr", "Get-SessionUserName", "Get-DashboardDeleteBlockers",
           "Invoke-VerifiedDashboardDelete",
           # 2026-12-14: OK only from the result's own count; removals counted
-          "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount", "Write-OkRemoved")
+          "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount", "Write-OkRemoved",
+    # 2026-12-14 review: one shape table, judged against the count sent
+    "Get-EntryCounts", "Get-StateKey", "Test-ShapeCounter", "Get-StrictImportShape", "Get-TailText",
+    "Get-StrictCounts", "Get-StrictImportVerdict", "Get-CtxLicenseHint", "Add-ImportVerdict",
+    "Get-ViewsNotImportedMessage", "Get-LostImportReason", "Get-AttentionHeading", "Get-AttentionDoneLine")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -73,6 +77,13 @@ foreach ($a in $assignments) {
     }
 }
 if ($boundsFound -ne 2) { throw "expected 2 advisory bound assignments, found $boundsFound" }
+# The import verdict's shape table and texts (2026-12-14 review), replayed too.
+foreach ($a in $assignments) {
+    $left = $a.Left.Extent.Text
+    if ($left -like '$script:Shortfall*' -or $left -eq '$script:UnconfirmedPrefix') {
+        Invoke-Expression $a.Extent.Text
+    }
+}
 foreach ($a in $assignments) {
     if ($a.Left.Extent.Text -like '$script:Shortfall*') { Invoke-Expression $a.Extent.Text }
     if ($a.Left.Extent.Text -eq '$script:UnconfirmedPrefix') { Invoke-Expression $a.Extent.Text }
@@ -221,10 +232,14 @@ $script:StubImportResult = @'
 '@ | ConvertFrom-Json
 $ctx = New-Ctx
 Install-Dashboard $ctx
-Assert ($ctx.Advisories.Count -eq 2) "no-op import produces one advisory per content type"
-Assert ($ctx.Warnings.Count -eq 0) "advisories stay out of the exit-code warnings list"
+# Since the 2026-12-14 review the views are judged against the 2 the zip
+# carried: 0 imported, 1 skipped is an error (no measured healthy import
+# skips under force=true), not the all-skipped advisory.  The dashboards
+# keep their advisory.
+Assert ($ctx.Advisories.Count -eq 1) "no-op import: the dashboards advisory"
+Assert ($ctx.Warnings.Count -eq 1) "the views are an error"
+Assert ($ctx.Warnings[0].StartsWith("IMPORT SHORTFALL: VIEW_DEFINITIONS: the import imported 0 of the 2 sent (skipped=1 failed=0)")) "views judged against the count sent"
 Assert ($ctx.Advisories[0].Contains("skipped=1): [VCF CF] My Dash.")) "dashboard named in its advisory"
-Assert ($ctx.Advisories[1].Contains("CPU & Memory")) "views named in their advisory"
 # True for the force=true request this installer sends; no claim the
 # dashboard still exists (under the owner cause it was never created).
 Assert ($ctx.Advisories[0].Contains("sent force=true") -and $ctx.Advisories[0].Contains("does not apply")) "dashboard advisory rules out the create-only cause"
@@ -232,7 +247,6 @@ Assert ($ctx.Advisories[0].Contains("usermappings.json") -and $ctx.Advisories[0]
 Assert ($ctx.Advisories[0].Contains("restoreData failed to map Dashboard. File: <ownerId>")) "dashboard advisory names the log line"
 Assert ($ctx.Advisories[0].Contains("unexplained") -and $ctx.Advisories[0].Contains("import envelope")) "dashboard advisory says an unmatched skip is unexplained"
 Assert (-not $ctx.Advisories[0].Contains("NOT updated")) "dashboard advisory does not assert the object exists"
-Assert ($ctx.Advisories[1].Contains("view skip under force=true is unexplained") -and -not $ctx.Advisories[1].Contains("NOT updated")) "view advisory says the skip is unexplained"
 
 $script:StubImportResult = @'
 {"state":"FINISHED","operationSummaries":[
@@ -243,10 +257,12 @@ $ctx = New-Ctx
 Install-Dashboard $ctx
 # No all-skipped advisory for a partial skip.  Since 2026-12-14 a partial
 # skip is not OK either (under force=true every measured healthy import has
-# skipped 0): it is a NOT CONFIRMED attention line, never an error.
-Assert (@($ctx.Advisories | Where-Object { -not $_.StartsWith("NOT CONFIRMED: ") }).Count -eq 0) "a re-sync that imports 1 and skips 1 raises no all-skipped advisory"
-Assert ($ctx.Advisories.Count -ge 1) "and is not confirmed imported"
-Assert ($ctx.Warnings.Count -eq 0) "and changes no exit code"
+# skipped 0): the views, judged against the 2 sent, are an error, and the
+# dashboard (1 sent, 1 imported) is not a clean success because its views
+# were not imported.
+Assert (@($ctx.Advisories | Where-Object { $_.StartsWith("Import changed no ") }).Count -eq 0) "a re-sync that imports 1 and skips 1 raises no all-skipped advisory"
+Assert ($ctx.Advisories.Count -eq 1 -and $ctx.Advisories[0].StartsWith("Imported 1 dashboard(s), but the views shipped with them were not imported: ")) "and the dashboard says its views are missing"
+Assert ($ctx.Warnings.Count -eq 1 -and $ctx.Warnings[0].StartsWith("IMPORT SHORTFALL: VIEW_DEFINITIONS: ")) "and the views are an error"
 
 $script:StubImportResult = @'
 {"state":"FINISHED","operationSummaries":[
@@ -256,7 +272,7 @@ $script:StubImportResult = @'
 $ctx = New-Ctx
 Install-Dashboard $ctx
 # The fixture's views XML carries 2 ViewDefs and this envelope says 1 was
-# imported: since 2026-12-14 that is a NOT CONFIRMED line for the views,
+# imported: since the 2026-12-14 review that is an error for the views,
 # never an all-skipped advisory.
 $allSkipped = @($ctx.Advisories | Where-Object { -not $_.StartsWith("NOT CONFIRMED: ") })
 Assert ($allSkipped.Count -eq 1 -and $allSkipped[0].Contains("no dashboards")) "attribution is per content type"
@@ -548,7 +564,9 @@ Assert ((Get-SmGhostStateSkipCount -Result ('{"state":"FINISHED"}' | ConvertFrom
 $ghost = '{"operationSummaries":[{"contentType":"SUPER_METRICS","imported":0,"skipped":4,"failed":0,"state":"FINISHED"}]}' | ConvertFrom-Json
 Assert ((Get-SmGhostStateSkipCount -Result $ghost) -eq 4) "imported=0/skipped=4 is the ghost signature; skip count returned"
 $partial = '{"operationSummaries":[{"contentType":"SUPER_METRICS","imported":1,"skipped":3}]}' | ConvertFrom-Json
-Assert ((Get-SmGhostStateSkipCount -Result $partial) -eq 0) "imported>0 is a partial import, not ghost state"
+# 2026-12-14 review W1: any skip retries (a partial ghost state is possible
+# when only some super metrics are in it); the verdict reads the retry.
+Assert ((Get-SmGhostStateSkipCount -Result $partial) -eq 3) "a partial skip retries too"
 $clean = '{"operationSummaries":[{"contentType":"SUPER_METRICS","imported":4,"skipped":0}]}' | ConvertFrom-Json
 Assert ((Get-SmGhostStateSkipCount -Result $clean) -eq 0) "a clean import does not retry"
 $noCounts = '{"operationSummaries":[{"contentType":"SUPER_METRICS"}]}' | ConvertFrom-Json
@@ -557,7 +575,7 @@ Assert ((Get-SmGhostStateSkipCount -Result $noCounts) -eq 0) "summary with no co
 $multi = '{"operationSummaries":[{"contentType":"SUPER_METRICS","imported":0,"skipped":2},{"contentType":"SUPER_METRICS","imported":0,"skipped":3}]}' | ConvertFrom-Json
 Assert ((Get-SmGhostStateSkipCount -Result $multi) -eq 5) "skips summed across multiple SUPER_METRICS summaries"
 $multiMixed = '{"operationSummaries":[{"contentType":"SUPER_METRICS","imported":0,"skipped":2},{"contentType":"SUPER_METRICS","imported":1,"skipped":0}]}' | ConvertFrom-Json
-Assert ((Get-SmGhostStateSkipCount -Result $multiMixed) -eq 0) "any import across the summed summaries suppresses the retry"
+Assert ((Get-SmGhostStateSkipCount -Result $multiMixed) -eq 2) "skips are summed whatever was imported"
 
 # THE #114 GUARD.  Do not delete this assertion to make a generalisation pass.
 # #114 bisected the identical imported=0/skipped=N signature on DASHBOARDS and
@@ -596,6 +614,9 @@ function New-SmCtx {
             supermetrics = [pscustomobject]@{ file = "/b/sm.json" } } })
         Marker    = "m"
         OwnerId   = "u1"
+        # The verdict (2026-12-14) records into these.
+        Warnings   = [System.Collections.Generic.List[string]]::new()
+        Advisories = [System.Collections.Generic.List[string]]::new()
     }
 }
 function Invoke-SmInstall($results) {

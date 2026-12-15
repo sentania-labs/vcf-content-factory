@@ -113,7 +113,7 @@ def dashboard_delete_blockers(entry: dict, session_user: str | None) -> list[str
     an owner deletes a dashboard everyone else sees as locked. So only the
     listed owner differing from the session user is reported. A non-owner's
     delete was also measured leaving the dashboard in place on 8.18.7 and
-    9.0.2 (installer QA, 2026-12-14). *session_user* comes from ``/api/auth/currentuser``;
+    9.0.2 (``investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md``). *session_user* comes from ``/api/auth/currentuser``;
     when it is unknown the owner cannot be compared and nothing is reported.
     """
     if not listed_owner_differs(entry, session_user):
@@ -400,8 +400,11 @@ class VCFOpsUIClient:
         200 with the full config and deletes nothing. Use
         :meth:`delete_dashboards_verified` wherever the outcome matters.
         From an account that had never opened the UI, the first calls
-        answered 200 with the Struts error panel instead of JSON, so the
-        ``resp.json()`` below raises (cause not isolated). Measured but
+        answered 200 with the Struts error panel instead of JSON, and on
+        9.0.2 an owner's delete that worked answered 200 ``text/html``
+        (``investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md``
+        section 4): a non-JSON answer is not a failure, and returns ``{}``;
+        only the re-list says what happened. Measured but
         not implemented: an administrator removes another account's
         dashboard with ``dashboardShare.action`` ``discardDashboards``
         (``investigations/dashboard_delete_non_owner_2026-11-18.md``).
@@ -418,7 +421,8 @@ class VCFOpsUIClient:
             dashboards: list of (uuid, display_name) tuples.
 
         Returns:
-            The raw JSON response body (full dashboard configuration).
+            The JSON response body (full dashboard configuration), or ``{}``
+            when the answer is not JSON.
         """
         s, csrf = self._require_auth()
         tab_ids = [{"tabId": uid, "tabName": name} for uid, name in dashboards]
@@ -433,7 +437,10 @@ class VCFOpsUIClient:
             },
         )
         resp.raise_for_status()
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError:
+            return {}
 
     @property
     def username(self) -> str:

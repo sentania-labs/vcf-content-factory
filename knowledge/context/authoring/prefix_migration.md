@@ -283,7 +283,8 @@ not. A non-owner's delete, the built-in admin account included, answers HTTP
 200 and deletes nothing; the owner deletes, even a dashboard every other
 account sees as locked. `locked`, `edit` and `shared` are per-viewer:
 `locked: true` is how a non-owner sees a dashboard someone else owns and
-shared. The non-owner no-op is measured on 8.18.7, 9.0.2 and 9.1.1.
+shared. The non-owner no-op is measured on 8.18.7 and 9.0.2
+(`investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md`) and on 9.1.1 (the note above).
 
 A factory sync is owned by the built-in admin account whichever account runs
 it: the zip writes the importing user's id into the `L.v1` marker and the

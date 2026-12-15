@@ -136,12 +136,12 @@ class TestImportCountFindings:
             ("error", "DASHBOARDS", import_shortfall_message("DASHBOARDS", (2, 0, 0, 0)))]
 
     def test_measured_types_are_errors_the_rest_warn(self):
-        """2026-12-14: total counts the objects sent for SUPER_METRICS,
-        VIEW_DEFINITIONS and REPORT_DEFINITIONS too (9.0.2 1 of 1, 8.18.7
-        16 of 16), so their shortfall is an error like DASHBOARDS. A type
-        whose total is unverified (here the synthetic REPORTS) still warns."""
-        assert SHORTFALL_SEVERITY == {"DASHBOARDS": "error", "REPORT_DEFINITIONS": "error",
-                                      "SUPER_METRICS": "error", "VIEW_DEFINITIONS": "error"}
+        """2026-12-14: SUPER_METRICS, VIEW_DEFINITIONS and REPORT_DEFINITIONS
+        are judged by the shape table against the count sent (here none is
+        given, so the summed total stands in), an error when not healthy;
+        DASHBOARDS keeps its shortfall error. A type whose total is
+        unverified (here the synthetic REPORTS) still warns."""
+        assert SHORTFALL_SEVERITY == {"DASHBOARDS": "error"}
         env = _envelope(_summary("SUPER_METRICS", 3, imported=2),
                         _summary("REPORTS", 1), _summary("VIEW_DEFINITIONS", 2),
                         _summary("REPORT_DEFINITIONS", 1))
@@ -153,7 +153,9 @@ class TestImportCountFindings:
         assert "warning, not a failure" in msg and "Section" not in msg
         sm = import_count_findings(env, ("SUPER_METRICS",))[0][2]
         assert "has not been verified" not in sm and "warning" not in sm
-        assert "license had expired (inferred, not proven)" in sm
+        assert sm.startswith("SUPER_METRICS: the import imported 2 of the 3 sent")
+        # 2 of 3 is not a measured 8.18.7 signature: the neutral tail.
+        assert "license" not in sm and sm.endswith(dash_client.NEUTRAL_IMPORT_TAIL)
 
     def test_counts_that_add_up_are_not_flagged(self):
         assert import_count_findings(CLEAN) == []
@@ -239,13 +241,19 @@ class TestCmdSyncShortfall:
         assert mat == [["[VCF CF] Probe Section D1", "[VCF CF] Probe Plain D2"]]
 
     def test_a_view_shortfall_is_an_error(self, monkeypatch, tmp_path, capsys):
-        """2026-12-14: VIEW_DEFINITIONS is error severity (was a warning)."""
-        _stub_cli(monkeypatch, tmp_path, _envelope(_summary("DASHBOARDS", 2, imported=2),
-                                                   _summary("VIEW_DEFINITIONS", 2, imported=1)))
+        """2026-12-14: VIEW_DEFINITIONS fewer imported than the views the
+        sync sent is an error (was a warning)."""
+        dashboards = _stub_cli(monkeypatch, tmp_path, _envelope(
+            _summary("DASHBOARDS", 2, imported=2), _summary("VIEW_DEFINITIONS", 2, imported=1)))
+        views = [types.SimpleNamespace(name="[VCF CF] V1"), types.SimpleNamespace(name="[VCF CF] V2")]
+        monkeypatch.setattr(dash_cli, "_load", lambda args: (views, dashboards))
+        monkeypatch.setattr(dash_cli, "_column_corpus", lambda *a, **k: (
+            types.SimpleNamespace(resolver=lambda: types.SimpleNamespace(uuid_for=None)), 0))
+        monkeypatch.setattr(dash_cli, "_check_sm_referents_before_import", lambda *a, **k: False)
         monkeypatch.setattr(dash_cli, "_report_materialization", lambda *a, **k: 0)
         assert dash_cli.cmd_sync(_sync_args(tmp_path)) == 1
         err = capsys.readouterr().err
-        assert "ERROR: IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 1 of 2" in err
+        assert "ERROR: IMPORT SHORTFALL: VIEW_DEFINITIONS: the import imported 1 of the 2 sent" in err
 
     def test_clean_counts_say_nothing(self, monkeypatch, tmp_path, capsys):
         _stub_cli(monkeypatch, tmp_path, _envelope(_summary("DASHBOARDS", 2, imported=2)))
@@ -291,7 +299,7 @@ class TestHandlersShortfall:
         result = dash_handler.ViewsHandler().sync([str(tmp_path / "v.yaml")], object())
         assert [i.status for i in result.items] == ["failed"]
         assert result.items[0].message.startswith(
-            "IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 0 of 1")
+            "IMPORT SHORTFALL: VIEW_DEFINITIONS: the import imported 0 of the 1 sent")
 
 
 class TestStrictTypesFail:
@@ -308,7 +316,7 @@ class TestStrictTypesFail:
         result = sm_handler.SuperMetricsHandler().sync([str(tmp_path / "s.yaml")], session)
         assert [i.status for i in result.items] == ["failed"]
         assert result.items[0].message.startswith(
-            "IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 0 of 1")
+            "IMPORT SHORTFALL: SUPER_METRICS: the import imported 0 of the 1 sent")
 
     def _reports(self, monkeypatch, envelope):
         from vcfcf_reports import handler as rp_handler
@@ -322,10 +330,16 @@ class TestStrictTypesFail:
         return rp_handler.ReportsHandler().sync_loaded([rd], [], object())
 
     def test_reports_handler(self, monkeypatch, capsys):
-        result = self._reports(monkeypatch, _envelope(_summary("REPORT_DEFINITIONS", 2, imported=1)))
+        result = self._reports(monkeypatch, _envelope(_summary("REPORT_DEFINITIONS", 2)))
         assert [i.status for i in result.items] == ["failed"]
         assert result.items[0].message.startswith(
-            "IMPORT SHORTFALL: REPORT_DEFINITIONS: the import accounted for 1 of 2")
+            "IMPORT SHORTFALL: REPORT_DEFINITIONS: the import imported 0 of the 1 sent "
+            "(skipped=0 failed=0; the result's total says 2)")
+
+    def test_reports_handler_compares_with_the_count_sent(self, monkeypatch, capsys):
+        """One report sent, imported 1: healthy whatever total says."""
+        result = self._reports(monkeypatch, _envelope(_summary("REPORT_DEFINITIONS", 2, imported=1)))
+        assert [i.status for i in result.items] == ["ok"]
 
     def test_reports_handler_unverified_type_warns(self, monkeypatch, capsys):
         """A type whose total is unverified still only warns, and with no
@@ -616,12 +630,14 @@ class TestInstallPyEntryPoints:
         assert [i for i, _n in ctx["imported_dashboards"]] == ["dash-1", "dash-2"]
 
     def test_install_supermetrics_shortfall_is_an_error(self, install_mod, tmp_path, capsys):
-        ctx = self._ctx(install_mod, tmp_path, _envelope(_summary("SUPER_METRICS", 2, imported=1)))
+        env = _envelope(_summary("SUPER_METRICS", 2))
+        ctx = self._ctx(install_mod, tmp_path, env)
         install_mod._install_supermetrics(ctx)
         out = capsys.readouterr().out
-        assert ctx["warnings"] == ["IMPORT SHORTFALL: " + import_shortfall_message(
-            "SUPER_METRICS", (2, 1, 0, 0))]
-        assert "  ERROR  IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 1 of 2" in out
+        assert ctx["warnings"] == ["IMPORT SHORTFALL: " + dash_client.import_type_verdict(
+            env, "SUPER_METRICS", 1)[2]]
+        assert ("  ERROR  IMPORT SHORTFALL: SUPER_METRICS: the import imported 0 of the 1 sent "
+                "(skipped=0 failed=0; the result's total says 2)") in out
         assert "OK" not in out
 
     def test_install_reports_shortfall_is_an_error(self, install_mod, tmp_path, capsys):
@@ -629,7 +645,7 @@ class TestInstallPyEntryPoints:
         install_mod._install_reports(ctx)
         out = capsys.readouterr().out
         assert len(ctx["warnings"]) == 1
-        assert "  ERROR  IMPORT SHORTFALL: REPORT_DEFINITIONS: the import accounted for 0 of 1" in out
+        assert "  ERROR  IMPORT SHORTFALL: REPORT_DEFINITIONS: the import imported 0 of the 1 sent" in out
         assert "OK" not in out
 
     def test_install_reports_unverified_type_only_warns(self, install_mod, tmp_path, capsys):
@@ -719,7 +735,7 @@ def test_install_ps1_matches_the_factory(tmp_path, install_mod):
                      {"dash_json": install_dash, "import_result": _envelope(
                          _summary("DASHBOARDS", 2, imported=2))}],
         "other_installs": [
-            {"fn": "Install-Supermetrics", "import_result": _envelope(_summary("SUPER_METRICS", 2, imported=1))},
+            {"fn": "Install-Supermetrics", "import_result": _envelope(_summary("SUPER_METRICS", 2))},
             {"fn": "Install-Reports", "import_result": _envelope(_summary("REPORTS", 1))},
             {"fn": "Install-Supermetrics", "import_result": _envelope(_summary("SUPER_METRICS", 1, imported=1))},
             {"fn": "Install-Reports", "import_result": _envelope(_summary("REPORT_DEFINITIONS", 1, imported=1))},
@@ -769,7 +785,8 @@ def test_install_ps1_matches_the_factory(tmp_path, install_mod):
 
     sm, reports, sm_ok, reports_ok = by_kind["other"]
     # 2026-12-14: a SUPER_METRICS shortfall is an error (exit 2), no OK line.
-    sm_msg = "IMPORT SHORTFALL: " + import_shortfall_message("SUPER_METRICS", (2, 1, 0, 0))
+    sm_msg = "IMPORT SHORTFALL: " + dash_client.import_type_verdict(
+        _envelope(_summary("SUPER_METRICS", 2)), "SUPER_METRICS", 1)[2]
     assert sm["warnings"] == [sm_msg]
     assert "  ERROR  " + sm_msg in sm["lines"]
     assert not any(" OK " in ln or ln.startswith("  OK") for ln in sm["lines"])

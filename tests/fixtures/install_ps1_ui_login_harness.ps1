@@ -1,16 +1,24 @@
 # Behaviour harness for install.ps1's /ui/ login with an auth source
 # (2026-12-14): local spellings post the legacy form with no lookup; any other
 # source is resolved by name through getAuthSources before a credential is
-# posted; refusals name the sources and send nothing; no redirect is followed;
-# the server's answer never reaches a message raw.
+# posted; refusals name the sources and send nothing; only the seed GET
+# follows a redirect; the server's answer never reaches a message (kind and
+# size only).
 #
 # Two modes, chosen by the scenario's "mode":
 #   "scripted": Invoke-UiHttp is replaced by a stub answering from the
-#               scenario; Start-UISession runs as shipped.
+#               scenario; Start-UISession runs as shipped.  Also writes the
+#               login constants, for the parity test with install.py.
 #   "real":     the template's own Invoke-UiHttp (System.Net.Http) runs
 #               against the loopback server tests/test_install_ui_login_auth_source.py
-#               starts, to prove a 3xx is returned, not followed, and that
-#               cookies ride the session's container.
+#               starts, to prove a 3xx is returned, not followed, that
+#               cookies ride the session's container, that the seed follows
+#               redirects up to its limit, and which User-Agent is sent.
+#
+# "emulate51": true replaces ConvertFrom-Json with a proxy that passes
+# -NoEnumerate, which is how Windows PowerShell 5.1 emits a top-level JSON
+# array (one object, never enumerated), so a pwsh 7 host exercises the 5.1
+# parse path.
 #
 # Usage: <pwsh|powershell> -NoProfile -NonInteractive -ExecutionPolicy Bypass
 #        -File <this> <install.ps1> <scenario.json> <out.json>
@@ -44,12 +52,22 @@ if ($errors) { throw "install.ps1 has parse errors: $errors" }
 
 $scenario = Get-Content -LiteralPath $ScenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $mode = [string]$scenario.mode
+$emulate51 = [bool](Get-Member -InputObject $scenario -Name "emulate51") -and [bool]$scenario.emulate51
+if ($emulate51) {
+    # Defined after the scenario is read, so only the template's code sees it.
+    function ConvertFrom-Json {
+        param([Parameter(ValueFromPipeline = $true)]$InputObject)
+        process {
+            Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject -NoEnumerate
+        }
+    }
+}
 
 $want = @(
     "Get-PropValue", "Format-PyRepr", "Test-JsonObject", "Test-LocalAuthSource",
     "Resolve-AuthSource", "Get-PyStr", "Get-UiSourceNames", "Get-UiAuthSourceEntry",
-    "Get-UiLoginBody", "Get-UiSafeAnswer", "Get-UiRefusalMessage", "Close-UiHttp",
-    "Start-UISession", "Invoke-UiHttp")
+    "Get-UiLoginBody", "Get-UiAnswerKind", "Get-UiRefusalMessage", "Close-UiHttp",
+    "Start-UISession", "Invoke-UiHttp", "Invoke-UiSeed", "Get-UiUserAgent")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -71,12 +89,12 @@ foreach ($a in $assignments) {
     # By name: the functions also assign $script:UiHttp, and replaying those
     # would run a function body out of context.
     if (@('$script:LocalSpellings', '$script:UiRedirectSourceTypes', '$script:UiPageMarkers',
-          '$script:UiBodyMeanings') -ccontains $left) {
+          '$script:UiBodyMeanings', '$script:UiSeedMaxRedirects') -ccontains $left) {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }
 }
-if ($replayed -ne 4) { throw "expected 4 replayed constants, found $replayed" }
+if ($replayed -ne 5) { throw "expected 5 replayed constants, found $replayed" }
 $script:UiHttp = $null
 
 $SkipSslVerify = $false
@@ -93,6 +111,9 @@ if ($mode -eq "real") {
     $r1 = Invoke-UiHttp -Method GET -Uri "$base/seed"
     $r2 = Invoke-UiHttp -Method GET -Uri "$base/redirect-get"
     $r3 = Invoke-UiHttp -Method POST -Uri "$base/redirect-post" -Body "a=1&b=two"
+    $r4 = Invoke-UiSeed -Uri "$base/seed-redirect"
+    $loop = $null
+    try { $null = Invoke-UiSeed -Uri "$base/seed-loop" } catch { $loop = "threw" }
     Close-UiHttp
     $err = $null
     try {
@@ -102,8 +123,11 @@ if ($mode -eq "real") {
     }
     Close-UiHttp
     $results.Add([ordered]@{ kind = "real"; result = [ordered]@{
-        statuses = @($r1.Status, $r2.Status, $r3.Status)
+        statuses = @($r1.Status, $r2.Status, $r3.Status, $r4.Status)
+        location = $r2.Location
         set_cookie = @($r1.SetCookie)
+        loop = $loop
+        max_redirects = $script:UiSeedMaxRedirects
         closed = $err } })
 } else {
     foreach ($case in @($scenario.cases)) {
@@ -123,7 +147,8 @@ if ($mode -eq "real") {
             $sc = @()
             $raw = Get-PropValue $r "set_cookie"
             if ($raw) { $sc = @([string]$raw) }
-            return @{ Status = [int]$r.status; Content = [string](Get-PropValue $r "content"); SetCookie = $sc }
+            return @{ Status = [int]$r.status; Content = [string](Get-PropValue $r "content")
+                SetCookie = $sc; Location = $null }
         }
         $script:OpsHost = "ops.example.test"
         $script:User = [string]$case.user
@@ -144,6 +169,13 @@ if ($mode -eq "real") {
             resolved = $script:AuthSource; failed = $script:Failed
             csrf = $script:CsrfToken; calls = $seen.ToArray() } })
     }
+    $results.Add([ordered]@{ kind = "constants"; result = [ordered]@{
+        local_spellings = $script:LocalSpellings
+        redirect_source_types = $script:UiRedirectSourceTypes
+        page_markers = $script:UiPageMarkers
+        body_meanings = $script:UiBodyMeanings
+        seed_max_redirects = $script:UiSeedMaxRedirects
+        emulated = $emulate51 } })
 }
 
 $json = ConvertTo-Json -InputObject $results.ToArray() -Depth 20

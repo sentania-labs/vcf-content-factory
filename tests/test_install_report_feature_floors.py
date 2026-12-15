@@ -355,4 +355,4 @@ def test_attention_heading_is_true_for_an_omission(install_mod, capsys):
     for name in ("install.py", "install.ps1"):
         text = (TEMPLATES / name).read_text(encoding="utf-8")
         assert "content on the instance did not change" not in text, name
-        assert "(nothing failed, but these need a look):" in text, name
+        assert "(nothing failed, but these need a look)" in text, name

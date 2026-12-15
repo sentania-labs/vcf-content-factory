@@ -50,7 +50,11 @@ $want = @(
     # issue #369: Install-Reports asks whether the bundle's reports set a floored feature
     "Test-ReportsHaveFeatures",
     # 2026-12-14: OK only from the result's own count; a type state not FINISHED
-    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount")
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount",
+    # 2026-12-14 review: one shape table, judged against the count sent
+    "Get-EntryCounts", "Get-StateKey", "Test-ShapeCounter", "Get-StrictImportShape", "Get-TailText",
+    "Get-StrictCounts", "Get-StrictImportVerdict", "Get-CtxLicenseHint", "Add-ImportVerdict",
+    "Get-ViewsNotImportedMessage", "Get-LostImportReason")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -78,7 +82,7 @@ foreach ($a in $assignments) {
         $replayed++
     }
 }
-if ($replayed -ne 11) { throw "expected 11 replayed constants, found $replayed" }
+if ($replayed -ne 13) { throw "expected 13 replayed constants, found $replayed" }
 
 # Write-Fail exits the installer; here it records the message and throws a
 # marker the case loop catches, so one run can cover several cases.

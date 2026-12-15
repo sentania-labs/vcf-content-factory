@@ -98,15 +98,19 @@ class ReportsHandler(ContentHandler):
                     result.items.append(ItemResult(name=rd.name, status="failed", message=refusal))
                 return result
             # Every license expired (8.18.7): the import would drop the
-            # reports while reporting it finished. Refuse before sending; an
-            # unclear answer (9.x 404) skips this.
-            from vcfcf_dashboards.client import expired_license_refusal
-            license_refusal = expired_license_refusal(session, "report definitions")
+            # reports while reporting it finished. Refuse before sending,
+            # unless VCFOPS_IGNORE_EXPIRED_LICENSE=1; an unclear answer (9.x
+            # 404) skips this.
+            from vcfcf_dashboards.client import license_preflight
+            lic = license_preflight(session)
+            license_refusal = lic.refusal("report definitions")
             if license_refusal:
                 for rd in reports:
                     result.items.append(
                         ItemResult(name=rd.name, status="failed", message=license_refusal))
                 return result
+            if lic.warning("report definitions"):
+                print(f"WARNING: {lic.warning('report definitions')}", file=sys.stderr)
             user = get_current_user(session)
             marker = discover_marker_filename(session)
             blob = build_import_zip(
@@ -124,12 +128,13 @@ class ReportsHandler(ContentHandler):
 
         from vcfcf_dashboards.client import import_type_verdict
         print_import_count_warnings(api_result)
-        shortfall = " ".join(import_shortfall_errors(api_result))
+        shortfall = " ".join(import_shortfall_errors(
+            api_result, None, lic.could_be_8x, {"REPORT_DEFINITIONS": len(reports)}))
         # "ok" only when the result says every report sent was imported
-        # (imported == total). A task or type state other than FINISHED is a
-        # failure, not a warning.
+        # (imported equals the count sent, nothing skipped or failed). A task
+        # or type state other than FINISHED is a failure, not a warning.
         verdict, _n, verdict_msg = import_type_verdict(
-            api_result, "REPORT_DEFINITIONS", len(reports))
+            api_result, "REPORT_DEFINITIONS", len(reports), lic.could_be_8x)
         for rd in reports:
             if shortfall:
                 result.items.append(ItemResult(

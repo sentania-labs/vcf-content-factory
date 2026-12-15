@@ -191,7 +191,8 @@ class TestAdvisoryFeature:
         assert body.count("Write-AdvisoryTrailer -Advisories") == 2, (
             "the trailer prints in the warning branch and the success branch"
         )
-        assert "Done. No failures, but see the attention list at the end of this output." in body
+        assert "Write-Host (Get-AttentionDoneLine -Advisories $allAdvisories.ToArray())" in body
+        assert "Done. No failures, but see the attention list at the end of this output." in script_text
         assert "Done. All content installed successfully." in body
 
     def test_bounding_constants_match_python(self, script_text: str) -> None:

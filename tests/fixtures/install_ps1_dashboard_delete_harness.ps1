@@ -42,7 +42,7 @@ $want = @(
     "Write-Ok", "Write-Warn", "Get-PropValue", "Get-StatusCode",
     "Get-AllDashboards", "Format-PyRepr", "Get-SessionUserName",
     "Get-DashboardDeleteBlockers", "Invoke-VerifiedDashboardDelete", "Uninstall-Dashboards",
-    "Write-OkRemoved")
+    "Write-OkRemoved", "Remove-Dashboards")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -107,25 +107,24 @@ function Invoke-DashboardAction {
         }
         return [pscustomobject]@{ dashboards = (ConvertTo-Thumbs $script:State) }
     }
-    if ($action -eq "deleteTab") {
-        if ($script:DeleteRaises) { throw "deleteTab answered HTTP 500" }
-        $tabs = $FormFields["tabIds"] | ConvertFrom-Json
-        $ids = @($tabs | ForEach-Object { [string]$_.tabId })
-        $script:Sent.Add(@($ids))
-        $script:State = @($script:State | Where-Object {
-            -not (($ids -contains [string]$_.id) -and ($script:Deletable -contains [string]$_.id)) })
-        return [pscustomobject]@{ ok = $true }
-    }
     throw "unexpected mainAction $action"
 }
 
-function Remove-Dashboards {
-    # Same body shape as the template's, routed to the stub above.
-    param([object[]]$Dashboards)
-    $tabIds = ($Dashboards | ForEach-Object {
-        '{"tabId":"' + $_.id + '","tabName":"' + ($_.name -replace '"','\"') + '"}'
-    }) -join ","
-    Invoke-DashboardAction -FormFields @{ mainAction = "deleteTab"; tabIds = "[$tabIds]" } | Out-Null
+# The template's own Remove-Dashboards runs; its transport is this stub.  The
+# answer is 200 with the case's body: JSON config (a non-owner's no-op, and
+# an owner's delete on 9.1.1) or an HTML page (an owner's delete that worked
+# on 9.0.2, 2026-12-14).
+$script:DeleteAnswer = '{"dashboardConfig":{}}'
+function Invoke-DashboardActionRaw {
+    param([hashtable]$FormFields)
+    if ($FormFields["mainAction"] -ne "deleteTab") { throw "unexpected raw $($FormFields['mainAction'])" }
+    if ($script:DeleteRaises) { throw "deleteTab answered HTTP 500" }
+    $tabs = $FormFields["tabIds"] | ConvertFrom-Json
+    $ids = @($tabs | ForEach-Object { [string]$_.tabId })
+    $script:Sent.Add(@($ids))
+    $script:State = @($script:State | Where-Object {
+        -not (($ids -contains [string]$_.id) -and ($script:Deletable -contains [string]$_.id)) })
+    return @{ Status = 200; Content = $script:DeleteAnswer }
 }
 
 function Invoke-Api {
@@ -160,6 +159,9 @@ foreach ($case in @($scenario.cases)) {
     $script:BeforeRaw = $null
     $script:AfterRaw = $null
     $script:DeleteRaises = $false
+    $script:DeleteAnswer = '{"dashboardConfig":{}}'
+    $da = $case.PSObject.Properties["delete_answer"]
+    if ($null -ne $da -and $da.Value -eq "html") { $script:DeleteAnswer = "<html><body>ok</body></html>" }
     foreach ($k in @("before_raw", "after_raw", "delete")) {
         $prop = $case.PSObject.Properties[$k]
         if ($null -eq $prop -or $null -eq $prop.Value) { continue }

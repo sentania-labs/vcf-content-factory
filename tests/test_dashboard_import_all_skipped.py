@@ -152,8 +152,13 @@ class TestDashboardsHandlerSync:
         result = dash_handler.ViewsHandler().sync(
             [str(tmp_path / "views" / "v.yaml")], session=object()
         )
-        assert [i.status for i in result.items] == ["warn"]
-        assert "for VIEW_DEFINITIONS (imported=0 skipped=2)" in result.items[0].message
+        # Since the 2026-12-14 review the views are judged against the count
+        # sent: a skip under force=true is an error, not the all-skipped
+        # advisory (no measured healthy import or re-import skipped one;
+        # investigations/2026-12-14-content-import-reimport-envelopes.md).
+        assert [i.status for i in result.items] == ["failed"]
+        assert result.items[0].message.startswith(
+            "IMPORT SHORTFALL: VIEW_DEFINITIONS: the import imported 0 of the 1 sent (skipped=2 failed=0)")
 
 
 # ---------------------------------------------------------------------------
@@ -376,8 +381,12 @@ class TestMixedEnvelopeAttribution:
         _stub_cli_io(monkeypatch, _mixed_result(dash=(1, 0), views=(0, 2)), [dash])
         rc = dash_cli.cmd_sync(_sync_args(tmp_path))
         err = capsys.readouterr().err
-        assert rc == 0
-        assert "VIEW_DEFINITIONS" in err
+        # Since the 2026-12-14 review the views are judged against the count
+        # sent: a skip under force=true is an error, not the all-skipped
+        # advisory (no measured healthy import or re-import skipped one;
+        # investigations/2026-12-14-content-import-reimport-envelopes.md).
+        assert rc == 1
+        assert "IMPORT SHORTFALL: VIEW_DEFINITIONS" in err
         # The dashboard imported (imported=1); it must not be named as
         # affected, and must be reported as not affected.
         assert "affected DASHBOARDS content" not in err
@@ -393,11 +402,14 @@ class TestMixedEnvelopeAttribution:
         )
         install_mod._install_dashboards(ctx)
         out = capsys.readouterr().out
-        assert "Imported 1 dashboard" in out
-        assert "Import changed no views" in out
+        # Since the 2026-12-14 review the views are judged against the count
+        # sent: a skip under force=true is an error, not the all-skipped
+        # advisory (no measured healthy import or re-import skipped one;
+        # investigations/2026-12-14-content-import-reimport-envelopes.md).
+        # The dashboard keeps its own line, which says its views are missing.
+        assert "Imported 1 dashboard(s), but the views shipped with them were not imported" in out
         assert "Import changed no dashboards" not in out
-        # W-1: an advisory warning must not fail an install that succeeded.
-        assert ctx["warnings"] == []
+        assert [w.split(":", 2)[1].strip() for w in ctx["warnings"]] == ["VIEW_DEFINITIONS"]
 
     def test_install_template_flags_only_dashboards_when_views_imported(
         self, install_mod, tmp_path, capsys
@@ -617,7 +629,9 @@ def test_installer_view_warning_names_the_views(install_mod, tmp_path, capsys):
     )
     install_mod._install_dashboards(ctx)
     out = capsys.readouterr().out
-    assert "Import changed no views" in out
+    # Since the 2026-12-14 review the views' skip is an error; the dashboard
+    # line that says its views are missing names them.
+    assert "the views shipped with them were not imported: [VCF CF] Alpha, [VCF CF] Beta" in out
     assert "[VCF CF] Alpha" in out
     assert "[VCF CF] Beta" in out
 
@@ -1044,6 +1058,10 @@ def test_powershell_texts_match_the_factory_helper():
     ps_src = (_SRC / "vcfcf_packaging" / "templates" / "install.ps1").read_text()
     assert _ps_concat(ps_src, "dashSkipTail") == " " + skipped_import_advice("DASHBOARDS")
     assert _ps_concat(ps_src, "viewSkipTail") == " " + skipped_import_advice("VIEW_DEFINITIONS")
+    # Since the 2026-12-14 review a view skip is an error before this advice
+    # is reached (the count sent is always known); the text stays pinned
+    # while the code carries it.
+    _assert_view_advice(skipped_import_advice("VIEW_DEFINITIONS"))
 
 
 class TestSkippedImportAdvice:
@@ -1062,7 +1080,10 @@ class TestSkippedImportAdvice:
         result = dash_handler.ViewsHandler().sync(
             [str(tmp_path / "views" / "v.yaml")], session=object()
         )
-        _assert_view_advice(result.items[0].message)
+        # Since the 2026-12-14 review a view skip is an error judged against
+        # the count sent, not the all-skipped advice.
+        assert result.items[0].status == "failed"
+        assert "Under force=true, which this import sent" in result.items[0].message
 
     def test_cli_names_the_causes_per_flagged_type(
         self, monkeypatch, tmp_path, capsys
@@ -1082,9 +1103,10 @@ class TestSkippedImportAdvice:
             with_views=True,
         )
         install_mod._install_dashboards(ctx)
-        dash_adv, view_adv = ctx["advisories"]
+        (dash_adv,) = ctx["advisories"]
         _assert_dashboard_advice(dash_adv)
-        _assert_view_advice(view_adv)
         # Character-identical to the factory helper.
         assert dash_adv.endswith(" " + skipped_import_advice("DASHBOARDS"))
-        assert view_adv.endswith(" " + skipped_import_advice("VIEW_DEFINITIONS"))
+        # The views: an error since the 2026-12-14 review (sent 2, skipped 2).
+        (view_err,) = ctx["warnings"]
+        assert view_err.startswith("IMPORT SHORTFALL: VIEW_DEFINITIONS: the import imported 0 of the 2 sent")

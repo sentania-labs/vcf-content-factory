@@ -232,3 +232,14 @@ re-listing. Nothing else on either instance was touched.
   installers hard-code 1 there too). Not in this brief.
 - A reproduction of SM ghost state.
 - 8.18.7 behaviour with a valid license.
+
+## Follow-ups (tooling, 2026-12-14)
+
+- Both installers now write the true views count into `configuration.json`
+  (`install.py _install_dashboards` `n_views`, `install.ps1
+  Install-Dashboard` `$nViews`), and the verdict for SUPER_METRICS,
+  VIEW_DEFINITIONS and REPORT_DEFINITIONS compares `imported` with the count
+  sent, not with `total` (installers and the factory sync handlers).
+- The dashboards count is still hard-coded to 1 in both installers,
+  deliberately unchanged: whether DASHBOARDS `total` follows it is not
+  measured (above).

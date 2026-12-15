@@ -48,6 +48,12 @@
     check, and exit 2 when a dashboard waits on an adapter that is not
     installed. Same as install.py --skip-materialization-check.
 
+.PARAMETER IgnoreExpiredLicense
+    (Install mode) On an instance whose every license reads as expired,
+    import anyway (a warning and an attention line instead of the refusal);
+    the import result then decides. Same as install.py
+    --ignore-expired-license.
+
 .PARAMETER MaterializationWait
     (Install mode) Seconds to wait before the one re-check of dashboards
     still building (default 180, or VCFCF_MATERIALIZATION_WAIT_S; capped at
@@ -87,6 +93,7 @@ param(
     [switch]$SkipSslVerify = ($env:VCFOPS_VERIFY_SSL -eq 'false'),
     [switch]$SkipEnable,
     [switch]$SkipMaterializationCheck,
+    [switch]$IgnoreExpiredLicense,
     # Nullable so "not given" stays distinct from 0 and falls through to the
     # VCFCF_MATERIALIZATION_WAIT_S override, as install.py's default=None does.
     [Nullable[int]]$MaterializationWait = $null,
@@ -1899,9 +1906,9 @@ function Get-AllSkippedSummaries {
 
 function Get-SmGhostStateSkipCount {
     param($Result)
-    # Returns the number of skipped super metrics when the import shows the
-    # SM ghost-state signature, or 0 when it does not.  Non-zero means "retry
-    # the same zip once".
+    # Returns the number of skipped super metrics in the import result, or 0.
+    # Non-zero means "retry the same zip once"; the verdict is then taken from
+    # the retry's result.
     #
     # Ghost state: an SM row exists in the DB but never fully registered in the
     # internal SM catalog (typically a previous partial import).  The importer
@@ -1909,7 +1916,8 @@ function Get-SmGhostStateSkipCount {
     # the list API and the assign endpoint do not see it -- an enable call
     # 404s.  A second import of the same zip re-registers it.  Bisected and
     # documented at knowledge/context/wire-formats/wire_formats.md, section
-    # "SM ghost state".
+    # "SM ghost state".  Any skip, not only all of them: a five-SM bundle with
+    # two in ghost state reports imported=3 skipped=2.
     #
     # SUPER_METRICS ONLY, and this is evidence, not caution.  #114 bisected the
     # identical imported=0/skipped>0 signature on the DASHBOARDS and
@@ -1933,54 +1941,74 @@ function Get-SmGhostStateSkipCount {
     # Do not widen the contentType test here, and do not call this from
     # Install-Dashboard.
     #
-    # Mirrors install.py:_install_supermetrics exactly, including summing
-    # across multiple SUPER_METRICS summaries and treating "no SUPER_METRICS
-    # summary at all" as no-retry.  If one side changes, change both.
+    # Mirrors install.py _sm_skipped_count exactly (a counter that is not a
+    # whole number counts 0).  If one side changes, change both.
     if ($null -eq $Result) { return 0 }
-    $matched = $false
-    $totalImported = 0
-    $totalSkipped = 0
+    $totalSkipped = [long]0
     foreach ($entry in (Get-PropList $Result "operationSummaries")) {
-        if ($null -eq $entry) { continue }
-        if ([string](Get-PropValue $entry "contentType") -ne "SUPER_METRICS") { continue }
-        $matched = $true
-        $imp = Get-PropValue $entry "imported"
-        if ($imp) { $totalImported += [int]$imp }
-        $skp = Get-PropValue $entry "skipped"
-        if ($skp) { $totalSkipped += [int]$skp }
+        if ($null -eq $entry -or $entry -is [string] -or $entry -is [System.ValueType]) { continue }
+        $ct = Get-PropValue $entry "contentType"
+        if (-not ($ct -is [string] -and $ct -ceq "SUPER_METRICS")) { continue }
+        $skp = ConvertTo-WholeCount (Get-PropValue $entry "skipped")
+        if (-not ($skp -is [bool])) { $totalSkipped += [long]$skp }
     }
-    if (-not $matched) { return 0 }
-    if ($totalImported -eq 0 -and $totalSkipped -gt 0) { return $totalSkipped }
-    return 0
+    return $totalSkipped
 }
 
 # ---------------------------------------------------------------------------
 # Import result counters and widget-type floors (issue #199).  Parity with
-# install.py _SHORTFALL_SEVERITY, _whole, _import_count_findings,
-# _import_shortfall_message, _import_uninterpretable_message,
-# _record_import_shortfalls, _lost_import_lines, _parse_release_name,
-# _dashboard_widget_pairs, _import_check and _preflight_widget_floors, which
-# re-state the factory's vcfcf_dashboards.client and
-# vcfcf_core.dashboards.widget_versions; this script ships standalone.
-# tests/test_import_shortfall_and_widget_floor.py pins the texts.  If one
-# side changes, change both.
+# install.py _SHORTFALL_SEVERITY, _STRICT_IMPORT_SHAPES, _whole,
+# _strict_import_shape, _import_count_findings, _import_shortfall_message,
+# _import_uninterpretable_message, _record_import_shortfalls,
+# _lost_import_lines, _parse_release_name, _dashboard_widget_pairs,
+# _import_check and _preflight_widget_floors, which re-state the factory's
+# vcfcf_dashboards.client and vcfcf_core.dashboards.widget_versions; this
+# script ships standalone.  tests/test_import_shortfall_and_widget_floor.py
+# and tests/test_install_import_honesty.py pin the texts.  If one side
+# changes, change both.
 # ---------------------------------------------------------------------------
-# A shortfall is an error (exit 2) for the four types whose total is
-# measured to count the objects sent; every other type's is a warning that
-# changes no exit code.  For the strict types, fewer imported than total is
-# an error even when the rest were skipped or failed: under force=true, which
-# this installer sends, every measured healthy import counted every object as
-# imported.  Same tables as install.py and vcfcf_dashboards.client.
+# A DASHBOARDS shortfall is an error (exit 2); every other non-strict type's
+# is a warning that changes no exit code.  The strict types (super metrics,
+# views, reports) are judged by $script:ShortfallShapes alone.
 $script:ShortfallSeverity = @{
-    "DASHBOARDS"         = "error"
-    "REPORT_DEFINITIONS" = "error"
-    "SUPER_METRICS"      = "error"
-    "VIEW_DEFINITIONS"   = "error"
+    "DASHBOARDS" = "error"
 }
 $script:ShortfallStrictTypes = @("REPORT_DEFINITIONS", "SUPER_METRICS", "VIEW_DEFINITIONS")
-$script:ShortfallLicenseHint = ("On Aria Operations 8.18.7 the same signatures came from an instance " +
+# Every import-result shape a strict type is judged by, in one place; the
+# first matching row decides.  The counters are the type's summaries summed,
+# compared with the number of objects this installer put in the zip ("sent");
+# the result's total is not used (for views it is the configuration.json
+# "views" count, which this installer wrote as 1 until 2026-12-14).  Columns:
+# content type ("*" any strict type), per-type state ("FINISHED" also matches
+# an absent or empty state; "*" any), imported, skipped, failed ("sent"
+# equal to the count sent, "0", ">sent", "*" any), verdict, tail ("license":
+# the measured 8.18.7 expired-license signature; "neutral"; "" for none),
+# evidence.  A newly measured healthy shape is one more row above the last.
+# Same rows as install.py _STRICT_IMPORT_SHAPES.
+$script:ShortfallShapes = @(
+    ,@("*", "FINISHED", "sent", "0", "0", "ok", "",
+        ("healthy: 9.0.2 and 9.1.1, first import, identical re-import, edited " +
+         "re-import, one existing plus one new; SM deleted then re-imported " +
+         "(investigations/2026-12-14-content-import-reimport-envelopes.md)"))
+    ,@("SUPER_METRICS", "FINISHED", "0", "0", "0", "error", "license",
+        ("8.18.7, every license expired: 1 and 16 sent, nothing counted " +
+         "(investigations/2026-12-14-devel-8-18-import-shortfall-expired-license.md)"))
+    ,@("VIEW_DEFINITIONS", "FAILED", "0", "sent", "0", "error", "license",
+        "8.18.7, every license expired: 1 and 11 sent, all skipped (same note)")
+    ,@("REPORT_DEFINITIONS", "FAILED", "0", "sent", "0", "error", "license",
+        "8.18.7, every license expired: 1 sent, skipped (same note)")
+    ,@("*", "FINISHED", ">sent", "0", "0", "unconfirmed", "",
+        "unmeasured: more imported than sent, nothing skipped or failed")
+    ,@("*", "*", "*", "*", "*", "error", "neutral",
+        ("anything else: fewer imported than sent, a skip or a failure under " +
+         "force=true, or a type state other than FINISHED; no healthy import or " +
+         "re-import of it is measured"))
+)
+$script:ShortfallLicenseHint = ("On Aria Operations 8.18.7 the same signature came from an instance " +
     "whose license had expired (inferred, not proven); check its license " +
     "under Administration > Management > Licensing.")
+$script:ShortfallNeutralTail = ("Check on the instance which objects exist, and report it with the " +
+    "import envelope.")
 $script:ShortfallPrefix = "IMPORT SHORTFALL: "
 $script:UnconfirmedPrefix = "NOT CONFIRMED: "
 $script:WidgetTypeFloors = @{ "Section" = @(9, 1, 1) }
@@ -2014,14 +2042,71 @@ function ConvertTo-WholeCount {
     return $false
 }
 
+function Get-EntryCounts {
+    param($Entry)
+    # @(total, imported, skipped, failed) as longs, or $null when one is not
+    # a whole number.
+    $counts = New-Object 'long[]' 4
+    $i = 0
+    foreach ($k in @("total", "imported", "skipped", "failed")) {
+        $c = ConvertTo-WholeCount (Get-PropValue $Entry $k)
+        if ($c -is [bool]) { return $null }
+        $counts[$i] = [long]$c
+        $i++
+    }
+    return ,$counts
+}
+
+function Get-StateKey {
+    param($State)
+    # install.py _state_key: an absent, empty or non-string state reads as FINISHED.
+    if ($State -is [string] -and $State) { return $State }
+    return "FINISHED"
+}
+
+function Test-ShapeCounter {
+    param([string]$Pattern, [long]$Value, [long]$Sent)
+    if ($Pattern -ceq "*") { return $true }
+    if ($Pattern -ceq "sent") { return $Value -eq $Sent }
+    if ($Pattern -ceq ">sent") { return $Value -gt $Sent }
+    return $Value -eq [long]$Pattern
+}
+
+function Get-StrictImportShape {
+    param([string]$ContentType, $State, [long[]]$Counts)
+    # install.py _strict_import_shape: @(verdict, tail) from the first
+    # $script:ShortfallShapes row that matches.  $Counts is @(sent, imported,
+    # skipped, failed).
+    $key = Get-StateKey $State
+    foreach ($row in $script:ShortfallShapes) {
+        if ($row[0] -cne "*" -and $row[0] -cne $ContentType) { continue }
+        if ($row[1] -cne "*" -and $row[1] -cne $key) { continue }
+        if ((Test-ShapeCounter $row[2] $Counts[1] $Counts[0]) -and
+            (Test-ShapeCounter $row[3] $Counts[2] $Counts[0]) -and
+            (Test-ShapeCounter $row[4] $Counts[3] $Counts[0])) {
+            return ,@($row[5], $row[6])
+        }
+    }
+    return ,@("error", "neutral")
+}
+
+function Get-TailText {
+    param([string]$Tail, [bool]$LicenseHint)
+    # install.py _tail_text: the license hint only for its measured signature,
+    # and only when the instance could be 8.x.
+    if ($Tail -ceq "license" -and $LicenseHint) { return " " + $script:ShortfallLicenseHint }
+    return " " + $script:ShortfallNeutralTail
+}
+
 function Get-ImportShortfallMessage {
-    param([string]$ContentType, [long[]]$Counts)
+    param([string]$ContentType, [long[]]$Counts, $Tail = $null)
     $total = $Counts[0]; $imp = $Counts[1]; $skp = $Counts[2]; $fail = $Counts[3]
     $missing = $total - $imp - $skp - $fail
     $head = ("${ContentType}: the import accounted for $($total - $missing) of " +
         "$total (imported=$imp skipped=$skp failed=$fail); " +
         "$missing were neither imported, skipped nor failed, and the task " +
         "still reported FINISHED.")
+    if ($null -ne $Tail) { return $head + $Tail }
     if ($ContentType -ceq "DASHBOARDS") {
         return $head + (" The likely cause is a widget type this instance's version " +
             "cannot import (for example Section, measured failing on 8.18.7 " +
@@ -2029,9 +2114,6 @@ function Get-ImportShortfallMessage {
             "dashboard in the same import, and view-bridge.log shows " +
             "'restoreData failed to import Dashboards'. Check which dashboards " +
             "exist on the instance.")
-    }
-    if ($script:ShortfallStrictTypes -ccontains $ContentType) {
-        return $head + " " + $script:ShortfallLicenseHint
     }
     return $head + (" What total counts for $ContentType has not been verified (no " +
         "healthy $ContentType import result with a total is recorded), so " +
@@ -2055,73 +2137,135 @@ function Get-StateWord {
 }
 
 function Get-ImportStateMessage {
-    param([string]$ContentType, $State, $Entry)
+    param([string]$ContentType, $State, $Entry, $Tail = $null)
     # install.py _import_state_message: a per-type state other than FINISHED
     # under a FINISHED task.
     $shown = ""
     if ($null -ne (Get-PropValue $Entry "total")) {
-        $counts = @()
-        $bad = $false
-        foreach ($k in @("total", "imported", "skipped", "failed")) {
-            $c = ConvertTo-WholeCount (Get-PropValue $Entry $k)
-            if ($c -is [bool]) { $bad = $true } else { $counts += [long]$c }
-        }
-        if (-not $bad) {
+        $counts = Get-EntryCounts $Entry
+        if ($null -ne $counts) {
             $shown = " (imported=$($counts[1]) skipped=$($counts[2]) failed=$($counts[3]) of total $($counts[0]))"
         }
     }
     $head = ("${ContentType}: the import result gives this content type the " +
         "state $(Get-StateWord $State), not FINISHED$shown, while the task " +
         "reported FINISHED.")
-    if ($script:ShortfallStrictTypes -ccontains $ContentType) {
-        return $head + " " + $script:ShortfallLicenseHint
-    }
+    if ($null -ne $Tail) { return $head + $Tail }
     if ($ContentType -ceq "DASHBOARDS") { return $head + " Check which dashboards exist on the instance." }
-    return $head + (" Check on the instance which objects exist, and report it " +
-        "with the import envelope.")
+    return $head + " " + $script:ShortfallNeutralTail
 }
 
 function Get-ImportNotImportedMessage {
-    param([string]$ContentType, [long[]]$Counts)
-    # install.py _import_not_imported_message.
-    return ("${ContentType}: the import imported $($Counts[1]) of $($Counts[0]) " +
-        "(skipped=$($Counts[2]) failed=$($Counts[3])), and the task still reported " +
-        "FINISHED. Under force=true, which this import sent, a healthy import " +
-        "counts every object as imported. " + $script:ShortfallLicenseHint)
+    param([string]$ContentType, [long]$Sent, $Counts, $Tail = $null)
+    # install.py _import_not_imported_message.  $Counts is @(total, imported,
+    # skipped, failed); total ($null when absent) is shown only when it
+    # differs from $Sent.
+    if ($null -eq $Tail) { $Tail = " " + $script:ShortfallNeutralTail }
+    $note = ""
+    if ($null -ne $Counts[0] -and [long]$Counts[0] -ne $Sent) { $note = "; the result's total says $($Counts[0])" }
+    return ("${ContentType}: the import imported $($Counts[1]) of the $Sent sent " +
+        "(skipped=$($Counts[2]) failed=$($Counts[3])$note), and the task still " +
+        "reported FINISHED. Under force=true, which this import sent, no " +
+        "measured healthy import or re-import left an object of this type " +
+        "skipped, failed or not imported." + $Tail)
+}
+
+function Get-StrictCounts {
+    param([object[]]$Entries)
+    # install.py _strict_counts: @(stateEntry, total, imported, skipped,
+    # failed) summed over one strict type's summaries; stateEntry is the first
+    # whose state is not FINISHED (else the first).  $null when a counter is
+    # not a whole number; total is $null when a summary has none.
+    $stateEntry = $Entries[0]
+    foreach ($e in $Entries) {
+        if ((Get-StateKey (Get-PropValue $e "state")) -cne "FINISHED") { $stateEntry = $e; break }
+    }
+    $sums = New-Object 'long[]' 4
+    $hasTotal = $true
+    foreach ($e in $Entries) {
+        $c = Get-EntryCounts $e
+        if ($null -eq $c) { return $null }
+        if ($null -eq (Get-PropValue $e "total")) { $hasTotal = $false }
+        for ($i = 0; $i -lt 4; $i++) { $sums[$i] += $c[$i] }
+    }
+    $total = if ($hasTotal) { $sums[0] } else { $null }
+    return ,@($stateEntry, $total, $sums[1], $sums[2], $sums[3])
+}
+
+function Get-StrictImportVerdict {
+    param([string]$ContentType, [object[]]$Entries, [long]$Sent, [bool]$LicenseHint = $true)
+    # install.py _strict_import_verdict: @(verdict, message) for a strict
+    # type's summaries (non-empty) and the count this installer sent: "ok"
+    # (empty message), "error", "unconfirmed" or "unreadable" (a counter that
+    # is not a whole number).  The one rule: $script:ShortfallShapes.
+    $ct = $ContentType
+    $agg = Get-StrictCounts -Entries $Entries
+    if ($null -eq $agg) {
+        foreach ($e in $Entries) {
+            $st = Get-PropValue $e "state"
+            if ((Get-StateKey $st) -cne "FINISHED") {
+                return ,@("error", (Get-ImportStateMessage -ContentType $ct -State $st -Entry @{} `
+                    -Tail (" " + $script:ShortfallNeutralTail)))
+            }
+        }
+        return ,@("unreadable", (Get-ImportUninterpretableMessage -ContentType $ct))
+    }
+    $stateEntry = $agg[0]
+    $state = Get-PropValue $stateEntry "state"
+    $counts = New-Object 'long[]' 4
+    $counts[0] = $Sent; $counts[1] = $agg[2]; $counts[2] = $agg[3]; $counts[3] = $agg[4]
+    $shape = Get-StrictImportShape -ContentType $ct -State $state -Counts $counts
+    if ($shape[0] -ceq "ok") { return ,@("ok", "") }
+    if ($shape[0] -ceq "unconfirmed") {
+        return ,@("unconfirmed", ("${ct}: not confirmed imported: the import result says " +
+            "imported=$($agg[2]) for the $Sent sent, none skipped or failed; more " +
+            "imported than sent is not a measured shape. Check on the instance " +
+            "which of them exist."))
+    }
+    $text = Get-TailText -Tail $shape[1] -LicenseHint $LicenseHint
+    if ((Get-StateKey $state) -cne "FINISHED") {
+        return ,@("error", (Get-ImportStateMessage -ContentType $ct -State $state -Entry $stateEntry -Tail $text))
+    }
+    return ,@("error", (Get-ImportNotImportedMessage -ContentType $ct -Sent $Sent `
+        -Counts @($agg[1], $agg[2], $agg[3], $agg[4]) -Tail $text))
 }
 
 function Get-ImportCountFindings {
-    param($Result, [string[]]$ContentTypes = @())
+    param($Result, [string[]]$ContentTypes = @(), [bool]$LicenseHint = $true, $Sent = $null)
     # @( @(severity, contentType, message), ... ) for a FINISHED import result,
-    # sorted by content type (ordinal).  A FAILED task reports its own
-    # failure.  A per-type state other than FINISHED is an error (8.18.7 with
-    # an expired license: views and reports skipped=N, type state FAILED).
-    # Counters short of total are the only sign of a lost dashboards batch
-    # (8.18.7, 9.0.2: an unknown widget type) or of super metrics dropped by
-    # an 8.18.7 instance whose license expired.  Fewer imported than total is
-    # an error for the strict types.  Never throws.
+    # sorted by content type (ordinal); install.py _import_count_findings.
+    # Strict types by Get-StrictImportVerdict against $Sent[type] (without
+    # one, the summed total stands in, and a type with no total and state
+    # FINISHED is not judged); for the others a per-type state other than
+    # FINISHED is an error, and counters short of total are a lost batch
+    # (DASHBOARDS: an unknown widget type on 8.18.7 and 9.0.2) or a warning.
+    # A FAILED task reports its own failure.  Never throws.
     $found = @{}
     if ($null -eq $Result) { return ,@() }
     if ([string](Get-PropValue $Result "state") -cne "FINISHED") { return ,@() }
+    $strict = @{}
+    $strictOrder = [System.Collections.Generic.List[string]]::new()
     foreach ($entry in (Get-PropList $Result "operationSummaries")) {
         if ($null -eq $entry -or $entry -is [string] -or $entry -is [System.ValueType]) { continue }
         $ctRaw = Get-PropValue $entry "contentType"
         $ct = if ($ctRaw -is [string] -and $ctRaw) { $ctRaw } else { "?" }
         if ($ContentTypes -and $ContentTypes.Count -gt 0 -and ($ContentTypes -notcontains $ct)) { continue }
+        if ($script:ShortfallStrictTypes -ccontains $ct) {
+            if (-not $strict.ContainsKey($ct)) {
+                $strict[$ct] = [System.Collections.Generic.List[object]]::new()
+                $strictOrder.Add($ct)
+            }
+            $strict[$ct].Add($entry)
+            continue
+        }
         $stateRaw = Get-PropValue $entry "state"
         if ($stateRaw -is [string] -and $stateRaw -and $stateRaw -cne "FINISHED") {
             $found[$ct] = @("error", $ct, (Get-ImportStateMessage -ContentType $ct -State $stateRaw -Entry $entry))
             continue
         }
-        $totalRaw = Get-PropValue $entry "total"
-        if ($null -eq $totalRaw) { continue }
-        $counts = @()
-        $bad = $false
-        foreach ($k in @("total", "imported", "skipped", "failed")) {
-            $c = ConvertTo-WholeCount (Get-PropValue $entry $k)
-            if ($c -is [bool]) { $bad = $true } else { $counts += [long]$c }
-        }
-        if ($bad) {
+        if ($null -eq (Get-PropValue $entry "total")) { continue }
+        $counts = Get-EntryCounts $entry
+        if ($null -eq $counts) {
             $found[$ct] = @("warning", $ct, (Get-ImportUninterpretableMessage -ContentType $ct))
             continue
         }
@@ -2129,9 +2273,23 @@ function Get-ImportCountFindings {
             $sev = "warning"
             if ($script:ShortfallSeverity.ContainsKey($ct)) { $sev = $script:ShortfallSeverity[$ct] }
             $found[$ct] = @($sev, $ct, (Get-ImportShortfallMessage -ContentType $ct -Counts $counts))
-        } elseif (($script:ShortfallStrictTypes -ccontains $ct) -and $counts[1] -lt $counts[0]) {
-            $found[$ct] = @("error", $ct, (Get-ImportNotImportedMessage -ContentType $ct -Counts $counts))
         }
+    }
+    foreach ($ct in $strictOrder) {
+        $entries = $strict[$ct].ToArray()
+        $n = $null
+        if ($Sent -is [System.Collections.IDictionary] -and $Sent.Contains($ct)) { $n = [long]$Sent[$ct] }
+        if ($null -eq $n) {
+            $agg = Get-StrictCounts -Entries $entries
+            if ($null -eq $agg) { $n = [long]0 }
+            elseif ($null -eq $agg[1]) {
+                if ((Get-StateKey (Get-PropValue $agg[0] "state")) -ceq "FINISHED") { continue }
+                $n = [long]$agg[2]
+            } else { $n = [long]$agg[1] }
+        }
+        $v = Get-StrictImportVerdict -ContentType $ct -Entries $entries -Sent $n -LicenseHint $LicenseHint
+        if ($v[0] -ceq "error") { $found[$ct] = @("error", $ct, $v[1]) }
+        elseif ($v[0] -ceq "unreadable") { $found[$ct] = @("warning", $ct, $v[1]) }
     }
     [string[]]$keys = @($found.Keys)
     [Array]::Sort($keys, [System.StringComparer]::Ordinal)
@@ -2140,13 +2298,22 @@ function Get-ImportCountFindings {
     return ,$out.ToArray()
 }
 
+function Get-CtxLicenseHint {
+    param($Ctx)
+    # False only when the license preflight found the instance is not 8.x.
+    if ($Ctx -is [System.Collections.IDictionary] -and $Ctx.Contains("LicenseHint") -and
+        $null -ne $Ctx["LicenseHint"]) { return [bool]$Ctx["LicenseHint"] }
+    return $true
+}
+
 function Add-ImportShortfalls {
-    param($Ctx, $Result)
+    param($Ctx, $Result, $Sent = $null)
     # Print every finding.  Errors print as ERROR and go to $Ctx.Warnings
-    # (exit 2); warnings print as WARN and change nothing.  Returns the
-    # content types with an error.
+    # (exit 2); warnings print as WARN and change nothing.  $Sent is
+    # @{ contentType = objects this installer put in the zip } for the strict
+    # types.  Returns the content types with an error.
     $errors = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in (Get-ImportCountFindings -Result $Result)) {
+    foreach ($f in (Get-ImportCountFindings -Result $Result -LicenseHint (Get-CtxLicenseHint $Ctx) -Sent $Sent)) {
         if ($f[0] -ceq "error") {
             Write-Host "  ERROR  $($script:ShortfallPrefix)$($f[2])"
             $Ctx.Warnings.Add($script:ShortfallPrefix + $f[2])
@@ -2159,20 +2326,18 @@ function Add-ImportShortfalls {
 }
 
 function Get-ImportTypeVerdict {
-    param($Result, [string]$ContentType, [long]$Sent)
+    param($Result, [string]$ContentType, [long]$Sent, [bool]$LicenseHint = $true)
     # install.py _import_type_verdict: @{ Verdict; Imported; Message }.  "ok"
-    # only when the type's imported equals its total (or, with no total in the
-    # result, the count sent); "error" when the findings have an error for it;
-    # "unconfirmed" when the result does not say.  Never "ok" from the count
-    # sent alone.  Never throws.
+    # only when the result says so (strict types: $script:ShortfallShapes;
+    # others: imported equals total; no total: imported equals the count
+    # sent); "error" when the task did not finish or the findings have an
+    # error for it; "unconfirmed" when the result does not say.  Never "ok"
+    # from the count sent alone.  Never throws.
     $ct = $ContentType
     $state = if ($null -ne $Result) { Get-PropValue $Result "state" } else { $null }
     if ($null -eq $Result -or -not ($state -is [string] -and $state -ceq "FINISHED")) {
         return @{ Verdict = "error"; Imported = $null
             Message = "${ct}: the import task finished with the state $(Get-StateWord $state), not FINISHED." }
-    }
-    foreach ($f in (Get-ImportCountFindings -Result $Result -ContentTypes @($ct))) {
-        if ($f[0] -ceq "error") { return @{ Verdict = "error"; Imported = $null; Message = $f[2] } }
     }
     $check = " Check on the instance which of them exist."
     $entries = [System.Collections.Generic.List[object]]::new()
@@ -2186,21 +2351,32 @@ function Get-ImportTypeVerdict {
             Message = ("${ct}: not confirmed imported: the import result has no $ct " +
                 "summary, so it does not say whether the $Sent sent were imported." + $check) }
     }
-    $imported = [long]0
-    $total = [long]0
-    $hasTotal = $true
-    foreach ($e in $entries) {
-        $got = ConvertTo-WholeCount (Get-PropValue $e "imported")
-        $tot = Get-PropValue $e "total"
-        $totN = if ($null -ne $tot) { ConvertTo-WholeCount $tot } else { [long]0 }
-        if ($got -is [bool] -or $totN -is [bool]) {
+    if ($script:ShortfallStrictTypes -ccontains $ct) {
+        $v = Get-StrictImportVerdict -ContentType $ct -Entries $entries.ToArray() -Sent $Sent -LicenseHint $LicenseHint
+        if ($v[0] -ceq "ok") { return @{ Verdict = "ok"; Imported = $Sent; Message = "" } }
+        if ($v[0] -ceq "unreadable") {
             return @{ Verdict = "unconfirmed"; Imported = $null
                 Message = ("${ct}: not confirmed imported: the import result's $ct " +
                     "counters are not all whole numbers." + $check) }
         }
-        $imported += [long]$got
-        if ($null -eq $tot) { $hasTotal = $false } else { $total += [long]$totN }
+        return @{ Verdict = $v[0]; Imported = $null; Message = $v[1] }
     }
+    foreach ($f in (Get-ImportCountFindings -Result $Result -ContentTypes @($ct) -LicenseHint $LicenseHint)) {
+        if ($f[0] -ceq "error") { return @{ Verdict = "error"; Imported = $null; Message = $f[2] } }
+    }
+    $sums = New-Object 'long[]' 4
+    $hasTotal = $true
+    foreach ($e in $entries) {
+        $counts = Get-EntryCounts $e
+        if ($null -eq $counts) {
+            return @{ Verdict = "unconfirmed"; Imported = $null
+                Message = ("${ct}: not confirmed imported: the import result's $ct " +
+                    "counters are not all whole numbers." + $check) }
+        }
+        if ($null -eq (Get-PropValue $e "total")) { $hasTotal = $false }
+        for ($i = 0; $i -lt 4; $i++) { $sums[$i] += $counts[$i] }
+    }
+    $total = $sums[0]; $imported = $sums[1]
     if (-not $hasTotal) {
         if ($imported -eq $Sent) { return @{ Verdict = "ok"; Imported = $imported; Message = "" } }
         return @{ Verdict = "unconfirmed"; Imported = $null
@@ -2223,6 +2399,33 @@ function Add-ImportUnconfirmed {
     if ($null -ne $Ctx["Advisories"]) { $Ctx.Advisories.Add($script:UnconfirmedPrefix + $Message) }
 }
 
+function Add-ImportVerdict {
+    param($Ctx, $Verdict, [string]$OkText)
+    # install.py _record_verdict: OK, an error (exit 2, like a shortfall), or
+    # NOT CONFIRMED (attention list).  $OkText's {n} is the count imported.
+    # Returns $true when it was OK.
+    if ($Verdict.Verdict -ceq "ok") {
+        Write-Ok ($OkText.Replace("{n}", [string]$Verdict.Imported))
+        return $true
+    }
+    if ($Verdict.Verdict -ceq "error") {
+        Write-Host "  ERROR  $($script:ShortfallPrefix)$($Verdict.Message)"
+        $Ctx.Warnings.Add($script:ShortfallPrefix + $Verdict.Message)
+        return $false
+    }
+    Add-ImportUnconfirmed -Ctx $Ctx -Message $Verdict.Message
+    return $false
+}
+
+function Get-ViewsNotImportedMessage {
+    param($NDashboards, [string[]]$ViewNames)
+    # install.py _views_not_imported_message.
+    $named = if ($ViewNames -and $ViewNames.Count -gt 0) { $ViewNames -join ", " } else { "view(s)" }
+    return ("Imported $NDashboards dashboard(s), but the views shipped with " +
+        "them were not imported: $named. Widgets that show those views " +
+        "stay empty until the views exist.")
+}
+
 function Get-ViewDefCount {
     param([string]$ViewsXml)
     # install.py _count_view_defs: the VIEW_DEFINITIONS count sent.
@@ -2230,23 +2433,46 @@ function Get-ViewDefCount {
     return ([regex]::Matches($ViewsXml, '<ViewDef[\s>/]')).Count
 }
 
+function Get-LostImportReason {
+    param([string]$ContentType, [string]$Finding)
+    # install.py _lost_import_reason: why a type was not imported, from what
+    # was found.
+    $m = [regex]::Match($Finding, 'the state ([A-Za-z_]{1,40}|an unrecognised value), not FINISHED')
+    $word = if ($m.Success) { $m.Groups[1].Value } else { "an unrecognised value" }
+    if ($Finding.StartsWith("the import accounted for ", [System.StringComparison]::Ordinal)) {
+        if ($ContentType -ceq "DASHBOARDS") {
+            return ("the import accounted for fewer dashboards than it carried, " +
+                "most likely because one of them uses a widget type this VCF " +
+                "Operations version cannot import")
+        }
+        return ("the import result accounted for fewer of them than it carried, " +
+            "although the task reported FINISHED")
+    }
+    if ($Finding.StartsWith("the import imported ", [System.StringComparison]::Ordinal)) {
+        return ("the import result shows fewer imported than it carried (the " +
+            "rest skipped or failed), although the task reported FINISHED")
+    }
+    if ($Finding.StartsWith("the import result gives this content type the state ", [System.StringComparison]::Ordinal)) {
+        return "the import result gives them the state $word, although the task reported FINISHED"
+    }
+    if ($Finding.StartsWith("the import task finished with the state ", [System.StringComparison]::Ordinal)) {
+        return "the import task finished with the state $word"
+    }
+    return "the import result does not show them imported"
+}
+
 function Get-LostImportLines {
     param([string[]]$Lost)
-    # The closing lines of a run with error-severity shortfalls, as
-    # install.py _lost_import_lines.
+    # The closing lines of a run with error-severity findings, as install.py
+    # _lost_import_lines: one per content type, with what was found.
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($w in $Lost) {
-        $ct = $w.Substring($script:ShortfallPrefix.Length).Split(":")[0]
-        if ($ct -ceq "DASHBOARDS") {
-            $why = ("the import accounted for fewer dashboards than it carried, " +
-                "most likely because one of them uses a widget type this VCF " +
-                "Operations version cannot import (see IMPORT SHORTFALL above). " +
-                "Waiting or refreshing will not bring them back.")
-        } else {
-            $why = ("the import result shows fewer imported than it carried, " +
-                "although the task reported FINISHED (see IMPORT SHORTFALL " +
-                "above). Waiting or refreshing will not bring them back.")
-        }
+        $rest = $w.Substring($script:ShortfallPrefix.Length)
+        $at = $rest.IndexOf(": ", [System.StringComparison]::Ordinal)
+        if ($at -ge 0) { $ct = $rest.Substring(0, $at); $finding = $rest.Substring($at + 2) }
+        else { $ct = $rest; $finding = "" }
+        $why = ((Get-LostImportReason -ContentType $ct -Finding $finding) +
+            " (see IMPORT SHORTFALL above). Waiting or refreshing will not bring them back.")
         $lines.Add("ERROR: $ct were not imported: $why")
     }
     if ($lines.Count -gt 0) { $lines.Insert(0, "") }
@@ -2666,15 +2892,19 @@ function Invoke-ReportFeaturePreflight {
 
 # ---------------------------------------------------------------------------
 # Expired-license preflight (8.x).  install.py _expired_license_check,
-# _format_epoch_ms, _license_refusal_message and _preflight_license, which
-# re-state the factory's vcfcf_dashboards.client; this script ships
-# standalone.  Measured on Aria Operations 8.18.7 (2026-12-14): after its only
-# license expired, the instance dropped every super metric, view and report
-# definition from a content import while the task reported FINISHED (the
-# license as the cause is inferred, not proven).  Only a clear "every
-# license expired" refuses; a 404 (9.x) or any other answer skips the check.
+# _http_date_ms, _format_epoch_ms, _license_refusal_message,
+# _license_override_message and _preflight_license, which re-state the
+# factory's vcfcf_dashboards.client; this script ships standalone.  Measured
+# on Aria Operations 8.18.7 (2026-12-14): after its only license expired, the
+# instance dropped every super metric, view and report definition from a
+# content import while the task reported FINISHED (the license as the cause
+# is inferred, not proven).  Only a clear "every license expired" refuses,
+# and -IgnoreExpiredLicense turns that into a warning; a 404 (9.0.2 and
+# 9.1.1, measured) also means no 8.18.7 hint on any import message; any
+# other answer skips the check.
 # ---------------------------------------------------------------------------
 $script:LicenseMaxEpochMs = [long]253402300799999
+$script:LicenseOverrideFlag = "-IgnoreExpiredLicense"
 $script:LicenseGatedKeys = @(
     @("supermetrics", "super metrics"),
     @("views", "views"),
@@ -2702,9 +2932,11 @@ function Test-JsonObject {
 }
 
 function Test-ExpiredLicense {
-    param($Status, $Body, [long]$NowMs)
+    param($Status, $Body, $NowMs)
     # install.py _expired_license_check: @{ Count; Latest } when every license
-    # has expired, else $null.  Never reads the license key.
+    # has expired, else $null.  An entry with no status text needs the
+    # server's time ($NowMs, from the response Date header); with $null it is
+    # unclear and the check is skipped.  Never reads the license key.
     if ($Status -ne 200 -or -not (Test-JsonObject $Body)) { return $null }
     $lic = Get-RawMember $Body "solutionLicenses"
     if ($lic -isnot [System.Array] -or $lic.Count -eq 0) { return $null }
@@ -2721,12 +2953,28 @@ function Test-ExpiredLicense {
             $expired = $false
             foreach ($t in $texts) { if ($t.ToLowerInvariant().Contains("expired")) { $expired = $true } }
         } else {
-            $expired = $dateOk -and [long]$date -lt $NowMs
+            $expired = $dateOk -and $null -ne $NowMs -and [long]$date -lt [long]$NowMs
         }
         if (-not $expired) { return $null }
         if ($dateOk -and ($null -eq $latest -or [long]$date -gt $latest)) { $latest = [long]$date }
     }
     return @{ Count = $lic.Count; Latest = $latest }
+}
+
+function ConvertFrom-HttpDate {
+    param($Value)
+    # install.py _http_date_ms: epoch ms from an HTTP Date header (RFC 1123,
+    # GMT), or $null.  The client clock is never used in its place.
+    if (-not ($Value -is [string]) -or -not $Value.Trim()) { return $null }
+    $parsed = [DateTime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor
+        [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if (-not [DateTime]::TryParseExact($Value.Trim(), "r",
+            [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+        return $null
+    }
+    $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
+    return [long][Math]::Floor(($parsed - $epoch).TotalMilliseconds)
 }
 
 function Format-EpochMs {
@@ -2741,7 +2989,7 @@ function Format-EpochMs {
 }
 
 function Get-LicenseRefusalMessage {
-    param([int]$Count, $LatestMs, [string]$Kinds, [string]$Again)
+    param([int]$Count, $LatestMs, [string]$Kinds, [string]$Again, [string]$Override)
     # install.py _license_refusal_message.
     return ("refused before import: every license on this instance has expired " +
         "($Count license(s), the latest expired on $(Format-EpochMs $LatestMs); " +
@@ -2750,17 +2998,67 @@ function Get-LicenseRefusalMessage {
         "report definitions from content imports while reporting them " +
         "finished; the license as the cause is inferred, not proven. Nothing " +
         "was imported ($Kinds). Apply a valid license (Administration > " +
-        "Management > Licensing), then $Again.")
+        "Management > Licensing), then $Again. To import anyway and let the " +
+        "import result decide, $Override.")
+}
+
+function Get-LicenseOverrideMessage {
+    param([int]$Count, $LatestMs, [string]$Kinds, [string]$Override)
+    # install.py _license_override_message.
+    return ("every license on this instance has expired ($Count license(s), the " +
+        "latest expired on $(Format-EpochMs $LatestMs); GET " +
+        "/api/deployment/licenses). On Aria Operations 8.18.7 that went with " +
+        "super metrics, views and report definitions silently dropped from " +
+        "imports (inferred, not proven). Going ahead because $Override is " +
+        "set: $Kinds are imported and the import result decides.")
+}
+
+function Invoke-LicenseRequest {
+    # GET /api/deployment/licenses: @{ Status; Body; Date }.  Invoke-WebRequest,
+    # not Invoke-Api, because the refusal needs the server's Date header.  A
+    # non-2xx answer throws on both editions; its status is read from the
+    # exception and its body is not needed.
+    $params = @{
+        Method          = "GET"
+        Uri             = "$script:BaseUrl/api/deployment/licenses"
+        Headers         = @{ "Accept" = "application/json"
+                             "Authorization" = "vRealizeOpsToken $script:Token" }
+        UseBasicParsing = $true
+    }
+    if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
+        $params["SkipCertificateCheck"] = $true
+    }
+    try {
+        $r = Invoke-WebRequest @params
+    } catch {
+        $code = $null
+        try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+        return @{ Status = $code; Body = $null; Date = $null }
+    }
+    $date = $r.Headers["Date"]
+    if ($date -is [System.Array]) { $date = if ($date.Count -gt 0) { [string]$date[0] } else { $null } }
+    # One assignment, then the value: a top-level JSON array must not reach
+    # @() whole (Windows PowerShell 5.1 emits it as one object).
+    $body = ConvertFrom-Json -InputObject ([string]$r.Content)
+    return @{ Status = [int]$r.StatusCode; Body = $body; Date = $date }
 }
 
 function Invoke-LicensePreflight {
-    param([object[]]$Bundles)
+    param([object[]]$Bundles, [bool]$Ignore = $false)
     # install.py _preflight_license: before anything is imported, refuse the
     # run (exit 1) when a selected bundle carries super metrics, views or
     # reports and every license on the instance has expired.  The whole run,
     # not those types alone: the views ship in the dashboards' own import, and
-    # dashboards without their views install broken.  Any request failure or
-    # unclear answer skips the check.
+    # dashboards without their views install broken.  With $Ignore
+    # (-IgnoreExpiredLicense) the refusal is a WARN and an attention line
+    # instead, and the import result decides.  Any request failure or unclear
+    # answer skips the check.  A 401 re-authenticates once (as install.py's
+    # client does); a failed re-authentication stops the run.
+    #
+    # Returns @{ LicenseHint; Note }: LicenseHint is $false only when the
+    # endpoint answered 404, as 9.0.2 and 9.1.1 do (measured); Note is the
+    # attention line or $null.
+    $none = @{ LicenseHint = $true; Note = $null }
     $kinds = [System.Collections.Generic.List[string]]::new()
     foreach ($pair in $script:LicenseGatedKeys) {
         foreach ($b in $Bundles) {
@@ -2773,21 +3071,55 @@ function Invoke-LicensePreflight {
             }
         }
     }
-    if ($kinds.Count -eq 0) { return }
+    if ($kinds.Count -eq 0) { return $none }
     $found = $null
-    try {
-        $r = Invoke-Api -Method GET -Path "/api/deployment/licenses"
-        $sc = Get-StatusCode $r
-        $body = if ($sc -eq 200) { $r } else { $null }
-        $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
-        $now = [long][Math]::Floor(([DateTime]::UtcNow - $epoch).TotalMilliseconds)
-        $found = Test-ExpiredLicense -Status $sc -Body $body -NowMs $now
-    } catch {
-        return
+    try { $r = Invoke-LicenseRequest } catch { return $none }
+    if ($r.Status -eq 401) {
+        # Outside any try: Write-Fail under ErrorActionPreference Stop throws
+        # before it exits, and a catch here would swallow the failed login.
+        Authenticate
+        try { $r = Invoke-LicenseRequest } catch { return $none }
     }
-    if ($null -eq $found) { return }
+    if ($r.Status -eq 404) { return @{ LicenseHint = $false; Note = $null } }
+    try {
+        $found = Test-ExpiredLicense -Status $r.Status -Body $r.Body -NowMs (ConvertFrom-HttpDate $r.Date)
+    } catch {
+        return $none
+    }
+    if ($null -eq $found) { return $none }
+    if ($Ignore) {
+        $note = Get-LicenseOverrideMessage -Count $found.Count -LatestMs $found.Latest `
+            -Kinds ($kinds -join ", ") -Override $script:LicenseOverrideFlag
+        Write-Warn $note
+        return @{ LicenseHint = $true; Note = $note }
+    }
     Write-Fail (Get-LicenseRefusalMessage -Count $found.Count -LatestMs $found.Latest `
-        -Kinds ($kinds -join ", ") -Again "run the installer again")
+        -Kinds ($kinds -join ", ") -Again "run the installer again" `
+        -Override "run it again with $($script:LicenseOverrideFlag)")
+}
+
+function Get-AttentionHeading {
+    param([object[]]$Advisories)
+    # install.py _attention_heading: over a NOT CONFIRMED line the installer
+    # does not know whether something failed, so it does not say nothing did.
+    foreach ($a in $Advisories) {
+        if (([string]$a).StartsWith($script:UnconfirmedPrefix, [System.StringComparison]::Ordinal)) {
+            return "(no failure was reported, but these need a look)"
+        }
+    }
+    return "(nothing failed, but these need a look)"
+}
+
+function Get-AttentionDoneLine {
+    param([object[]]$Advisories)
+    # install.py _attention_done_line.
+    foreach ($a in $Advisories) {
+        if (([string]$a).StartsWith($script:UnconfirmedPrefix, [System.StringComparison]::Ordinal)) {
+            return ("Done. No failure was reported, but not every import is " +
+                "confirmed; see the attention list at the end of this output.")
+        }
+    }
+    return "Done. No failures, but see the attention list at the end of this output."
 }
 
 function Write-AdvisoryTrailer {
@@ -2800,7 +3132,7 @@ function Write-AdvisoryTrailer {
     if ($null -eq $Advisories -or $Advisories.Count -eq 0) { return }
     Write-Host ""
     Write-Host ("$($Advisories.Count) item(s) need attention " +
-        "(nothing failed, but these need a look):")
+        "$(Get-AttentionHeading -Advisories $Advisories):")
     foreach ($a in $Advisories) { Write-Host "  ATTENTION  $a" }
 }
 
@@ -3430,7 +3762,10 @@ $script:CsrfToken  = $null
 $script:UiTid      = 1
 
 # /ui/ login rules (install.py's _ui_* helpers, re-stated: this script ships
-# standalone).  Wire format measured on 8.18.7, 9.0.2 and 9.1.1.
+# standalone; tests/test_install_ui_login_auth_source.py pins the two copies
+# together).  A local spelling posts the localItem form; any other source is
+# looked up by name in the anonymous getAuthSources list and posted by id;
+# nothing after the seed follows a redirect; no answer text reaches a message.
 $script:UiRedirectSourceTypes = @("SSO_SAML", "VIDM", "VIDB")
 $script:UiPageMarkers = @(
     @("<!-- SessionResolve_Page -->",
@@ -3474,7 +3809,15 @@ function Get-UiAuthSourceEntry {
     # Every refusal is before any credential is posted and says so.
     $list = $null
     if ($Status -eq 200 -and $Text -and $Text.TrimStart().StartsWith("[")) {
-        try { $list = @(ConvertFrom-Json -InputObject $Text) } catch { $list = $null }
+        # Assign first, then wrap.  @(ConvertFrom-Json ...) is wrong on Windows
+        # PowerShell 5.1, which emits a top-level JSON array as ONE object:
+        # the wrap then holds the whole list as a single element.  Assigned,
+        # the value is the array itself (5.1), the elements (7), or one object
+        # for a one-element list (7); @() makes each of them the list.
+        try {
+            $parsed = ConvertFrom-Json -InputObject $Text
+            $list = @($parsed)
+        } catch { $list = $null }
     }
     if ($null -eq $list) {
         return @{ Entry = $null; Refusal = ("UI login: could not read the auth sources on " +
@@ -3551,25 +3894,21 @@ function Get-UiLoginBody {
         "&languageCode=us")
 }
 
-function Get-UiSafeAnswer {
-    param([string]$Text, [string]$Password)
-    # install.py _ui_safe_answer: the password redacted, control characters
-    # blanked, an HTML answer reduced to its size, at most 200 characters.
+function Get-UiAnswerKind {
+    param([string]$Text)
+    # install.py _ui_answer_kind: an answer the login page does not recognise,
+    # described by kind and size only.  Its text is never shown: it could echo
+    # the form, password included, in any encoding.
     $body = if ($null -eq $Text) { "" } else { $Text.Trim() }
-    if ($Password) { $body = $body.Replace($Password, "<redacted>") }
-    if ($body.StartsWith("<")) {
-        return "an HTML page ($([System.Text.Encoding]::UTF8.GetByteCount($body)) bytes)"
-    }
-    $body = [regex]::Replace($body, '[\x00-\x1f\x7f]', ' ')
-    if ($body.Length -gt 200) { $body = $body.Substring(0, 200) }
-    return $body
+    $size = [System.Text.Encoding]::UTF8.GetByteCount($body)
+    if ($body.StartsWith("<")) { return "an HTML page ($size bytes)" }
+    return "an unrecognised answer ($size bytes)"
 }
 
 function Get-UiRefusalMessage {
-    param([string]$OpsHost, [string]$User, $Entry, [bool]$Local, [string]$Raw, [string]$Safe)
-    # install.py _ui_refusal_message: why the login answer was not 'ok',
-    # without the answer's own text (only a key it matched, or the safe
-    # summary).
+    param([string]$OpsHost, [string]$User, $Entry, [bool]$Local, [string]$Raw)
+    # install.py _ui_refusal_message: why the login answer was not 'ok': only
+    # a key it matched, or its kind and size, never its text.
     $where = "UI login on $OpsHost as $(Format-PyRepr $User)"
     $src = if ($Local) { "Local" } else { Get-PyStr (Get-PropValue $Entry "name") }
     $srcR = Format-PyRepr $src
@@ -3592,8 +3931,9 @@ function Get-UiRefusalMessage {
             }
         }
     }
-    $shown = if ($Safe.StartsWith("an HTML page")) { $Safe } else { Format-PyRepr $Safe }
-    return "$where (source $srcR) failed: unexpected answer $shown."
+    return ("$where (source $srcR) failed: the server answered " +
+        "$(Get-UiAnswerKind -Text $Raw), not 'ok'; it is not shown, because it " +
+        "could echo the login form.")
 }
 
 $script:UiHttp = $null
@@ -3602,10 +3942,33 @@ function Invoke-UiHttp {
     param([string]$Method, [string]$Uri, [string]$Body = $null)
     # The /ui/ login's HTTP seam: one request that never follows a redirect
     # (a 307/308 would re-send the password to the Location), sharing the
-    # session's cookie container.  HttpClient rather than Invoke-WebRequest
-    # because the two PowerShells disagree on a 3xx with -MaximumRedirection
-    # 0 (5.1 returns it, 7 throws); here both see the status.  Returns
-    # @{ Status; Content; SetCookie }; throws on a transport error.
+    # session's cookie container.  Start-UISession follows the seed GET's
+    # redirects itself; nothing else is followed.  Returns
+    # @{ Status; Content; SetCookie; Location }; throws on a transport error.
+    #
+    # Why HttpClient and not the cmdlets: Invoke-WebRequest
+    # -MaximumRedirection 0 answers a 3xx differently on the two editions
+    # (5.1 returns the response, with an error only under the default
+    # ErrorAction; 7 throws, with the response on the exception).  One
+    # HttpClient with
+    # AllowAutoRedirect off gives the status, the Location and the body the
+    # same way on both, on any status.
+    #
+    # TLS and certificates.  Windows PowerShell 5.1: HttpClientHandler on .NET
+    # Framework runs on HttpWebRequest, so the startup settings apply to it:
+    # ServicePointManager.SecurityProtocol with Tls12 added, and, under
+    # -SkipSslVerify, the ServicePointManager.CertificatePolicy that
+    # Disable-CertificateValidationLegacy installs (a compiled class, so no
+    # runspace is needed on the thread that calls it).  PowerShell 7:
+    # SocketsHttpHandler negotiates TLS with the OS, and -SkipSslVerify sets
+    # DangerousAcceptAnyServerCertificateValidator on this handler (a
+    # compiled delegate for the same reason; a scriptblock callback fails on a
+    # thread-pool thread).
+    #
+    # User-Agent: the product token the cmdlets in this script send
+    # (WindowsPowerShell/<version> on 5.1, PowerShell/<version> on 7), with
+    # the platform and culture comment left out.  Nothing names a person or
+    # a site.
     if ($null -eq $script:UiHttp) {
         Add-Type -AssemblyName System.Net.Http
         $handler = New-Object System.Net.Http.HttpClientHandler
@@ -3613,10 +3976,10 @@ function Invoke-UiHttp {
         $handler.UseCookies = $true
         $handler.CookieContainer = $script:WebSession.Cookies
         if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
-            # PS 5.1: the ServicePointManager policy set at startup covers HttpClient.
             $handler.ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
         }
         $script:UiHttp = New-Object System.Net.Http.HttpClient($handler)
+        $null = $script:UiHttp.DefaultRequestHeaders.UserAgent.TryParseAdd((Get-UiUserAgent))
     }
     $req = New-Object System.Net.Http.HttpRequestMessage(
         (New-Object System.Net.Http.HttpMethod($Method)), $Uri)
@@ -3630,11 +3993,41 @@ function Invoke-UiHttp {
     $setCookie = @()
     $vals = $null
     if ($resp.Headers.TryGetValues("Set-Cookie", [ref]$vals)) { $setCookie = @($vals) }
+    $location = $null
+    if ($null -ne $resp.Headers.Location) {
+        $location = (New-Object System.Uri((New-Object System.Uri($Uri)), $resp.Headers.Location)).AbsoluteUri
+    }
     return @{
         Status    = [int]$resp.StatusCode
         Content   = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         SetCookie = $setCookie
+        Location  = $location
     }
+}
+
+function Get-UiUserAgent {
+    # The cmdlets' product token: WindowsPowerShell/<version> on 5.1,
+    # PowerShell/<version> on 7.
+    $product = if ($PSVersionTable.PSVersion.Major -ge 6) { "PowerShell" } else { "WindowsPowerShell" }
+    return "$product/$($PSVersionTable.PSVersion)"
+}
+
+# The seed GET's redirect limit: the number of redirects install.py's
+# requests session follows before it gives up (30).
+$script:UiSeedMaxRedirects = 30
+
+function Invoke-UiSeed {
+    param([string]$Uri)
+    # The seed GET (it carries no credential), following redirects as
+    # install.py's requests session does: up to $script:UiSeedMaxRedirects,
+    # then a transport error.  Every later step follows none.
+    $next = $Uri
+    for ($hop = 0; $hop -le $script:UiSeedMaxRedirects; $hop++) {
+        $r = Invoke-UiHttp -Method GET -Uri $next
+        if ($r.Status -lt 300 -or $r.Status -ge 400 -or -not $r.Location) { return $r }
+        $next = $r.Location
+    }
+    throw "too many redirects on the seed GET"
 }
 
 function Close-UiHttp {
@@ -3645,14 +4038,14 @@ function Close-UiHttp {
 }
 
 function Start-UISession {
-    # The /ui/ login (wire format measured on 8.18.7, 9.0.2 and 9.1.1).  A
-    # local source posts the localItem form exactly as before, with no lookup.
-    # Any other source is resolved by name through the anonymous
-    # getAuthSources list, in this session, before any credential is posted;
-    # the form then carries the source's id (the server reads only
-    # authSourceId).  No step follows a redirect.  No answer text that could
-    # echo the form reaches a message.  Same rules and texts as install.py
-    # UIClient.login.
+    # The /ui/ login.  A local source posts the localItem form exactly as
+    # before, with no lookup.  Any other source is resolved by name through
+    # the anonymous getAuthSources list, in this session, before any
+    # credential is posted; the form then carries the source's id (the server
+    # reads only authSourceId).  Only the seed GET, which carries no
+    # credential, follows a redirect (as install.py does); the lookup and the
+    # POST follow none.  No answer text that could echo the form reaches a
+    # message.  Same rules and texts as install.py UIClient.login.
     $cookieContainer = New-Object System.Net.CookieContainer
     $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $webSession.Cookies = $cookieContainer
@@ -3669,7 +4062,7 @@ function Start-UISession {
     $entry = $null
     $fail = $null
     try {
-        Invoke-UiHttp -Method GET -Uri "${loginUri}?vcf=1" | Out-Null
+        $null = Invoke-UiSeed -Uri "${loginUri}?vcf=1"
         if (-not $local) {
             $r = Invoke-UiHttp -Method GET -Uri "${loginUri}?mainAction=getAuthSources"
             $text = if ($r.Status -eq 200) { [string]$r.Content } else { "" }
@@ -3705,7 +4098,7 @@ function Start-UISession {
             $raw = if ($null -eq $resp.Content) { "" } else { ([string]$resp.Content).Trim() }
             if ($raw -cne "ok") {
                 $fail = Get-UiRefusalMessage -OpsHost $opsHost -User $script:User -Entry $entry `
-                    -Local $local -Raw $raw -Safe (Get-UiSafeAnswer -Text $raw -Password $script:Password)
+                    -Local $local -Raw $raw
             } else {
                 $index = Invoke-UiHttp -Method GET -Uri "https://$opsHost/ui/index.action"
             }
@@ -3759,8 +4152,10 @@ function Stop-UISession {
     $script:CsrfToken  = $null
 }
 
-function Invoke-DashboardAction {
+function Invoke-DashboardActionRaw {
     param([hashtable]$FormFields)
+    # One dashboard.action POST: @{ Status; Content }, the body unparsed.
+    # Throws on a non-2xx answer (Invoke-WebRequest does, on both editions).
     $body = ($FormFields.GetEnumerator() | ForEach-Object {
         "$([uri]::EscapeDataString($_.Key))=$([uri]::EscapeDataString([string]$_.Value))"
     }) -join "&"
@@ -3776,7 +4171,14 @@ function Invoke-DashboardAction {
         $p["SkipCertificateCheck"] = $true
     }
     $resp = Invoke-WebRequest @p
-    return $resp.Content | ConvertFrom-Json
+    return @{ Status = [int]$resp.StatusCode; Content = [string]$resp.Content }
+}
+
+function Invoke-DashboardAction {
+    param([hashtable]$FormFields)
+    # A dashboard.action call whose answer is read: the body parsed as JSON.
+    $raw = Invoke-DashboardActionRaw -FormFields $FormFields
+    return $raw.Content | ConvertFrom-Json
 }
 
 function Get-AllDashboards {
@@ -3836,13 +4238,20 @@ function Remove-Dashboards {
         '{"tabId":"' + $_.id + '","tabName":"' + ($_.name -replace '"','\"') + '"}'
     }) -join ","
     $tabIdsJson = "[$tabIds]"
-    Invoke-DashboardAction -FormFields @{
+    # The answer is not parsed, and its content type decides nothing: a
+    # non-owner's no-op answered 200 JSON, and an owner's delete that worked
+    # answered 200 text/html on 9.0.2
+    # (investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md
+    # section 4).  The re-list decides.  Returns the HTTP status, for the
+    # message.  Same as install.py UIClient.delete_dashboards.
+    $r = Invoke-DashboardActionRaw -FormFields @{
         mainAction           = "deleteTab"
         tabIds               = $tabIdsJson
         secureToken          = $script:CsrfToken
         currentComponentInfo = "TODO"
         globalDate           = '{"dateRange":"last6Hour"}'
-    } | Out-Null
+    }
+    return $r.Status
 }
 
 function Get-NextTid {
@@ -4222,21 +4631,18 @@ function Install-Supermetrics($Ctx) {
     # See Get-SmGhostStateSkipCount for why this is SUPER_METRICS only.
     $ghostSkipped = Get-SmGhostStateSkipCount -Result $importResult
     if ($ghostSkipped -gt 0) {
-        Write-Host ("    [ghost-state recovery] all $ghostSkipped SM(s) skipped on first " +
+        Write-Host ("    [ghost-state recovery] $ghostSkipped SM(s) skipped on first " +
             "import, retrying to re-register in SM catalog...")
         $importResult = Import-ContentZip -ZipBytes $smZip -Label "super metrics (retry)"
     }
 
-    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
-    if ($short -contains "SUPER_METRICS") { return }
-    # OK only from the result's own count, and only when it equals total.
     $smCount = @($smDict.PSObject.Properties.Name).Count
-    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "SUPER_METRICS" -Sent $smCount
-    if ($v.Verdict -ceq "ok") {
-        Write-Ok "Imported $($v.Imported) super metric(s)"
-    } else {
-        Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
-    }
+    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult -Sent @{ "SUPER_METRICS" = $smCount }
+    if ($short -contains "SUPER_METRICS") { return }
+    # OK only from the result's own count, and only when the shape table says so.
+    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "SUPER_METRICS" -Sent $smCount `
+        -LicenseHint (Get-CtxLicenseHint $Ctx)
+    $null = Add-ImportVerdict -Ctx $Ctx -Verdict $v -OkText "Imported {n} super metric(s)"
 }
 
 function Install-Dashboard($Ctx) {
@@ -4251,7 +4657,15 @@ function Install-Dashboard($Ctx) {
     }
 
     $dashIds = Get-DashboardIds -DashJson $dashJson -OwnerId $Ctx.OwnerId
-    $nViews = if ($viewsXml) { 1 } else { 0 }
+    # The true count: configuration.json's "views" is what the server reports
+    # as VIEW_DEFINITIONS total (measured, 2026-12-14 re-import note).  It was
+    # 1 whatever the bundle carried.  The dashboards count stays 1: its effect
+    # on DASHBOARDS total is unmeasured.  Same as install.py.
+    $nViews = 0
+    if ($viewsXml) {
+        $nViews = Get-ViewDefCount -ViewsXml $viewsXml
+        if ($nViews -lt 1) { $nViews = 1 }
+    }
     $dashZip = New-DashboardZip -ViewsXml $viewsXml -DashJson $dashJson -Marker $Ctx.Marker `
         -OwnerId $Ctx.OwnerId -NViews $nViews -NDashboards 1 -DashboardIds $dashIds
     $importResult = Import-ContentZip -ZipBytes $dashZip -Label "dashboard + view"
@@ -4270,7 +4684,8 @@ function Install-Dashboard($Ctx) {
     # Counters short of total are an error (exit 2): a dashboards batch lost
     # to an unknown widget type reports imported=skipped=failed=0, which the
     # all-skipped advisory below does not see.
-    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
+    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult `
+        -Sent @{ "VIEW_DEFINITIONS" = (Get-ViewDefCount -ViewsXml $viewsXml) }
     # Not "the existing dashboard was NOT updated": under the owner-mapping
     # cause the dashboard was never created, and this import sends
     # force=true, so the create-only cause does not apply.  Same text as
@@ -4312,11 +4727,17 @@ function Install-Dashboard($Ctx) {
         $Ctx.Advisories.Add($advisory)
     } elseif (-not ($short -contains "DASHBOARDS")) {
         # OK only from the result's own count, and only when it equals total.
-        $v = Get-ImportTypeVerdict -Result $importResult -ContentType "DASHBOARDS" -Sent @($dashIds).Count
-        if ($v.Verdict -ceq "ok") {
-            Write-Ok "Imported $($v.Imported) dashboard(s)"
+        $v = Get-ImportTypeVerdict -Result $importResult -ContentType "DASHBOARDS" -Sent @($dashIds).Count `
+            -LicenseHint (Get-CtxLicenseHint $Ctx)
+        if ($v.Verdict -ceq "ok" -and $nViews -gt 0 -and ($short -contains "VIEW_DEFINITIONS")) {
+            # The dashboards imported, the views shipped with them did not:
+            # not a clean success (their view widgets stay empty).
+            $message = Get-ViewsNotImportedMessage -NDashboards $v.Imported `
+                -ViewNames (Get-ViewAdvisoryNames -ViewsXml $viewsXml)
+            Write-Warn $message
+            $Ctx.Advisories.Add($message)
         } else {
-            Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
+            $null = Add-ImportVerdict -Ctx $Ctx -Verdict $v -OkText "Imported {n} dashboard(s)"
         }
         # Post-import materialization check (#255) runs once at the end of
         # the run.  A dashboard the import skipped is not what this run put on
@@ -4340,12 +4761,8 @@ function Install-Dashboard($Ctx) {
             $Ctx.Advisories.Add($advisory)
         } else {
             $v = Get-ImportTypeVerdict -Result $importResult -ContentType "VIEW_DEFINITIONS" `
-                -Sent (Get-ViewDefCount -ViewsXml $viewsXml)
-            if ($v.Verdict -ceq "ok") {
-                Write-Ok "Imported $($v.Imported) view(s)"
-            } else {
-                Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
-            }
+                -Sent (Get-ViewDefCount -ViewsXml $viewsXml) -LicenseHint (Get-CtxLicenseHint $Ctx)
+            $null = Add-ImportVerdict -Ctx $Ctx -Verdict $v -OkText "Imported {n} view(s)"
         }
     }
 
@@ -4564,16 +4981,13 @@ function Install-Reports($Ctx) {
     }
     $reportsZip = New-ReportsZip -ReportsXml $reportsXml -Marker $Ctx.Marker -OwnerId $Ctx.OwnerId
     $importResult = Import-ContentZip -ZipBytes $reportsZip -Label "reports"
-    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
-    if ($short -contains "REPORT_DEFINITIONS") { return }
-    # OK only from the result's own count, and only when it equals total.
     $nReports = ([regex]::Matches($reportsXml, "<ReportDef ")).Count
-    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "REPORT_DEFINITIONS" -Sent $nReports
-    if ($v.Verdict -ceq "ok") {
-        Write-Ok "Imported $($v.Imported) report definition(s)"
-    } else {
-        Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
-    }
+    $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult -Sent @{ "REPORT_DEFINITIONS" = $nReports }
+    if ($short -contains "REPORT_DEFINITIONS") { return }
+    # OK only from the result's own count, compared with the count sent.
+    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "REPORT_DEFINITIONS" -Sent $nReports `
+        -LicenseHint (Get-CtxLicenseHint $Ctx)
+    $null = Add-ImportVerdict -Ctx $Ctx -Verdict $v -OkText "Imported {n} report definition(s)"
     # Note: report uninstall (like dashboard and view uninstall) requires the
     # admin UI session via the SPA Ext.Direct path. Run --uninstall as admin.
 }
@@ -4860,7 +5274,10 @@ function Uninstall-Alerts($Ctx) {
 #
 # The UI deleteTab answers HTTP 200 whether or not it deleted anything: only
 # the owner's delete deletes, and a non-owner's (the built-in admin account
-# included) is a 200 no-op (measured on 8.18.7, 9.0.2 and 9.1.1).  So the uninstall re-lists and reports
+# included) is a 200 no-op (measured on 8.18.7, 9.0.2 and 9.1.1: 9.1.1 in
+# investigations/dashboard_delete_non_owner_2026-11-18.md, 8.18.7 and 9.0.2 in
+# investigations/2026-12-14-dashboard-delete-non-owner-three-versions.md).
+# Its content type decides nothing either.  So the uninstall re-lists and reports
 # each dashboard deleted, still listed, or not verified, and a survivor fails
 # the run (exit 2).  Same rule and texts as install.py's _uninstall_dashboards
 # (and the factory's vcfcf_dashboards.ui_client), re-stated because this
@@ -4925,6 +5342,7 @@ function Invoke-VerifiedDashboardDelete {
         Unlisted     = [System.Collections.Generic.List[object]]::new()
         Unverifiable = [System.Collections.Generic.List[object]]::new()
         Note         = ""
+        Status       = $null
     }
     if ($null -eq $Dashboards -or $Dashboards.Count -eq 0) { return $result }
     $beforeIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -4934,7 +5352,8 @@ function Invoke-VerifiedDashboardDelete {
     }
     $targetIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($t in $Dashboards) { $null = $targetIds.Add(([string]$t.id).ToLowerInvariant()) }
-    Remove-Dashboards -Dashboards $Dashboards
+    $status = Remove-Dashboards -Dashboards $Dashboards
+    if ($status -is [int]) { $result.Status = $status }
     $listed = [System.Collections.Generic.List[object]]::new()
     foreach ($t in $Dashboards) {
         if ($beforeIds.Contains(([string]$t.id).ToLowerInvariant())) { $listed.Add($t) } else { $result.Unlisted.Add($t) }
@@ -5039,12 +5458,13 @@ function Uninstall-Dashboards($Ctx) {
                 "(/api/auth/currentuser), so the listed owner was not compared")
         } else {
             $cause = ("; cause unknown: the listed owner is the session user " +
-                "$(Format-PyRepr ([string]$sessionUser)), whose delete deletes on 9.1.1")
+                "$(Format-PyRepr ([string]$sessionUser)), whose delete deletes on 9.0.2 and 9.1.1")
         }
         $ownerShown = if ($eOwner) { $eOwner } else { "-" }
+        $answered = if ($null -ne $res.Status) { " (the delete answered HTTP $($res.Status))" } else { "" }
         $warn = ("Dashboard NOT DELETED: '$(Get-PropValue $e 'name')' ($(Get-PropValue $e 'id'), " +
-            "owner=$ownerShown) still listed after the delete (the server " +
-            "answered 200)$cause; $($script:SameIdCopyNote)")
+            "owner=$ownerShown) still listed after the delete$answered$cause; " +
+            "$($script:SameIdCopyNote)")
         Write-Warn $warn
         $Ctx.Warnings.Add($warn)
     }
@@ -5226,6 +5646,7 @@ function Invoke-InstallBundle {
         $ctx.ImportedDashboards = $GlobalCtx["ImportedDashboards"]
     }
     $ctx.ReportFeatureVersion = $GlobalCtx["ReportFeatureVersion"]
+    $ctx.LicenseHint = $GlobalCtx["LicenseHint"]
 
     foreach ($entry in $active) {
         $Step.Value++
@@ -5321,9 +5742,10 @@ function Invoke-Install {
     $reportFeatureVersion = Invoke-ReportFeaturePreflight -Bundles $SelectedBundles
     # And an 8.x instance whose every license expired drops super metrics,
     # views and reports while reporting the import finished.
-    Invoke-LicensePreflight -Bundles $SelectedBundles
+    $license = Invoke-LicensePreflight -Bundles $SelectedBundles -Ignore ([bool]$IgnoreExpiredLicense)
 
     $allAdvisories = [System.Collections.Generic.List[string]]::new()
+    if ($license.Note) { $allAdvisories.Add($license.Note) }
     $globalCtx = @{
         Marker     = $marker
         OwnerId    = $ownerId
@@ -5333,6 +5755,8 @@ function Invoke-Install {
         ImportedDashboards = [System.Collections.Generic.List[object]]::new()
         # @{ Read; Version } from the report feature preflight (issue #369).
         ReportFeatureVersion = $reportFeatureVersion
+        # $false when the instance is known not to be 8.x (no 8.18.7 hint).
+        LicenseHint = $license.LicenseHint
     }
 
     $allWarnings = [System.Collections.Generic.List[string]]::new()
@@ -5402,7 +5826,7 @@ function Invoke-Install {
             # immediately under.  The ordering is deliberate (NOTE is
             # boilerplate, the advisory is the delta and must be the last
             # thing the operator reads), so the wording moves.
-            Write-Host "Done. No failures, but see the attention list at the end of this output."
+            Write-Host (Get-AttentionDoneLine -Advisories $allAdvisories.ToArray())
         } else {
             Write-Host "Done. All content installed successfully."
         }
