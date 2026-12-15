@@ -106,6 +106,7 @@ class AlertsHandler(ContentHandler):
         session,  # noqa: ANN001
         force: bool = False,
         recommendations=None,
+        keep_recommendations=(),
     ) -> DeleteResult:
         """Delete each alert, then the factory recommendations it had
         attached that no other alert uses (never forced; issue #346).
@@ -124,7 +125,12 @@ class AlertsHandler(ContentHandler):
         Without it, only keys attached to the deleted alerts are touched:
         content/recommendations is every factory recommendation, not this
         delete's own.
+
+        ``keep_recommendations``: keys never deleted here, already reported
+        by the caller (bundle uninstall keeps a recommendation another
+        sync-enabled bundle lists, and says so itself).
         """
+        keep = set(keep_recommendations or ())
         sweep_manifest = recommendations is not None
         result = DeleteResult(content_type=self.content_type)
         if recommendations is None:
@@ -165,14 +171,14 @@ class AlertsHandler(ContentHandler):
                 result.items.append(
                     ItemResult(name=name, status="skipped", message="not found on instance"))
                 continue
-            for e in delete_alert_and_recommendations(client, ad, owned):
+            for e in delete_alert_and_recommendations(client, ad, owned, keep=keep):
                 if e.kind == "recommendation":
                     handled.add(e.ident)
                 label = name if e.kind == "alert" else f"{name}: recommendation {e.ident}"
                 result.items.append(_item(label, e))
 
         if sweep_manifest:
-            for key in sorted(owned - handled):
+            for key in sorted(owned - handled - keep):
                 e = delete_recommendation(client, key, check_absent=True)
                 result.items.append(_item(f"recommendation {key}", e))
         return result

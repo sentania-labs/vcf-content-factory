@@ -933,3 +933,115 @@ def test_uninstall_survivor_is_a_failure(repo, monkeypatch):
     fake._route = sticky
     items = _uninstall(repo, monkeypatch, fake, [p])
     assert items[f"recommendation {K1}"][0] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# A refused alert orphans no recommendation (live run of #388, 2026-12-14:
+# six Synology alerts refused for symptoms not on the instance, their six
+# recommendations imported anyway and left attached to nothing)
+# ---------------------------------------------------------------------------
+
+MISSING_SYM = "[VCF CF] Probe Symptom Not On Instance"
+
+
+def _alert_missing_symptom(name="[VCF CF] Probe Alert Two", recs=None):
+    doc = _alert_doc(name=name, recs=recs)
+    doc["symptom_sets"]["sets"][0]["symptoms"] = [{"name": MISSING_SYM}]
+    return doc
+
+
+def _imported_keys(fake):
+    if fake.imported_zip is None:
+        return set()
+    with zipfile.ZipFile(io.BytesIO(fake.imported_zip)) as z:
+        xml = z.read("recommendationdefs.xml").decode()
+    return {k for k in (K1, K2) if k in xml}
+
+
+def test_alert_with_missing_symptom_does_not_import_its_recommendation(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]), "a.yaml")
+    _write_alert(repo, _alert_missing_symptom(recs=[{"name": R2, "priority": 1}]), "b.yaml")
+    fake = FakeOps()
+    rc = _run_sync(monkeypatch, fake)
+    out, err = capsys.readouterr()
+    assert rc == 1                                  # the refused alert is a failure
+    assert _imported_keys(fake) == {K1}             # the syncable alert still gets its own
+    assert K2 not in fake.recs
+    (body,) = fake.sent("POST", "/api/alertdefinitions")
+    assert body["name"] == "[VCF CF] Probe Alert"
+    assert MISSING_SYM in err and "[VCF CF] Probe Alert Two" in err
+    assert f"skipped   {K2}  {R2}  not imported: only [VCF CF] Probe Alert Two uses it" in out
+
+
+def test_every_alert_refused_imports_nothing(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_missing_symptom(recs=[{"name": R2, "priority": 1}]), "b.yaml")
+    fake = FakeOps()
+    rc = _run_sync(monkeypatch, fake)
+    assert rc == 1
+    assert fake.imported_zip is None
+    assert ("POST", "/api/content/operations/import", None) not in fake.calls
+    assert fake.sent("POST", "/api/alertdefinitions") == []
+
+
+def test_recommendation_shared_with_a_syncable_alert_is_still_imported(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_doc(recs=[{"name": R1, "priority": 1}]), "a.yaml")
+    _write_alert(repo, _alert_missing_symptom(recs=[{"name": R1, "priority": 1}]), "b.yaml")
+    fake = FakeOps()
+    rc = _run_sync(monkeypatch, fake)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert _imported_keys(fake) == {K1}
+    assert "not imported" not in out
+
+
+def test_bundle_sync_skips_recommendation_only_a_refused_alert_uses(repo, monkeypatch):
+    """Bundle sync installs every manifest recommendation, except one only
+    refused alerts use; an unreferenced one is still installed."""
+    a = _write_alert(repo, _alert_doc(), "a.yaml")
+    b = _write_alert(repo, _alert_missing_symptom(recs=[{"name": R2, "priority": 1}]), "b.yaml")
+    recs = load_recommendations(repo / "content" / "recommendations")
+    fake = FakeOps()
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().sync_loaded([load_file(a), load_file(b)], [str(a), str(b)],
+                                         object(), recommendations=recs)
+    items = {i.name: (i.status, i.message) for i in result.items}
+    assert _imported_keys(fake) == {K1}            # R1: listed, used by no alert
+    st, msg = items[f"recommendation {R2} ({K2})"]
+    assert st == "warn" and "not imported" in msg
+    assert items["[VCF CF] Probe Alert Two"][0] == "failed"
+    assert items["[VCF CF] Probe Alert"][0] == "ok"
+
+
+def test_delete_removes_recommendations_of_an_alert_not_on_the_instance(repo, monkeypatch, capsys):
+    """How an orphan left by an earlier sync is removed: delete by the alert's
+    name, which is not on the instance; its YAML names the recommendation."""
+    _write_alert(repo, _alert_missing_symptom(recs=TWO_RECS), "b.yaml")
+    fake = FakeOps(recs={K1: "orphan"})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert Two"])
+    out, err = capsys.readouterr()
+    assert rc == 0, err
+    assert K1 not in fake.recs
+    assert f"deleted   {K1}" in out and f"absent    {K2}" in out
+    assert all("force" not in q for m, q, _ in fake.calls if m == "DELETE")
+
+
+def test_delete_orphan_kept_when_another_alert_uses_it(repo, monkeypatch, capsys):
+    _write_alert(repo, _alert_missing_symptom(recs=[{"name": R1, "priority": 1}]), "b.yaml")
+    fake = FakeOps(recs={K1: "x"}, referenced={K1})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert Two"])
+    assert rc == 0 and K1 in fake.recs
+    assert "kept" in capsys.readouterr().out
+
+
+def test_delete_unknown_alert_still_not_found(repo, monkeypatch, capsys):
+    fake = FakeOps(recs={K1: "x"})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] No Such Alert"])
+    assert rc == 1 and "not found" in capsys.readouterr().err
+    assert K1 in fake.recs

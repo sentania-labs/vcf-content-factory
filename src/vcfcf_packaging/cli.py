@@ -781,8 +781,13 @@ def cmd_sync(args) -> int:
         if not force:
             try:
                 all_bundles = _load_all(DEFAULT_BUNDLES_DIR)
-            except Exception:
-                all_bundles = None
+            except Exception as exc:  # noqa: BLE001
+                # Unchecked sharing would delete what another bundle uses;
+                # never fall back to deleting without the check.
+                print(f"FATAL: cannot check which content other bundles share, "
+                      f"nothing deleted: {exc}. Fix the manifest or use --force.",
+                      file=sys.stderr)
+                return 1
         handlers = discover_handlers()
         return uninstall_bundle(
             manifest_path,
@@ -1720,7 +1725,9 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument(
         "--uninstall",
         action="store_true",
-        help="uninstall (delete) the bundle's content from the instance",
+        help="uninstall (delete) the bundle's content from the instance; an item "
+             "another sync-enabled bundle lists is kept and named, and the run "
+             "exits 3 (2 on any failure)",
     )
     ps.add_argument(
         "--force",

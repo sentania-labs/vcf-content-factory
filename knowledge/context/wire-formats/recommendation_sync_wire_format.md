@@ -387,7 +387,28 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   DELETE), and only a real failure counts as one. `vcfcf_alerts delete`
   (one alert by name) touches only the keys that alert carried: it has no
   manifest, and every other factory recommendation belongs to some other
-  alert's YAML.
+  alert's YAML. When that alert is not on the instance, it instead removes
+  the factory keys the alert's YAML (`content/alerts`) names, the same way
+  (unforced, absent reported, kept when referenced): the way to remove a
+  recommendation an earlier sync left attached to nothing.
+- **Alerts that cannot be sent orphan nothing** (fix after the first live
+  run, 2026-12-14: six Synology alerts were refused for symptoms not on the
+  instance, and their six recommendations were imported anyway). After the
+  symptom list is read and before any import, each alert's REST body is
+  built; an alert whose body cannot be built is refused, and a
+  recommendation only refused alerts reference is not imported (a
+  `skipped` line naming the alerts). Bundle sync still installs a manifest
+  recommendation no alert references. Sync never deletes: an orphan from an
+  earlier run is removed with `vcfcf_alerts delete "<alert name>"` or bundle
+  uninstall.
+- **Bundle uninstall's sharing guard** (`vcfcf_packaging sync --uninstall`,
+  same fix): a file, or a recommendation key, another sync-enabled bundle
+  manifest also lists is kept and the run names that bundle; the rest is
+  deleted. A bundle's own manifest (compared by resolved path; it was once
+  compared by object identity, so every file "shared" with itself and
+  uninstall deleted nothing) and release manifests (sync installs nothing
+  from one) never count. Exit 0 all removed or absent, 2 any failure, 3 when
+  something was kept as shared (`NOTHING REMOVED` when nothing was).
 - **Every state.** The alert-definition schema allows one state per
   severity, each with its own `recommendationPriorityMap`. The collision
   guard, the `detached` report and delete read the keys of all states; the
