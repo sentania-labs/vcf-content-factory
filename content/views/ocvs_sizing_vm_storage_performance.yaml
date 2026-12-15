@@ -1,0 +1,250 @@
+id: 7a2ffd1e-b14c-4751-81d9-80e700effe8c
+name: "[VCF CF] OCVS Sizing - VM Storage Performance 30 Day"
+description: >
+  OCVS sizing extract, one row per VM: disk throughput, IOPS and latency. Which IOPS and
+  latency source has data depends on the Operations version and environment, so every stock
+  family is here (IOPS: vDisk aggregate, vDisk, datastore; latency: vDisk aggregate, storage).
+  Use the family that is populated. A column of - means that key is not collected there. Do
+  not add the families together: they measure the same I/O. Statistics are computed over the
+  raw 5-minute samples that exist in the last 30 days; if Operations holds fewer days of
+  5-minute data the statistic covers only those days. Avg, P95 and Max columns are computed
+  over that window and Current columns are the latest value. An empty value renders as -. The
+  first CSV column is always Name. Intended for CSV export. Powered-off VMs and templates have
+  empty performance cells. Join to the VM Config and Capacity view on Name.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: VirtualMachine
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|parentHost
+    display_name: "Host"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|runtime|powerState
+    display_name: "Power State"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: virtualDisk|read_average
+    display_name: "Disk Read Throughput Avg (KBps)"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk|read_average
+    display_name: "Disk Read Throughput P95 (KBps)"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk|read_average
+    display_name: "Disk Read Throughput Max (KBps)"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk|write_average
+    display_name: "Disk Write Throughput Avg (KBps)"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk|write_average
+    display_name: "Disk Write Throughput P95 (KBps)"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk|write_average
+    display_name: "Disk Write Throughput Max (KBps)"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk:Aggregate of all instances|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk aggregate) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk:Aggregate of all instances|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk aggregate) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk:Aggregate of all instances|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk aggregate) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk:Aggregate of all instances|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk aggregate) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk:Aggregate of all instances|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk aggregate) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk:Aggregate of all instances|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk aggregate) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk:Aggregate of all instances|commandsAveraged_average
+    display_name: "Total IOPS (vDisk aggregate) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk:Aggregate of all instances|commandsAveraged_average
+    display_name: "Total IOPS (vDisk aggregate) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk:Aggregate of all instances|commandsAveraged_average
+    display_name: "Total IOPS (vDisk aggregate) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk|numberReadAveraged_average
+    display_name: "Read IOPS (vDisk) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: virtualDisk|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk|numberWriteAveraged_average
+    display_name: "Write IOPS (vDisk) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS (datastore) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS (datastore) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS (datastore) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS (datastore) Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS (datastore) P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS (datastore) Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: virtualDisk:Aggregate of all instances|totalReadLatency_average
+    display_name: "Read Latency (vDisk aggregate) Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: virtualDisk:Aggregate of all instances|totalReadLatency_average
+    display_name: "Read Latency (vDisk aggregate) P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk:Aggregate of all instances|totalReadLatency_average
+    display_name: "Read Latency (vDisk aggregate) Max (ms)"
+    unit: "msec"
+    transformation: MAX
+
+  - attribute: virtualDisk:Aggregate of all instances|totalWriteLatency_average
+    display_name: "Write Latency (vDisk aggregate) Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: virtualDisk:Aggregate of all instances|totalWriteLatency_average
+    display_name: "Write Latency (vDisk aggregate) P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: virtualDisk:Aggregate of all instances|totalWriteLatency_average
+    display_name: "Write Latency (vDisk aggregate) Max (ms)"
+    unit: "msec"
+    transformation: MAX
+
+  - attribute: storage|totalReadLatency_average
+    display_name: "Read Latency (storage) Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: storage|totalReadLatency_average
+    display_name: "Read Latency (storage) P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: storage|totalReadLatency_average
+    display_name: "Read Latency (storage) Max (ms)"
+    unit: "msec"
+    transformation: MAX
+
+  - attribute: storage|totalWriteLatency_average
+    display_name: "Write Latency (storage) Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: storage|totalWriteLatency_average
+    display_name: "Write Latency (storage) P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: storage|totalWriteLatency_average
+    display_name: "Write Latency (storage) Max (ms)"
+    unit: "msec"
+    transformation: MAX

@@ -1,0 +1,274 @@
+id: a74c0bbe-6d4d-4464-a995-af016c7bb8d0
+name: "[VCF CF] OCVS Sizing - Host 30 Day"
+description: >
+  OCVS host-reduction sizing extract, one row per host. Statistics are computed over the raw
+  5-minute samples that exist in the last 30 days; if Operations holds fewer days of 5-minute
+  data the statistic covers only those days. Avg, P95 and Max columns are computed over that
+  window and Current columns are the latest value. An empty value renders as -. The first CSV
+  column is always Name. Intended for CSV export. The Cluster column is the host's parent
+  cluster and is empty for hosts outside a cluster.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: HostSystem
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand Avg (GHz)"
+    unit: "ghz"
+    transformation: AVG
+
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand P95 (GHz)"
+    unit: "ghz"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand Max (GHz)"
+    unit: "ghz"
+    transformation: MAX
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage Avg (GHz)"
+    unit: "ghz"
+    transformation: AVG
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage P95 (GHz)"
+    unit: "ghz"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage Max (GHz)"
+    unit: "ghz"
+    transformation: MAX
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention Avg (%)"
+    unit: "percent"
+    transformation: AVG
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention P95 (%)"
+    unit: "percent"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention Max (%)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: cpu|coreUtilization_average
+    display_name: "CPU Core Utilization Avg (%)"
+    unit: "percent"
+    transformation: AVG
+
+  - attribute: cpu|coreUtilization_average
+    display_name: "CPU Core Utilization P95 (%)"
+    unit: "percent"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|coreUtilization_average
+    display_name: "CPU Core Utilization Max (%)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|active_average
+    display_name: "Memory Active Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|active_average
+    display_name: "Memory Active P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|active_average
+    display_name: "Memory Active Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: cpu|capacity_provisioned
+    display_name: "CPU Capacity Provisioned (GHz)"
+    unit: "ghz"
+    transformation: CURRENT
+
+  - attribute: cpu|totalCapacity_average
+    display_name: "CPU Total Capacity (GHz)"
+    unit: "ghz"
+    transformation: CURRENT
+
+  - attribute: cpu|corecount_provisioned
+    display_name: "CPU Cores Provisioned (cores)"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: mem|totalCapacity_average
+    display_name: "Memory Total Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: mem|host_usable
+    display_name: "Memory Usable (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: sys|poweredOn
+    display_name: "Powered On Share Avg (0-1)"
+    unit: ""
+    transformation: AVG
+
+  - attribute: runtime|connectionState
+    display_name: "Connection State"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: runtime|maintenanceState
+    display_name: "Maintenance State"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: runtime|powerState
+    display_name: "Power State"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: hardware|vendor
+    display_name: "Hardware Vendor"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: hardware|vendorModel
+    display_name: "Hardware Model"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: cpu|numCpuSockets
+    display_name: "CPU Sockets"
+    unit: ""
+    is_property: true
+
+  - attribute: hardware|cpuInfo|numCpuCores
+    display_name: "CPU Cores"
+    unit: ""
+    is_property: true
+
+  - attribute: hardware|cpuInfo|hz
+    display_name: "CPU Speed per Core (GHz)"
+    unit: "ghz"
+    is_property: true
+
+  - attribute: config|hyperThread|available
+    display_name: "Hyperthreading Available"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: config|hyperThread|active
+    display_name: "Hyperthreading Active"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: hardware|memorySize
+    display_name: "Physical Memory (GB)"
+    unit: "gb"
+    is_property: true
+
+  - attribute: summary|version
+    display_name: "ESXi Version"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: sys|build
+    display_name: "ESXi Build"
+    unit: ""
+    is_property: true
+    is_string_attribute: true

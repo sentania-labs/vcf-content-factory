@@ -1,0 +1,245 @@
+id: 98f184bc-ffdf-47f0-81d8-863fef38fe9e
+name: "[VCF CF] OCVS Sizing - vSAN Capacity and Config 30 Day"
+description: >
+  OCVS host-reduction sizing extract, one row per vSAN cluster: disk space, dedup and
+  compression, data protection snapshots, effective capacity, reserves, vSAN configuration and
+  the default storage policy. Statistics are computed over the raw 5-minute samples that exist
+  in the last 30 days; if Operations holds fewer days of 5-minute data the statistic covers
+  only those days. Avg, P95 and Max columns are computed over that window and Current columns
+  are the latest value. An empty value renders as -. The first CSV column is always Name.
+  Intended for CSV export. The Compute Cluster column is empty before VCF Operations 9.1,
+  where the vSAN cluster object is named vSAN Cluster() and has no cluster name property. Some
+  vSAN keys are not defined on older versions and are then empty. The effective capacity
+  columns are not defined on older versions and are then empty. Performance is in the vSAN
+  Performance view.
+
+subject:
+  adapter_kind: VirtualAndPhysicalSANAdapter
+  resource_kind: VirtualSANDCCluster
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: summary|clusterName
+    display_name: "Compute Cluster"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: vsan|diskSpace|totalDiskSpace
+    display_name: "Total Disk Space Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|totalDiskSpace
+    display_name: "Total Disk Space Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|diskSpace|totalDiskSpace
+    display_name: "Total Disk Space Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|diskSpace|usedDiskSpace
+    display_name: "Used Disk Space Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|usedDiskSpace
+    display_name: "Used Disk Space Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|diskSpace|usedDiskSpace
+    display_name: "Used Disk Space Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|diskSpace|diskSpaceUsed
+    display_name: "Disk Space Used Current (%)"
+    unit: "percent"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|diskSpaceUsed
+    display_name: "Disk Space Used Avg (%)"
+    unit: "percent"
+    transformation: AVG
+
+  - attribute: vsan|diskSpace|diskSpaceUsed
+    display_name: "Disk Space Used Max (%)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: vsan|diskSpace|usableCapacity
+    display_name: "Usable Capacity Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|usableCapacity
+    display_name: "Usable Capacity Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|diskSpace|usableCapacity
+    display_name: "Usable Capacity Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|dedupCompressOverview|usedBefore
+    display_name: "Used Before Dedup and Compression Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|dedupCompressOverview|usedBefore
+    display_name: "Used Before Dedup and Compression Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|dedupCompressOverview|usedBefore
+    display_name: "Used Before Dedup and Compression Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|dedupCompressOverview|usedAfter
+    display_name: "Used After Dedup and Compression Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|dedupCompressOverview|usedAfter
+    display_name: "Used After Dedup and Compression Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|dedupCompressOverview|usedAfter
+    display_name: "Used After Dedup and Compression Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|dedupCompressOverview|ratio
+    display_name: "Dedup and Compression Ratio Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: vsan|dedupCompressOverview|ratio
+    display_name: "Dedup and Compression Ratio Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: vsan|dedupCompressOverview|ratio
+    display_name: "Dedup and Compression Ratio Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: vsan|dpSnapshotUsageOverview|dpSnapshotUsage
+    display_name: "Data Protection Snapshot Usage Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|dpSnapshotUsageOverview|dpSnapshotUsage
+    display_name: "Data Protection Snapshot Usage Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: vsan|dpSnapshotUsageOverview|dpSnapshotUsage
+    display_name: "Data Protection Snapshot Usage Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: vsan|diskSpace|effectiveTotalCapacity
+    display_name: "Effective Total Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|effectiveUsedCapacity
+    display_name: "Effective Used Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|effectiveFreeCapacity
+    display_name: "Effective Free Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|diskSpace|effectiveProvisionedCapacity
+    display_name: "Effective Provisioned Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|slackSpace|hostRebuildCapacity
+    display_name: "Host Rebuild Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: vsan|slackSpace|minSpaceRequiredForVsanOp
+    display_name: "Min Space Required for vSAN Operations (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: configuration|vSAN|vsanEsaConfig
+    display_name: "vSAN ESA"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|vSANConfiguration
+    display_name: "vSAN Configuration"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|stretchedCluster
+    display_name: "Stretched Cluster"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|deduplicationAndCompressionEnabled
+    display_name: "Dedup and Compression"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|encryption
+    display_name: "Encryption"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|dataInTransitEncryption
+    display_name: "Data-in-Transit Encryption"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|reservations|operationsReserve
+    display_name: "Operations Reserve"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|reservations|hostRebuildReserve
+    display_name: "Host Rebuild Reserve"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|capacityThresholds|warningThreshold
+    display_name: "Capacity Warning Threshold"
+    unit: ""
+    is_property: true
+
+  - attribute: configuration|vSAN|capacityThresholds|errorThreshold
+    display_name: "Capacity Error Threshold"
+    unit: ""
+    is_property: true
+
+  - attribute: vsan|WhatIfDefaultPolicy|vSANClusterDefaultPolicyName
+    display_name: "Default Storage Policy"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
