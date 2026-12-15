@@ -354,18 +354,29 @@ def _step(n: int, total: int, msg: str) -> None:
     print(f"\n[{n}/{total}] {msg}")
 
 
+#: Spellings of the local account, any case: unset, the Suite API name, the
+#: UI form id, and the login page's display names ("Local Users" on 8.18.7,
+#: "Local Account" on 9.x). None needs a lookup. Same list as the factory's
+#: vcfcf_common.ui_login.LOCAL_SPELLINGS and install.ps1 $script:LocalSpellings.
+_LOCAL_SPELLINGS = ("", "local", "localitem", "local users", "local account")
+
+
+def _is_local_source(source) -> bool:
+    return (source or "").strip().lower() in _LOCAL_SPELLINGS
+
+
 def _resolve_auth_source(raw: str) -> str:
-    """Normalise the user-supplied auth source string.
+    """Normalise the user-supplied auth source string (--auth-source,
+    VCFOPS_AUTH_SOURCE, or the prompt).
 
-    'local' (case-insensitive) or empty -> 'Local' (Suite API canonical value).
-    Anything else (e.g. 'corp.example.com') -> returned as-is.
-
-    Each client is responsible for translating 'Local' to the value its own
-    API endpoint expects:
-      - Suite API (/suite-api/api/auth/token/acquire): authSource = "Local"
-      - UI login (/ui/login.action): authSourceId = "localItem"
+    Any local spelling (unset, 'local' in any case, 'localItem', 'Local
+    Users', 'Local Account') -> 'Local', the Suite API's name for it.
+    Anything else (a directory source name such as 'ad') -> stripped, as
+    given. The Suite API token login sends this name; the UI login posts
+    'localItem' for 'Local' and otherwise resolves the name to the source's
+    id on the instance (UIClient.login).
     """
-    if not raw or raw.strip().lower() == "local":
+    if _is_local_source(raw):
         return "Local"
     return raw.strip()
 
@@ -1046,6 +1057,142 @@ class Client:
 
 
 # ---------------------------------------------------------------------------
+# /ui/ login rules (the factory's vcfcf_common.ui_login, re-stated: this
+# template ships standalone; install.ps1 carries the same rules and texts,
+# and tests/test_install_ui_login_auth_source.py pins the two together).
+# Wire format: knowledge/context/wire-formats/auth_source_wire_formats.md
+# (non-local UI login, measured on 8.18.7, 9.0.2 and 9.1.1).
+# ---------------------------------------------------------------------------
+#: Source types the login page sends to a browser redirect flow.
+_UI_REDIRECT_SOURCE_TYPES = ("SSO_SAML", "VIDM", "VIDB")
+#: Markers in an HTML answer the login page's JS acts on.
+_UI_PAGE_MARKERS = (
+    ("<!-- SessionResolve_Page -->",
+     "the server answered its session-resolve page (the browser would reload "
+     "to settle an existing session); the installer does not complete that step"),
+    ("<!-- Index_Page -->",
+     "the server answered its index page (the browser would reload); the login "
+     "answer 'ok' never came"),
+)
+#: Meanings the login page's JS gives other answers, matched by content.
+_UI_BODY_MEANINGS = (
+    ("notAllowedInteractiveLogin", "this account may not log in interactively"),
+    ("concurrentSessionDetected", "another session for this user is active; the "
+                                  "installer does not force a login"),
+    ("MultipleDomainsExist", "the source spans several domains; give the user as "
+                             "user@domain or dns.domain\\user"),
+    ("SourceUnavailable", "the auth source is unavailable on the server"),
+    ("controllerDown", "the cluster controller is down"),
+    ("forceLogin", "another session for this user is active (answer 'forceLogin'); "
+                   "the installer does not force a login"),
+    ("casaIsDown", "the cluster's CaSA service is down"),
+    ("locked", "the account is locked"),
+    ("role", "the password was accepted but the account holds no VCF Operations role"),
+)
+
+
+def _ui_source_names(sources) -> str:
+    return ", ".join(repr(str(e.get("name"))) for e in sources) or "(none)"
+
+
+def _ui_auth_source_entry(status, body, wanted: str, host: str):
+    """``(entry, None)`` for the one getAuthSources entry named *wanted*
+    (exact, then case-insensitive), or ``(None, refusal)``. Every refusal is
+    before any credential is posted and says so."""
+    if status != 200 or not isinstance(body, list):
+        return None, (f"UI login: could not read the auth sources on {host} "
+                      f"(getAuthSources answered HTTP {status}, not a JSON list), "
+                      f"so the available sources are unknown. No credential was sent.")
+    sources = [e for e in body if isinstance(e, dict)]
+    wanted = (wanted or "").strip()
+    exact = [e for e in sources if str(e.get("name") or "") == wanted]
+    matches = exact or [e for e in sources
+                        if str(e.get("name") or "").lower() == wanted.lower()]
+    names = _ui_source_names(sources)
+    if not matches:
+        return None, (f"UI login: auth source {wanted!r} not found on {host}; "
+                      f"available: {names}. Give one of these names as the auth "
+                      f"source. No credential was sent.")
+    if len(matches) > 1:
+        how = "exactly" if exact else "ignoring case"
+        return None, (f"UI login: auth source {wanted!r} does not name one source on "
+                      f"{host}: {len(matches)} sources match it {how} "
+                      f"({_ui_source_names(matches)}); available: {names}. Give the "
+                      f"exact name of one source. No credential was sent.")
+    entry = matches[0]
+    stype = str(entry.get("type") or "")
+    if stype.upper() in _UI_REDIRECT_SOURCE_TYPES:
+        return None, (f"UI login: auth source {str(entry.get('name'))!r} on {host} is "
+                      f"type {stype}, which logs in through a browser redirect, not "
+                      f"the /ui/ login form this installer uses; use a local account "
+                      f"or a directory source (Active Directory, LDAP, vCenter). "
+                      f"Available: {names}. No credential was sent.")
+    if not str(entry.get("id") or "").strip():
+        return None, (f"UI login: auth source {str(entry.get('name'))!r} on {host} has "
+                      f"no id in getAuthSources; available: {names}. No credential "
+                      f"was sent.")
+    return entry, None
+
+
+def _ui_login_form(user: str, password: str, entry) -> Dict[str, str]:
+    """The login POST fields. *entry* None is the local account: exactly the
+    form this installer has always sent."""
+    if entry is None:
+        sid, sname, stype = "localItem", "Local Account", ""
+    else:
+        sid = str(entry.get("id"))
+        sname = str(entry.get("name") or "")
+        stype = str(entry.get("type") or "")
+    return {
+        "mainAction": "login",
+        "userName": user,
+        "password": password,
+        "authSourceId": sid,
+        "authSourceName": sname,
+        "authSourceType": stype,
+        "forceLogin": "false",
+        "timezone": "0",
+        "languageCode": "us",
+    }
+
+
+def _ui_safe_answer(text, password) -> str:
+    """A login answer fit for a message: the password redacted, control
+    characters blanked (so repr() here and install.ps1 Format-PyRepr print
+    the same), an HTML answer reduced to its size, at most 200 characters."""
+    body = (text or "").strip()
+    if password:
+        body = body.replace(password, "<redacted>")
+    if body.startswith("<"):
+        return f"an HTML page ({len(body.encode('utf-8', 'replace'))} bytes)"
+    return re.sub(r"[\x00-\x1f\x7f]", " ", body)[:200]
+
+
+def _ui_refusal_message(host: str, user: str, entry, local: bool, raw: str,
+                        safe: str) -> str:
+    """Why the login answer was not 'ok', without the answer's own text
+    (only a key it matched, or the safe summary)."""
+    where = f"UI login on {host} as {user!r}"
+    src = "Local" if local else str(entry.get("name"))
+    if raw == "?":
+        if local:
+            return (f"{where} refused: credentials refused for source 'Local' (the "
+                    f"local account). Check the user name and password.")
+        return (f"{where} refused: credentials or user form refused for source "
+                f"{src!r} (the server gives one answer for both). A NETBIOS "
+                f"DOMAIN\\user name is refused; user@domain (UPN) works.")
+    for marker, meaning in _UI_PAGE_MARKERS:
+        if marker in raw:
+            return f"{where} (source {src!r}) not completed: {meaning}."
+    if not raw.startswith("<"):
+        for key, meaning in _UI_BODY_MEANINGS:
+            if key in raw:
+                return f"{where} (source {src!r}) refused: {meaning} (answer {key!r})."
+    shown = safe if safe.startswith("an HTML page") else repr(safe)
+    return f"{where} (source {src!r}) failed: unexpected answer {shown}."
+
+
+# ---------------------------------------------------------------------------
 # UI session client (dashboards + views delete)
 # ---------------------------------------------------------------------------
 class UIClient:
@@ -1064,45 +1211,77 @@ class UIClient:
         self._host = host
         self._user = user
         self._password = password
-        # The UI login form expects "localItem"; Suite API uses "Local".
-        # Accept the canonical "Local" value and translate here.
-        self._auth_source = "localItem" if auth_source == "Local" else auth_source
+        # The source name as the Suite API takes it ("Local" or e.g. "ad");
+        # login() maps it to the form's authSourceId.
+        self._auth_source = auth_source
         self._verify_ssl = verify_ssl
         self._session: Optional[requests.Session] = None
         self._csrf_token: Optional[str] = None
         self._tid = 1
 
     def login(self) -> None:
+        """The /ui/ login (wire format measured on 8.18.7, 9.0.2 and 9.1.1).
+
+        A local source posts the localItem form exactly as before, with no
+        lookup. Any other source is resolved by name through the anonymous
+        getAuthSources list, in this session, before any credential is
+        posted; the form then carries the source's id (the server reads only
+        authSourceId; a name there is refused with '?'). Neither the lookup
+        nor the POST follows a redirect: a 307/308 would re-send the
+        password to the Location. No answer text that could echo the form
+        reaches a message."""
         s = _new_session(self._verify_ssl)
+        host = self._host
+        url = f"https://{host}/ui/login.action"
+        local = _is_local_source(self._auth_source)
 
-        # Step 1: seed JSESSIONID
-        s.get(f"https://{self._host}/ui/login.action", params={"vcf": "1"})
+        # Step 1: seed JSESSIONID, and resolve a directory source in the
+        # same session. Nothing has been sent that carries a credential.
+        entry = None
+        try:
+            s.get(url, params={"vcf": "1"})
+            if not local:
+                r = s.get(url, params={"mainAction": "getAuthSources"},
+                          allow_redirects=False)
+                status = r.status_code
+                try:
+                    body = r.json() if status == 200 else None
+                except ValueError:
+                    body = None
+                entry, refusal = _ui_auth_source_entry(status, body, self._auth_source, host)
+                if refusal:
+                    _die(refusal)
+                if str(entry.get("id")) == "localItem":
+                    # A name that resolves to the local entry is the local
+                    # account: the legacy form.
+                    entry, local = None, True
+        except requests.exceptions.RequestException:
+            _die(f"UI login: cannot connect to {host}. No credential was sent.")
 
-        # Step 2: login with credentials
-        resp = s.post(
-            f"https://{self._host}/ui/login.action",
-            data={
-                "mainAction": "login",
-                "userName": self._user,
-                "password": self._password,
-                "authSourceId": self._auth_source,
-                "authSourceName": "Local Account",
-                "authSourceType": "",
-                "forceLogin": "false",
-                "timezone": "0",
-                "languageCode": "us",
-            },
-        )
-        if resp.text.strip() != "ok":
-            _die(f"UI authentication failed: {resp.text!r}")
-
-        # Step 3: hit index.action WITHOUT following the 302 redirect.
-        # OPS_SESSION cookie is set on the 302 response and cleared if
-        # the redirect is followed.
-        resp = s.get(
-            f"https://{self._host}/ui/index.action",
-            allow_redirects=False,
-        )
+        # Step 2: the form; never follow a redirect.
+        try:
+            resp = s.post(url, data=_ui_login_form(self._user, self._password, entry),
+                          allow_redirects=False)
+            if 300 <= resp.status_code < 400:
+                _die(f"UI login on {host}: the login POST was redirected (HTTP "
+                     f"{resp.status_code}); the redirect was not followed, so the "
+                     f"credential went nowhere else. Check the host name and any "
+                     f"proxy or load balancer in front of it.")
+            raw = (resp.text or "").strip()
+            if raw != "ok":
+                _die(_ui_refusal_message(host, self._user, entry, local, raw,
+                                         _ui_safe_answer(raw, self._password)))
+            # Step 3: hit index.action WITHOUT following the 302 redirect.
+            # OPS_SESSION cookie is set on the 302 response and cleared if
+            # the redirect is followed. A GET with no body: cookies only.
+            resp = s.get(
+                f"https://{self._host}/ui/index.action",
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException:
+            _die(f"UI login: the connection to {host} failed after the login form "
+                 f"was sent or while sending it; the server may have received the "
+                 f"credential. Check the host and the network, then retry.")
         ops_cookie = resp.cookies.get("OPS_SESSION") or s.cookies.get("OPS_SESSION")
         if not ops_cookie:
             _die("OPS_SESSION cookie not received -- check credentials and auth source")
@@ -1156,7 +1335,8 @@ class UIClient:
         """Delete dashboards by (uuid, name) tuples.
 
         HTTP 200 is not a delete: only the owner's ``deleteTab`` deletes,
-        and a non-owner's answers 200 and deletes nothing (9.1.1). Call
+        and a non-owner's answers 200 and deletes nothing (8.18.7, 9.0.2 and
+        9.1.1). Call
         :func:`_delete_dashboards_verified`, which re-lists."""
         assert self._session and self._csrf_token
         tab_ids = [{"tabId": uid, "tabName": name} for uid, name in dashboards]
@@ -1415,6 +1595,15 @@ def _build_dashboard_zip(views_xml: str, dashboard_json: str,
     return buf.getvalue()
 
 
+_VIEW_DEF_RE = re.compile(r"<ViewDef[\s>/]")
+
+
+def _count_view_defs(views_xml) -> int:
+    """How many <ViewDef> elements a rendered views_content.xml carries (the
+    VIEW_DEFINITIONS count sent; unbounded, unlike the advisory names)."""
+    return len(_VIEW_DEF_RE.findall(views_xml or ""))
+
+
 def _extract_dashboard_ids(dashboard_json: str) -> list:
     data = json.loads(dashboard_json)
     return [d["id"] for d in (data.get("dashboards") or []) if d.get("id")]
@@ -1559,11 +1748,27 @@ def _all_skipped_summaries(result: dict, content_types) -> dict:
     return flagged
 
 
-#: The factory's vcfcf_dashboards.client.SHORTFALL_SEVERITY, re-stated (this
-#: template ships standalone; a parity test pins it). Only DASHBOARDS, the
-#: measured type, is an error; every other type's shortfall is a warning
-#: that changes no exit code, because its `total` is not verified.
-_SHORTFALL_SEVERITY = {"DASHBOARDS": "error"}
+#: The factory's vcfcf_dashboards.client.SHORTFALL_SEVERITY,
+#: STRICT_IMPORT_TYPES and EXPIRED_LICENSE_HINT, re-stated (this template
+#: ships standalone; a parity test pins them). A shortfall is an error (exit
+#: 2) for the four types whose `total` is measured to count the objects sent;
+#: every other type's is a warning that changes no exit code. For the strict
+#: types, fewer imported than total is an error even when the rest were
+#: skipped or failed: under force=true, which this installer sends, every
+#: measured healthy import counted every object as imported.
+_SHORTFALL_SEVERITY = {
+    "DASHBOARDS": "error",
+    "REPORT_DEFINITIONS": "error",
+    "SUPER_METRICS": "error",
+    "VIEW_DEFINITIONS": "error",
+}
+_STRICT_IMPORT_TYPES = ("REPORT_DEFINITIONS", "SUPER_METRICS", "VIEW_DEFINITIONS")
+_EXPIRED_LICENSE_HINT = (
+    "On Aria Operations 8.18.7 the same signatures came from an instance "
+    "whose license had expired (inferred, not proven); check its license "
+    "under Administration > Management > Licensing."
+)
+_STATE_WORD_RE = re.compile(r"[A-Za-z_]{1,40}")
 
 
 def _whole(value):
@@ -1582,10 +1787,13 @@ def _whole(value):
 
 def _import_count_findings(result: dict, content_types=None) -> list:
     """[(severity, contentType, message)] for a FINISHED import result; the
-    factory's import_count_findings re-stated (parity test). On 8.18.7 and
-    9.0.2 a dashboard with a widget type the build does not know aborts the
-    whole dashboards batch, and the task still reports FINISHED with
-    imported=skipped=failed=0: counters short of total are the only sign."""
+    factory's import_count_findings re-stated (parity test). A per-type
+    state other than FINISHED is an error (8.18.7 with an expired license:
+    views and reports skipped=N, type state FAILED). Counters short of total
+    are the only sign of a lost dashboards batch (8.18.7, 9.0.2: an unknown
+    widget type) or of super metrics dropped by an 8.18.7 instance whose
+    license expired. Fewer imported than total is an error for the strict
+    types."""
     if not isinstance(result, dict) or result.get("state") != "FINISHED":
         return []
     found = {}
@@ -1597,6 +1805,10 @@ def _import_count_findings(result: dict, content_types=None) -> list:
             ct = "?"
         if content_types and ct not in content_types:
             continue
+        state = entry.get("state")
+        if isinstance(state, str) and state and state != "FINISHED":
+            found[ct] = ("error", _import_state_message(ct, state, entry))
+            continue
         if entry.get("total") is None:
             continue
         counts = [_whole(entry.get(k)) for k in ("total", "imported", "skipped", "failed")]
@@ -1607,7 +1819,115 @@ def _import_count_findings(result: dict, content_types=None) -> list:
         if imported + skipped + failed < total:
             found[ct] = (_SHORTFALL_SEVERITY.get(ct, "warning"),
                          _import_shortfall_message(ct, tuple(counts)))
+        elif ct in _STRICT_IMPORT_TYPES and imported < total:
+            found[ct] = ("error", _import_not_imported_message(ct, tuple(counts)))
     return [(sev, ct, msg) for ct, (sev, msg) in sorted(found.items())]
+
+
+def _strict_tail(content_type: str) -> str:
+    """Same text as vcfcf_dashboards.client._strict_tail."""
+    return " " + _EXPIRED_LICENSE_HINT
+
+
+def _state_word(state) -> str:
+    """Same rule as vcfcf_dashboards.client._state_word."""
+    if isinstance(state, str) and _STATE_WORD_RE.fullmatch(state):
+        return state
+    return "an unrecognised value"
+
+
+def _import_state_message(content_type: str, state, entry: dict) -> str:
+    """Same text as vcfcf_dashboards.client.import_state_message."""
+    counts = [_whole(entry.get(k)) for k in ("total", "imported", "skipped", "failed")]
+    shown = ""
+    if entry.get("total") is not None and not any(c is False for c in counts):
+        total, imported, skipped, failed = counts
+        shown = (f" (imported={imported} skipped={skipped} failed={failed} "
+                 f"of total {total})")
+    head = (f"{content_type}: the import result gives this content type the "
+            f"state {_state_word(state)}, not FINISHED{shown}, while the task "
+            f"reported FINISHED.")
+    if content_type in _STRICT_IMPORT_TYPES:
+        return head + _strict_tail(content_type)
+    if content_type == "DASHBOARDS":
+        return head + " Check which dashboards exist on the instance."
+    return head + (" Check on the instance which objects exist, and report it "
+                   "with the import envelope.")
+
+
+def _import_not_imported_message(content_type: str, counts) -> str:
+    """Same text as vcfcf_dashboards.client.import_not_imported_message."""
+    total, imported, skipped, failed = counts
+    return (
+        f"{content_type}: the import imported {imported} of {total} "
+        f"(skipped={skipped} failed={failed}), and the task still reported "
+        f"FINISHED. Under force=true, which this import sent, a healthy import "
+        f"counts every object as imported." + _strict_tail(content_type)
+    )
+
+
+def _import_type_verdict(result: dict, content_type: str, sent: int) -> tuple:
+    """(verdict, imported, message) for one content type; the factory's
+    vcfcf_dashboards.client.import_type_verdict re-stated (parity test).
+    "ok" only when the type's imported equals its total (or, with no total
+    in the result, the count sent); "error" when the findings have an error
+    for it; "unconfirmed" when the result does not say. Never "ok" from the
+    count sent alone."""
+    ct = content_type
+    if not isinstance(result, dict) or result.get("state") != "FINISHED":
+        state = result.get("state") if isinstance(result, dict) else None
+        return ("error", None,
+                f"{ct}: the import task finished with the state "
+                f"{_state_word(state)}, not FINISHED.")
+    for sev, _ct, msg in _import_count_findings(result, (ct,)):
+        if sev == "error":
+            return ("error", None, msg)
+    entries = [e for e in result.get("operationSummaries") or []
+               if isinstance(e, dict) and e.get("contentType") == ct]
+    check = " Check on the instance which of them exist."
+    if not entries:
+        return ("unconfirmed", None,
+                f"{ct}: not confirmed imported: the import result has no {ct} "
+                f"summary, so it does not say whether the {sent} sent were "
+                f"imported." + check)
+    imported = 0
+    total = 0
+    has_total = True
+    for e in entries:
+        got = _whole(e.get("imported"))
+        tot = e.get("total")
+        tot_n = _whole(tot) if tot is not None else 0
+        if got is False or tot_n is False:
+            return ("unconfirmed", None,
+                    f"{ct}: not confirmed imported: the import result's {ct} "
+                    f"counters are not all whole numbers." + check)
+        imported += got
+        if tot is None:
+            has_total = False
+        else:
+            total += tot_n
+    if not has_total:
+        if imported == sent:
+            return ("ok", imported, "")
+        return ("unconfirmed", None,
+                f"{ct}: not confirmed imported: the import result has no total "
+                f"for {ct} and says imported={imported} of the {sent} sent." + check)
+    if imported == total and not (total == 0 and sent > 0):
+        return ("ok", imported, "")
+    return ("unconfirmed", None,
+            f"{ct}: not confirmed imported: the import result says "
+            f"imported={imported} of total {total} for the {sent} sent." + check)
+
+
+#: Prefix of a not-confirmed import in ctx["advisories"] (no exit-code change).
+_UNCONFIRMED_PREFIX = "NOT CONFIRMED: "
+
+
+def _record_unconfirmed(ctx: Dict, message: str) -> None:
+    """A type the import result does not confirm: a WARN, and a line in the
+    attention list (it is neither OK nor an error)."""
+    _warn(_UNCONFIRMED_PREFIX + message)
+    ctx.setdefault("advisories", []).append(_UNCONFIRMED_PREFIX + message)
 
 
 def _import_shortfall_message(content_type: str, counts) -> str:
@@ -1629,6 +1949,8 @@ def _import_shortfall_message(content_type: str, counts) -> str:
             "'restoreData failed to import Dashboards'. Check which dashboards "
             "exist on the instance."
         )
+    if content_type in _STRICT_IMPORT_TYPES:
+        return head + _strict_tail(content_type)
     return head + (
         f" What total counts for {content_type} has not been verified (no "
         f"healthy {content_type} import result with a total is recorded), so "
@@ -1664,8 +1986,9 @@ def _lost_import_lines(lost) -> list:
                    "Operations version cannot import (see IMPORT SHORTFALL above). "
                    "Waiting or refreshing will not bring them back.")
         else:
-            why = ("the import accounted for fewer objects than it carried "
-                   "(see IMPORT SHORTFALL above).")
+            why = ("the import result shows fewer imported than it carried, "
+                   "although the task reported FINISHED (see IMPORT SHORTFALL "
+                   "above). Waiting or refreshing will not bring them back.")
         lines.append(f"ERROR: {ct} were not imported: {why}")
     if lines:
         lines.insert(0, "")
@@ -2021,6 +2344,101 @@ def _preflight_report_features(client, bundles: List[Dict]):
     for w in warnings:
         _warn(w)
     return True, version
+
+
+# ---------------------------------------------------------------------------
+# Expired-license preflight (8.x)
+#
+# Measured on Aria Operations 8.18.7 (2026-12-14): after its only license
+# expired, the instance dropped every super metric, view and report
+# definition from a content import while the task reported FINISHED. That
+# the license is the cause is inferred (timing, and a 403 on super metric
+# create for every administrator), not proven. The factory's
+# vcfcf_dashboards.client expired_license_check, format_epoch_ms and
+# license_refusal_message, re-stated (parity test). Only a clear "every
+# license expired" refuses; a 404 (9.x) or any other answer skips the check.
+# The import result check is what guarantees an honest report.
+# ---------------------------------------------------------------------------
+_MAX_EPOCH_MS = 253402300799999
+#: Manifest key -> what the refusal calls it, in the order it lists them.
+_LICENSE_GATED_KEYS = (("supermetrics", "super metrics"), ("views", "views"),
+                       ("reports", "report definitions"))
+
+
+def _expired_license_check(status, body, now_ms: int):
+    """Same rule as vcfcf_dashboards.client.expired_license_check:
+    (count, latest expiry ms or None) when every license has expired, else
+    None. Never reads the license key."""
+    if status != 200 or not isinstance(body, dict):
+        return None
+    lic = body.get("solutionLicenses")
+    if not isinstance(lic, list) or not lic:
+        return None
+    latest = None
+    for entry in lic:
+        if not isinstance(entry, dict):
+            return None
+        statuses = entry.get("statuses")
+        texts = [t for t in statuses if isinstance(t, str)] if isinstance(statuses, list) else []
+        date = entry.get("expirationDate")
+        date_ok = (isinstance(date, int) and not isinstance(date, bool)
+                   and 0 < date < _MAX_EPOCH_MS)
+        if texts:
+            expired = any("expired" in t.lower() for t in texts)
+        else:
+            expired = date_ok and date < now_ms
+        if not expired:
+            return None
+        if date_ok and (latest is None or date > latest):
+            latest = date
+    return (len(lic), latest)
+
+
+def _format_epoch_ms(ms) -> str:
+    """Same text as vcfcf_dashboards.client.format_epoch_ms."""
+    import datetime
+    if ms is None:
+        return "an unknown date"
+    stamp = datetime.datetime.fromtimestamp(ms / 1000, tz=datetime.timezone.utc)
+    return stamp.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _license_refusal_message(count: int, latest_ms, kinds: str, again: str) -> str:
+    """Same text as vcfcf_dashboards.client.license_refusal_message."""
+    return (
+        f"refused before import: every license on this instance has expired "
+        f"({count} license(s), the latest expired on {_format_epoch_ms(latest_ms)}; "
+        f"GET /api/deployment/licenses). After its license expired, an Aria "
+        f"Operations 8.18.7 instance silently dropped super metrics, views and "
+        f"report definitions from content imports while reporting them "
+        f"finished; the license as the cause is inferred, not proven. Nothing "
+        f"was imported ({kinds}). Apply a valid license (Administration > "
+        f"Management > Licensing), then {again}."
+    )
+
+
+def _preflight_license(client, bundles: List[Dict]) -> None:
+    """Before anything is imported: when a selected bundle carries super
+    metrics, views or reports and every license on the instance has
+    expired, refuse the run (exit 1). The whole run, not those types alone:
+    the views ship in the dashboards' own import, and dashboards without
+    their views install broken. Any request failure or unclear answer skips
+    the check."""
+    kinds = [label for key, label in _LICENSE_GATED_KEYS
+             if any(_bundle_has_key(b, key) for b in bundles)]
+    if not kinds:
+        return
+    try:
+        r = client._req("GET", "/api/deployment/licenses")
+        status = r.status_code
+        body = r.json() if status == 200 else None
+        found = _expired_license_check(status, body, int(time.time() * 1000))
+    except (Exception, SystemExit):  # noqa: BLE001 - a 401 re-auth can _die; unclear, never a block
+        return
+    if found is None:
+        return
+    _die(_license_refusal_message(found[0], found[1], ", ".join(kinds),
+                                  "run the installer again"))
 
 
 # ---------------------------------------------------------------------------
@@ -2421,9 +2839,14 @@ def _install_supermetrics(ctx: Dict) -> None:
                   f"import, retrying to re-register in SM catalog...")
             result = ctx["client"].import_content_zip(sm_zip, "super metrics (retry)") or {}
 
-    if _record_import_shortfalls(ctx, result):
+    if "SUPER_METRICS" in _record_import_shortfalls(ctx, result):
         return
-    _ok(f"Imported {len(sm_dict)} super metric(s)")
+    # OK only from the result's own count, and only when it equals total.
+    verdict, imported, message = _import_type_verdict(result, "SUPER_METRICS", len(sm_dict))
+    if verdict == "ok":
+        _ok(f"Imported {imported} super metric(s)")
+    else:
+        _record_unconfirmed(ctx, message)
 
 
 def _install_dashboards(ctx: Dict) -> None:
@@ -2510,7 +2933,12 @@ def _install_dashboards(ctx: Dict) -> None:
         _warn(advisory)
         ctx.setdefault("advisories", []).append(advisory)
     elif "DASHBOARDS" not in short:
-        _ok("Imported 1 dashboard")
+        # OK only from the result's own count, and only when it equals total.
+        verdict, imported, message = _import_type_verdict(result, "DASHBOARDS", len(dash_ids))
+        if verdict == "ok":
+            _ok(f"Imported {imported} dashboard(s)")
+        else:
+            _record_unconfirmed(ctx, message)
 
     if n_views and "VIEW_DEFINITIONS" not in short:
         if "VIEW_DEFINITIONS" in flagged:
@@ -2525,7 +2953,12 @@ def _install_dashboards(ctx: Dict) -> None:
             _warn(advisory)
             ctx.setdefault("advisories", []).append(advisory)
         else:
-            _ok(f"Imported {n_views} view(s)")
+            verdict, imported, message = _import_type_verdict(
+                result, "VIEW_DEFINITIONS", _count_view_defs(views_xml))
+            if verdict == "ok":
+                _ok(f"Imported {imported} view(s)")
+            else:
+                _record_unconfirmed(ctx, message)
 
     # Deliberately NOT appended to ctx["warnings"]: that list drives
     # sys.exit(2), and this class must not fail an install that genuinely
@@ -2950,7 +3383,7 @@ def _uninstall_symptoms(ctx: Dict) -> None:
             continue
         r = ctx["client"]._req("DELETE", f"/api/symptomdefinitions/{sid}")
         if r.status_code in (200, 204):
-            _ok(f"Deleted: {name}")
+            _ok_removed(ctx, f"Deleted: {name}")
         else:
             warn = f"Symptom delete failed for '{name}' ({r.status_code})"
             _warn(warn)
@@ -2984,7 +3417,7 @@ def _uninstall_alerts(ctx: Dict) -> None:
             continue
         r = ctx["client"]._req("DELETE", f"/api/alertdefinitions/{aid}")
         if r.status_code in (200, 204):
-            _ok(f"Deleted: {name}")
+            _ok_removed(ctx, f"Deleted: {name}")
         else:
             warn = f"Alert delete failed for '{name}' ({r.status_code})"
             _warn(warn)
@@ -3036,10 +3469,15 @@ def _install_reports(ctx: Dict) -> None:
             ctx.setdefault("advisories", []).append(note)
     reports_zip = _build_reports_zip(reports_xml, ctx["marker"], ctx["owner_id"])
     result = ctx["client"].import_content_zip(reports_zip, "reports") or {}
-    if _record_import_shortfalls(ctx, result):
+    if "REPORT_DEFINITIONS" in _record_import_shortfalls(ctx, result):
         return
+    # OK only from the result's own count, and only when it equals total.
     n_reports = reports_xml.count("<ReportDef ")
-    _ok(f"Imported {n_reports} report definition(s)")
+    verdict, imported, message = _import_type_verdict(result, "REPORT_DEFINITIONS", n_reports)
+    if verdict == "ok":
+        _ok(f"Imported {imported} report definition(s)")
+    else:
+        _record_unconfirmed(ctx, message)
     # Note: report uninstall (like view and dashboard uninstall) requires the
     # admin UI session via the SPA Ext.Direct path. Run --uninstall as admin.
 
@@ -3047,9 +3485,9 @@ def _install_reports(ctx: Dict) -> None:
 # ---------------------------------------------------------------------------
 # Verified dashboard delete (issue #378)
 #
-# The UI deleteTab answers HTTP 200 whether or not it deleted anything: on
-# 9.1.1 only the owner's delete deletes, and a non-owner's (the built-in
-# admin account included) is a 200 no-op. So the uninstall re-lists and
+# The UI deleteTab answers HTTP 200 whether or not it deleted anything: only
+# the owner's delete deletes, and a non-owner's (the built-in admin account
+# included) is a 200 no-op (measured on 8.18.7, 9.0.2 and 9.1.1). So the uninstall re-lists and
 # reports each dashboard deleted, still listed, or not verified, and a
 # survivor fails the run (exit 2). The factory's
 # vcfcf_dashboards.ui_client (delete_dashboards_verified,
@@ -3089,8 +3527,8 @@ def _dashboard_delete_blockers(entry: Dict[str, Any], session_user) -> List[str]
     owner = str(entry.get("owner") or "").strip()
     if not (owner and session_user and owner.lower() != session_user.strip().lower()):
         return []
-    return [f"listed owner {owner!r} differs from session user {session_user!r}; on "
-            f"9.1.1 only the owner's delete deletes (8.18.7 and 9.0.2 not measured)"]
+    return [f"listed owner {owner!r} differs from session user {session_user!r}; only "
+            f"the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1)"]
 
 
 def _session_user_name(client) -> Optional[str]:
@@ -3153,6 +3591,14 @@ def _delete_dashboards_verified(ui_client, dashboards: List[Tuple[str, str]],
     return result
 
 
+def _ok_removed(ctx: Dict, msg: str) -> None:
+    """An uninstall OK line for an item this run removed; counted so the
+    closing line never says everything was already absent when something
+    was removed."""
+    _ok(msg)
+    ctx.setdefault("removed", []).append(msg)
+
+
 #: An uninstall warning that says the item was already absent (every
 #: ``<Type> not found: <name>`` line the uninstall functions append).
 _NOT_FOUND_RE = re.compile(
@@ -3208,7 +3654,7 @@ def _uninstall_dashboards(ctx: Dict) -> None:
         warnings.append(warn)
         return
     for _, name in res["deleted"]:
-        _ok(f"Deleted (gone from the listing): {name}")
+        _ok_removed(ctx, f"Deleted (gone from the listing): {name}")
     for e in res["remaining"]:
         why = _dashboard_delete_blockers(e, session_user)
         if why:
@@ -3253,7 +3699,7 @@ def _uninstall_views(ctx: Dict) -> None:
             continue
         try:
             ui_client.delete_view(view_id, name)
-            _ok(f"Deleted: {name}")
+            _ok_removed(ctx, f"Deleted: {name}")
         except RuntimeError as exc:
             warn = f"View delete failed for '{name}': {exc}"
             _warn(warn)
@@ -3287,7 +3733,7 @@ def _uninstall_reports(ctx: Dict) -> None:
         try:
             ui_client.delete_reports(to_delete)
             for _, name in to_delete:
-                _ok(f"Deleted: {name}")
+                _ok_removed(ctx, f"Deleted: {name}")
         except RuntimeError as exc:
             warn = f"Report batch delete failed: {exc}"
             _warn(warn)
@@ -3307,7 +3753,7 @@ def _uninstall_supermetrics(ctx: Dict) -> None:
             continue
         sc = ctx["client"].delete_supermetric(sm_id)
         if sc in (200, 204):
-            _ok(f"Deleted: {name}")
+            _ok_removed(ctx, f"Deleted: {name}")
         elif sc == 409:
             warn = f"Skipped: {name} (referenced by other content; use --force to override)"
             _warn(warn)
@@ -3358,7 +3804,7 @@ def _uninstall_customgroups(ctx: Dict) -> None:
             continue
         sc = ctx["client"].delete_customgroup(cg_id)
         if sc in (200, 204):
-            _ok(f"Deleted: {name}")
+            _ok_removed(ctx, f"Deleted: {name}")
         else:
             warn = f"Custom group delete returned HTTP {sc} for '{name}'"
             _warn(warn)
@@ -3603,6 +4049,9 @@ def _uninstall_one_bundle(bundle: Dict, global_ctx: Dict, step_base: int,
         "warnings": warnings,
         "names": [],
     }
+    # Shared with global_ctx (same list) so the closing line counts every
+    # bundle's removals; a caller without one gets its own.
+    ctx.setdefault("removed", [])
 
     step = step_base
     for entry in active:
@@ -3661,6 +4110,9 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
     _preflight_widget_floors(client, selected_bundles)
     # And a report feature this version refuses loses its template (#369).
     report_feature_version = _preflight_report_features(client, selected_bundles)
+    # And an 8.x instance whose every license expired drops super metrics,
+    # views and reports while reporting the import finished.
+    _preflight_license(client, selected_bundles)
 
     global_ctx: Dict = {
         "client": client,
@@ -3847,6 +4299,8 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
         "owner_id": None,
         "args": args,
         "force": force,
+        # Every item this run removed (shared by every bundle's ctx).
+        "removed": [],
     }
 
     for bundle in selected_bundles:
@@ -3875,9 +4329,18 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
                 print(f"  ({len(not_found)} item(s) were already absent)")
             sys.exit(2)
         else:
-            print(f"Done. All targeted content was already absent ({len(not_found)} item(s) not found).")
+            print(_uninstall_absent_line(len(global_ctx["removed"]), len(not_found)))
     else:
         print("Done. All content removed successfully.")
+
+
+def _uninstall_absent_line(removed: int, not_found: int) -> str:
+    """The closing line of an uninstall with no failure and some items not
+    found: never "all already absent" when this run removed something."""
+    if removed:
+        return (f"Done. Removed {removed} item(s); {not_found} item(s) were "
+                f"already absent (not found).")
+    return f"Done. All targeted content was already absent ({not_found} item(s) not found)."
 
 
 # ---------------------------------------------------------------------------

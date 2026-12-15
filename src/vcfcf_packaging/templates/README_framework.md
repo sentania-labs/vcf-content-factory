@@ -68,6 +68,17 @@ validation.
 If your VCF Operations instance is configured only with `VIDB` or `VIDM`
 auth sources, create a local service account for automation use.
 
+**Giving the auth source.**  `--auth-source` / `VCFOPS_AUTH_SOURCE` / the
+prompt take the source's name as VCF Operations shows it.  Unset, `local`,
+`Local Users`, `Local Account` and `localItem` (any case) all mean the local
+account.  The uninstall's UI sign-in looks any other name up on the instance
+first (exact, then ignoring case) and stops, before sending the password,
+when the name matches no source or several, when the list cannot be read,
+or when the source signs in through a browser redirect (SSO_SAML, VIDM,
+VIDB); the message lists the available sources and says no credential was
+sent.  Give a directory user as `user@domain` (UPN): a `DOMAIN\user` name
+is refused.
+
 > The auth-source landscape evolves with each Ops release. Watch this
 > README and the framework's documentation for updates.
 
@@ -97,10 +108,32 @@ Both scripts:
 - Accept environment variables (`VCFOPS_HOST`, `VCFOPS_USER`,
   `VCFOPS_PASSWORD`, `VCFOPS_AUTH_SOURCE`).
 - Support `--uninstall` / `-Uninstall` to remove all content.
-- Exit 0 on success; 1 when the installer refuses before importing
-  anything (the instance's version is below a measured floor for content
-  in the bundle, or the dashboard list cannot be read on uninstall); 2 on
-  partial failure (warnings).
+- Exit 0 on success (possibly with an attention list at the end); 1 when
+  the installer refuses before importing anything (the instance's version
+  is below a measured floor for content in the bundle, every license on an
+  8.x instance has expired and the bundle carries super metrics, views or
+  reports, a UI sign-in cannot proceed, or the dashboard list cannot be
+  read on uninstall); 2 on partial failure, which includes any content type
+  the import result shows as not imported (the run then ends on
+  `ERROR: <type> were not imported`).
+
+**OK means the instance said so.**  A content type prints `OK  Imported N
+...` only when the import result's own count of imported objects equals the
+total it reports.  A type the result shows short, or with a state other
+than FINISHED, is an error (exit 2).  A result that does not say (no
+summary for the type, no total that matches what was sent) is listed as
+`NOT CONFIRMED` in the attention list and does not change the exit code:
+check on the instance which objects exist.
+
+**Expired license (8.x).**  On Aria Operations 8.18.7, an instance whose
+license had expired dropped super metrics, views and report definitions
+from content imports while reporting them finished (the license as the
+cause is inferred, not proven).  Before importing, the installer reads the
+instance's licenses; when every one has expired and the bundle carries
+those types, it refuses before importing anything and exits 1.  Apply a
+valid license (Administration > Management > Licensing) and run it again.
+A VCF Operations 9.x instance answers that request 404; the check is then
+skipped.
 
 **Report elements an older version refuses.**  Some report template
 elements (the cover page font colour, `<FontColor>`) are refused by older
@@ -193,7 +226,8 @@ Report definitions are deleted via the Ext.Direct UI session endpoint
 whether or not it removed anything (a dashboard owned by another account
 is left in place), so the uninstaller lists the dashboards again afterwards.
 A dashboard still listed is reported as `NOT DELETED`, with its listed
-owner, and the run exits 2.  Delete it in the VCF Operations UI (Manage
+owner, and the run exits 2 (a delete by an account other than the
+dashboard's owner deletes nothing; measured on 8.18.7, 9.0.2 and 9.1.1).  Delete it in the VCF Operations UI (Manage
 Dashboards) signed in as that owner, then run the uninstall again.
 
 **Same-named dashboard copies are not deleted.**  When several dashboards

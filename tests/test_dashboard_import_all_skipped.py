@@ -298,7 +298,12 @@ class TestInstallTemplateDashboards:
         content = {"dashboards": {"file": "content/dashboard.json"}}
         if with_views:
             views_file = bundle_dir / "content" / "views_content.xml"
-            views_file.write_text("<Content><ViewDefinitions/></Content>")
+            # Two ViewDefs: what the _mixed_result envelopes say were
+            # imported (views=(2, 0)); the installer now prints OK only when
+            # the result's count matches what was sent.
+            views_file.write_text(
+                "<Content><Views><ViewDef id='v1'><Title>[VCF CF] V1</Title></ViewDef>"
+                "<ViewDef id='v2'><Title>[VCF CF] V2</Title></ViewDef></Views></Content>")
             content["views"] = {"file": "content/views_content.xml"}
 
         class _Client:
@@ -357,7 +362,8 @@ class TestMixedEnvelopeAttribution:
     ):
         view = _StubDashboard(name="[VCF CF] Stub View")
         # Views imported fine; the dashboards in the same envelope did not.
-        _stub_handler_io(monkeypatch, _mixed_result(dash=(0, 1), views=(2, 0)), view)
+        # One view sent, one imported (the result's count must match).
+        _stub_handler_io(monkeypatch, _mixed_result(dash=(0, 1), views=(1, 0)), view)
         result = dash_handler.ViewsHandler().sync(
             [str(tmp_path / "views" / "v.yaml")], session=object()
         )
@@ -404,7 +410,7 @@ class TestMixedEnvelopeAttribution:
         out = capsys.readouterr().out
         assert "Import changed no dashboards" in out
         assert "[VCF CF] Capacity" in out
-        assert "Imported 1 view(s)" in out
+        assert "Imported 2 view(s)" in out
         assert ctx["warnings"] == []
 
 

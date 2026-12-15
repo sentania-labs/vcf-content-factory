@@ -152,8 +152,8 @@ def test_non_owner_survivor_is_a_failure_not_deleted(install_mod, capsys):
     w = warnings[0]
     assert w.startswith(f"Dashboard NOT DELETED: '[VCF CF] A' ({U1}, owner=other-admin) "
                         "still listed after the delete (the server answered 200); likely cause: ")
-    assert ("listed owner 'other-admin' differs from session user 'admin'; on 9.1.1 only "
-            "the owner's delete deletes (8.18.7 and 9.0.2 not measured)") in w
+    assert ("listed owner 'other-admin' differs from session user 'admin'; only "
+            "the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1)") in w
     assert ("Delete it in the VCF Operations UI (Manage Dashboards) signed in as "
             "'other-admin', then run the uninstall again") in w
     assert "Run the uninstall signed in as" not in w  # the uninstall refuses non-admin

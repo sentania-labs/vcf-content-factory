@@ -230,8 +230,9 @@ globalDate={"dateRange":"last6Hour"}
   deletes nothing. The lock does not decide it: an owner deletes a
   dashboard every other account sees as locked (§deleteTab vs lock
   state). The same request deleted dashboards on 8.18.7, 9.0.2 and 9.1.1
-  when the session was the listed owner; non-owner behaviour on 8.18.7
-  and 9.0.2 is not measured. `delete-dashboard`, `cleanup-legacy-prefix
+  when the session was the listed owner, and a non-owner's request
+  deleted nothing on all three (8.18.7 and 9.0.2 measured 2026-12-14; no
+  investigation note in the repo records those two runs yet). `delete-dashboard`, `cleanup-legacy-prefix
   --apply` and the dashboards bundle-uninstall handler re-list with a
   strict listing (an unreadable answer raises, never reads as empty) and
   check each id is gone (`VCFOpsUIClient.delete_dashboards_verified`); so
@@ -359,7 +360,8 @@ columnIndex).
   "another account owns this and shared it with you"; an owner never sees
   its own dashboard as locked, and it deletes one every other account
   sees as locked. Unlocking (the owner sets the Everyone share to edit)
-  does not let a non-owner delete. 8.18.7 and 9.0.2 not measured.
+  does not let a non-owner delete. The non-owner no-op is measured on
+  8.18.7, 9.0.2 and 9.1.1 (the share/unlock case on 9.1.1 only).
 - `deleteTab` on an **unlocked** dashboard owned by the calling user
   succeeds (confirmed with clone-created dashboards).
 - There is **no unlockTab, setDashboardLock, or equivalent

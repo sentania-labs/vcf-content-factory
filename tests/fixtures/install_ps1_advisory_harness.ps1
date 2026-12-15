@@ -43,7 +43,9 @@ $want = @("Write-Ok", "Write-Warn", "Get-PropValue", "Get-BoundedNames",
           "Uninstall-Views", "Uninstall-Reports", "Uninstall-Dashboards",
           # issue #378 -- the verified dashboard delete Uninstall-Dashboards calls
           "Format-PyRepr", "Get-SessionUserName", "Get-DashboardDeleteBlockers",
-          "Invoke-VerifiedDashboardDelete")
+          "Invoke-VerifiedDashboardDelete",
+          # 2026-12-14: OK only from the result's own count; removals counted
+          "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount", "Write-OkRemoved")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -73,6 +75,7 @@ foreach ($a in $assignments) {
 if ($boundsFound -ne 2) { throw "expected 2 advisory bound assignments, found $boundsFound" }
 foreach ($a in $assignments) {
     if ($a.Left.Extent.Text -like '$script:Shortfall*') { Invoke-Expression $a.Extent.Text }
+    if ($a.Left.Extent.Text -eq '$script:UnconfirmedPrefix') { Invoke-Expression $a.Extent.Text }
     # issue #378: the note Uninstall-Dashboards adds to a still-listed dashboard
     if ($a.Left.Extent.Text -eq '$script:SameIdCopyNote') { Invoke-Expression $a.Extent.Text }
 }
@@ -238,7 +241,12 @@ $script:StubImportResult = @'
 '@ | ConvertFrom-Json
 $ctx = New-Ctx
 Install-Dashboard $ctx
-Assert ($ctx.Advisories.Count -eq 0) "a re-sync that imports 1 and skips 1 stays quiet"
+# No all-skipped advisory for a partial skip.  Since 2026-12-14 a partial
+# skip is not OK either (under force=true every measured healthy import has
+# skipped 0): it is a NOT CONFIRMED attention line, never an error.
+Assert (@($ctx.Advisories | Where-Object { -not $_.StartsWith("NOT CONFIRMED: ") }).Count -eq 0) "a re-sync that imports 1 and skips 1 raises no all-skipped advisory"
+Assert ($ctx.Advisories.Count -ge 1) "and is not confirmed imported"
+Assert ($ctx.Warnings.Count -eq 0) "and changes no exit code"
 
 $script:StubImportResult = @'
 {"state":"FINISHED","operationSummaries":[
@@ -247,7 +255,11 @@ $script:StubImportResult = @'
 '@ | ConvertFrom-Json
 $ctx = New-Ctx
 Install-Dashboard $ctx
-Assert ($ctx.Advisories.Count -eq 1 -and $ctx.Advisories[0].Contains("no dashboards")) "attribution is per content type"
+# The fixture's views XML carries 2 ViewDefs and this envelope says 1 was
+# imported: since 2026-12-14 that is a NOT CONFIRMED line for the views,
+# never an all-skipped advisory.
+$allSkipped = @($ctx.Advisories | Where-Object { -not $_.StartsWith("NOT CONFIRMED: ") })
+Assert ($allSkipped.Count -eq 1 -and $allSkipped[0].Contains("no dashboards")) "attribution is per content type"
 
 # Import-ContentZip is stubbed here, so this covers Install-Dashboard's own
 # handling of a bare envelope and NOT the polling code inside
@@ -257,7 +269,12 @@ Assert ($ctx.Advisories.Count -eq 1 -and $ctx.Advisories[0].Contains("no dashboa
 $script:StubImportResult = '{"state":"FINISHED"}' | ConvertFrom-Json
 $ctx = New-Ctx
 Install-Dashboard $ctx
-Assert ($ctx.Advisories.Count -eq 0) "Install-Dashboard on a bare envelope takes the clean-install path"
+# Since 2026-12-14 a result with no summary for a type does not say it was
+# imported: no all-skipped advisory and no error, but NOT CONFIRMED lines
+# (dashboards and views), not an OK.
+Assert (@($ctx.Advisories | Where-Object { -not $_.StartsWith("NOT CONFIRMED: ") }).Count -eq 0) "Install-Dashboard on a bare envelope raises no all-skipped advisory"
+Assert ($ctx.Advisories.Count -eq 2 -and $ctx.Advisories[0].StartsWith("NOT CONFIRMED: DASHBOARDS: ")) "and confirms nothing it cannot read"
+Assert ($ctx.Warnings.Count -eq 0) "and changes no exit code"
 
 # --- trailer ---------------------------------------------------------------
 $out = @(Write-AdvisoryTrailer -Advisories @() 6>&1)

@@ -1,0 +1,411 @@
+"""The installers' /ui/ login with a non-local auth source (2026-12-14).
+
+Rules: knowledge/context/wire-formats/auth_source_wire_formats.md, "Client
+rules (review 2026-12-14)" (measured on 8.18.7, 9.0.2 and 9.1.1):
+
+- a local spelling posts the legacy ``localItem`` form, byte for byte, with
+  no lookup;
+- any other source is resolved by name (exact, then case-insensitive)
+  through the anonymous ``getAuthSources`` list in the same session, and the
+  form carries its id, name and type;
+- not found, ambiguous, unreadable, or a redirect-flow type (SSO_SAML, VIDM,
+  VIDB) stops before any credential is posted, names the sources, and says
+  "No credential was sent";
+- neither the lookup nor the POST follows a redirect; a 3xx on the POST is
+  an error that does not name the Location;
+- ``?`` is "credentials or user form refused" with the UPN hint;
+- the server's answer never reaches a message raw (password redacted, HTML
+  reduced to its size);
+- a connection failure after the POST started is not "cannot connect".
+
+install.py is driven through a fake requests session; install.ps1 through a
+stub of its HTTP seam (Invoke-UiHttp), and once through the real seam
+against a loopback server. The two must print the same text.
+
+The password below is a placeholder, never a credential (RULE-008).
+"""
+from __future__ import annotations
+
+import base64
+import http.server
+import importlib.util
+import json
+import sys
+import threading
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+import requests
+
+from ps_runner import ps_exe, run_ps_file  # noqa: F401  (ps_exe is a fixture)
+
+REPO = Path(__file__).resolve().parents[1]
+TEMPLATES = REPO / "src" / "vcfcf_packaging" / "templates"
+PS_HARNESS = Path(__file__).parent / "fixtures" / "install_ps1_ui_login_harness.ps1"
+needs_pwsh = pytest.mark.usefixtures("ps_exe")
+
+HOST = "ops.example.test"
+PW = "placeholder-Pw&1 x"  # not a secret: exercises form encoding and redaction
+OPS = base64.b64encode(json.dumps({"csrfToken": "csrf-1"}).encode()).decode()
+INDEX_OK = {"status": 302, "content": "", "set_cookie": f"OPS_SESSION={OPS}; Path=/; Secure"}
+
+SOURCES = [
+    {"id": "localItem", "name": "Local Users", "type": ""},
+    {"id": "5e1f0c3a-ad", "name": "ad", "type": "ACTIVE_DIRECTORY"},
+    {"id": "ldap-1", "name": "Corp LDAP", "type": "OPEN_LDAP"},
+    {"id": "sso-1", "name": "sso", "type": "SSO_SAML"},
+    {"id": "", "name": "broken", "type": "ACTIVE_DIRECTORY"},
+    {"id": "x1", "name": "Dup", "type": "ACTIVE_DIRECTORY"},
+    {"id": "x2", "name": "dup", "type": "ACTIVE_DIRECTORY"},
+    {"id": "x3", "name": "twin", "type": "ACTIVE_DIRECTORY"},
+    {"id": "x4", "name": "twin", "type": "ACTIVE_DIRECTORY"},
+    {"id": "localItem", "name": "Builtin", "type": ""},
+]
+LOOKUP_OK = {"status": 200, "content": json.dumps(SOURCES)}
+
+
+def _case(name, auth_source, user="admin", lookup=None, post=None, index=None, seed=None):
+    responses = {"seed": seed or {"status": 200, "content": "<html/>"},
+                 "lookup": lookup or LOOKUP_OK,
+                 "post": post or {"status": 200, "content": "ok"},
+                 "index": index or INDEX_OK}
+    return {"name": name, "auth_source": auth_source, "user": user, "password": PW,
+            "responses": responses}
+
+
+CASES = [
+    _case("local-unset", ""),
+    _case("local-word", "LOCAL"),
+    _case("local-users", "Local Users"),
+    _case("local-account", " local account "),
+    _case("local-item", "localItem"),
+    _case("ad", "ad", user="svc@corp.example"),
+    _case("ad-case", "AD", user="svc@corp.example"),
+    _case("name-is-local-entry", "Builtin"),
+    _case("not-found", "ldap"),
+    _case("ambiguous-exact", "twin"),
+    _case("ambiguous-case", "DUP"),
+    _case("sso", "SSO"),
+    _case("no-id", "broken"),
+    _case("lookup-500", "ad", lookup={"status": 500, "content": "oops"}),
+    _case("lookup-html", "ad", lookup={"status": 200, "content": "<html>login</html>"}),
+    _case("lookup-object", "ad", lookup={"status": 200, "content": '{"a": 1}'}),
+    _case("lookup-redirect", "ad", lookup={"status": 302, "content": ""}),
+    _case("post-307", "ad", post={"status": 307, "content": ""}),
+    _case("post-q-dir", "ad", user="CORP\\svc", post={"status": 200, "content": "?"}),
+    _case("post-q-local", "", post={"status": 200, "content": "?"}),
+    _case("post-html-echo", "ad",
+          post={"status": 200, "content": f"<html><input value='{PW}'></html>"}),
+    _case("post-text-echo", "ad", post={"status": 200, "content": f"bad\n{PW} answer"}),
+    _case("post-locked", "ad", post={"status": 200, "content": "locked"}),
+    _case("post-session-page", "ad",
+          post={"status": 200, "content": "<html><!-- SessionResolve_Page --></html>"}),
+    _case("post-throws", "ad", post={"throw": True}),
+    _case("seed-throws", "ad", seed={"throw": True}),
+    _case("lookup-throws", "ad", lookup={"throw": True}),
+    _case("index-throws", "ad", index={"throw": True}),
+    _case("no-ops-session", "", index={"status": 200, "content": ""}),
+]
+
+LEGACY_FORM = {
+    "mainAction": "login", "userName": "admin", "password": PW,
+    "authSourceId": "localItem", "authSourceName": "Local Account", "authSourceType": "",
+    "forceLogin": "false", "timezone": "0", "languageCode": "us",
+}
+
+
+@pytest.fixture(scope="module")
+def install_mod():
+    spec = importlib.util.spec_from_file_location("_install_template_uilogin", TEMPLATES / "install.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_install_template_uilogin"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeResp:
+    def __init__(self, spec):
+        self.status_code = int(spec.get("status", 200))
+        self.text = spec.get("content", "")
+        self.cookies = {}
+        sc = spec.get("set_cookie")
+        if sc:
+            k, v = sc.split(";", 1)[0].split("=", 1)
+            self.cookies[k] = v
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _FakeSession:
+    def __init__(self, case):
+        self.case = case
+        self.calls = []
+        self.cookies = {}
+
+    def _answer(self, method, step, body, kwargs):
+        self.calls.append((method, step, body, kwargs.get("allow_redirects", True)))
+        spec = self.case["responses"][step]
+        if spec.get("throw"):
+            raise requests.exceptions.ConnectionError("connection reset")
+        return _FakeResp(spec)
+
+    def get(self, url, params=None, **kwargs):
+        if params == {"vcf": "1"}:
+            step = "seed"
+        elif params == {"mainAction": "getAuthSources"}:
+            step = "lookup"
+        elif url.endswith("/ui/index.action"):
+            step = "index"
+        else:
+            raise AssertionError(url)
+        return self._answer("GET", step, None, kwargs)
+
+    def post(self, url, data=None, **kwargs):
+        assert url == f"https://{HOST}/ui/login.action"
+        return self._answer("POST", "post", data, kwargs)
+
+
+def _run_py(install_mod, monkeypatch, capsys, case):
+    session = _FakeSession(case)
+    monkeypatch.setattr(install_mod, "_new_session", lambda verify: session)
+    src = install_mod._resolve_auth_source(case["auth_source"])
+    ui = install_mod.UIClient(HOST, case["user"], case["password"], auth_source=src)
+    failed = None
+    try:
+        ui.login()
+    except SystemExit as exc:
+        assert exc.code == 1
+        err = capsys.readouterr().err
+        assert err.startswith("ERROR: ")
+        failed = err[len("ERROR: "):].rstrip("\n")
+    return {"resolved": src, "failed": failed, "csrf": ui._csrf_token, "calls": session.calls}
+
+
+def _by_name(name):
+    return next(c for c in CASES if c["name"] == name)
+
+
+# --- install.py ---------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["local-unset", "local-word", "local-users", "local-account",
+                                  "local-item"])
+def test_local_spellings_post_the_legacy_form_without_lookup(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["resolved"] == "Local" and got["failed"] is None and got["csrf"] == "csrf-1"
+    assert [c[1] for c in got["calls"]] == ["seed", "post", "index"]
+    assert got["calls"][1][2] == LEGACY_FORM
+
+
+@pytest.mark.parametrize("name", ["ad", "ad-case"])
+def test_a_directory_source_posts_its_id_name_and_type(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"] is None and got["csrf"] == "csrf-1"
+    assert [c[1] for c in got["calls"]] == ["seed", "lookup", "post", "index"]
+    form = got["calls"][2][2]
+    assert (form["authSourceId"], form["authSourceName"], form["authSourceType"]) == (
+        "5e1f0c3a-ad", "ad", "ACTIVE_DIRECTORY")
+    # No step follows a redirect after the seed.
+    assert [c[3] for c in got["calls"][1:]] == [False, False, False]
+
+
+def test_a_name_resolving_to_the_local_entry_posts_the_legacy_form(install_mod, monkeypatch, capsys):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name("name-is-local-entry"))
+    assert got["failed"] is None and got["calls"][2][2] == LEGACY_FORM
+
+
+REFUSALS = {
+    "not-found": "UI login: auth source 'ldap' not found on ops.example.test; available: "
+                 "'Local Users', 'ad', 'Corp LDAP', 'sso', 'broken', 'Dup', 'dup', 'twin', 'twin', "
+                 "'Builtin'. Give one of these names as the auth source. No credential was sent.",
+    "ambiguous-exact": "UI login: auth source 'twin' does not name one source on ops.example.test: "
+                       "2 sources match it exactly ('twin', 'twin'); available: ",
+    "ambiguous-case": "UI login: auth source 'DUP' does not name one source on ops.example.test: "
+                      "2 sources match it ignoring case ('Dup', 'dup'); available: ",
+    "sso": "UI login: auth source 'sso' on ops.example.test is type SSO_SAML, which logs in "
+           "through a browser redirect, not the /ui/ login form this installer uses; use a "
+           "local account or a directory source (Active Directory, LDAP, vCenter). Available: ",
+    "no-id": "UI login: auth source 'broken' on ops.example.test has no id in getAuthSources; "
+             "available: ",
+    "lookup-500": "UI login: could not read the auth sources on ops.example.test (getAuthSources "
+                  "answered HTTP 500, not a JSON list), so the available sources are unknown. "
+                  "No credential was sent.",
+    "lookup-html": "UI login: could not read the auth sources on ops.example.test (getAuthSources "
+                   "answered HTTP 200, not a JSON list)",
+    "lookup-object": "UI login: could not read the auth sources on ops.example.test (getAuthSources "
+                     "answered HTTP 200, not a JSON list)",
+    "lookup-redirect": "UI login: could not read the auth sources on ops.example.test "
+                       "(getAuthSources answered HTTP 302, not a JSON list)",
+    "seed-throws": "UI login: cannot connect to ops.example.test. No credential was sent.",
+    "lookup-throws": "UI login: cannot connect to ops.example.test. No credential was sent.",
+}
+
+
+@pytest.mark.parametrize("name,want", sorted(REFUSALS.items()))
+def test_refusals_send_no_credential(install_mod, monkeypatch, capsys, name, want):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"].startswith(want)
+    assert got["failed"].endswith("No credential was sent.")
+    assert "post" not in [c[1] for c in got["calls"]]
+
+
+POST_FAILURES = {
+    "post-307": "UI login on ops.example.test: the login POST was redirected (HTTP 307); the "
+                "redirect was not followed, so the credential went nowhere else. Check the host "
+                "name and any proxy or load balancer in front of it.",
+    "post-q-dir": "UI login on ops.example.test as 'CORP\\\\svc' refused: credentials or user form "
+                  "refused for source 'ad' (the server gives one answer for both). A NETBIOS "
+                  "DOMAIN\\user name is refused; user@domain (UPN) works.",
+    "post-q-local": "UI login on ops.example.test as 'admin' refused: credentials refused for "
+                    "source 'Local' (the local account). Check the user name and password.",
+    "post-locked": "UI login on ops.example.test as 'admin' (source 'ad') refused: the account "
+                   "is locked (answer 'locked').",
+    "post-session-page": "UI login on ops.example.test as 'admin' (source 'ad') not completed: "
+                         "the server answered its session-resolve page",
+    "post-throws": "UI login: the connection to ops.example.test failed after the login form was "
+                   "sent or while sending it; the server may have received the credential. "
+                   "Check the host and the network, then retry.",
+    "index-throws": "UI login: the connection to ops.example.test failed after the login form "
+                    "was sent",
+    "no-ops-session": "OPS_SESSION cookie not received -- check credentials and auth source",
+}
+
+
+@pytest.mark.parametrize("name,want", sorted(POST_FAILURES.items()))
+def test_post_failures(install_mod, monkeypatch, capsys, name, want):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"].startswith(want), got["failed"]
+    assert "No credential was sent" not in got["failed"]
+
+
+@pytest.mark.parametrize("name", ["post-html-echo", "post-text-echo"])
+def test_the_answer_never_carries_the_password(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert PW not in got["failed"]
+    if name == "post-html-echo":
+        assert "failed: unexpected answer an HTML page (" in got["failed"]
+        assert "<html" not in got["failed"]
+    else:
+        assert got["failed"].endswith("failed: unexpected answer 'bad <redacted> answer'.")
+
+
+def test_suite_api_token_login_uses_the_same_name(install_mod):
+    for raw, want in (("", "Local"), ("LOCAL", "Local"), ("Local Users", "Local"),
+                      ("localItem", "Local"), (" ad ", "ad"), ("Corp LDAP", "Corp LDAP")):
+        assert install_mod._resolve_auth_source(raw) == want
+
+
+# --- install.ps1 ----------------------------------------------------------------
+
+def _ps_body_fields(body):
+    return {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
+
+
+@needs_pwsh
+def test_install_ps1_matches_install_py(tmp_path, install_mod, monkeypatch, capsys):
+    scen = tmp_path / "scenario.json"
+    out = tmp_path / "out.json"
+    scen.write_text(json.dumps({"mode": "scripted", "cases": CASES}), encoding="utf-8")
+    proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    got_all = [r["result"] for r in json.loads(out.read_text(encoding="utf-8-sig"))]
+    assert len(got_all) == len(CASES)
+    for case, ps in zip(CASES, got_all):
+        py = _run_py(install_mod, monkeypatch, capsys, case)
+        assert ps["resolved"] == py["resolved"], case["name"]
+        assert ps["failed"] == py["failed"], case["name"]
+        assert ps["csrf"] == py["csrf"], case["name"]
+        assert [c[1] for c in ps["calls"]] == [c[1] for c in py["calls"]], case["name"]
+        for ps_call, py_call in zip(ps["calls"], py["calls"]):
+            if py_call[1] == "post":
+                assert _ps_body_fields(ps_call[2]) == py_call[2], case["name"]
+        if ps["failed"]:
+            assert PW not in ps["failed"]
+
+
+@needs_pwsh
+def test_install_ps1_local_form_is_byte_for_byte_the_legacy_one(tmp_path):
+    """The exact string install.ps1 posted before this change."""
+    scen = tmp_path / "scenario.json"
+    out = tmp_path / "out.json"
+    scen.write_text(json.dumps({"mode": "scripted", "cases": [_by_name("local-users")]}),
+                    encoding="utf-8")
+    proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    calls = json.loads(out.read_text(encoding="utf-8-sig"))[0]["result"]["calls"]
+    assert calls[1][2] == ("mainAction=login&userName=admin"
+                           "&password=placeholder-Pw%261%20x&authSourceId=localItem"
+                           "&authSourceName=Local+Account&authSourceType="
+                           "&forceLogin=false&timezone=0&languageCode=us")
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    hits: list = []
+
+    def log_message(self, *a):  # keep pytest output clean
+        pass
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode() if length else ""
+        type(self).hits.append((self.command, self.path, self.headers.get("Content-Type"),
+                                self.headers.get("Cookie"), body))
+
+    def do_GET(self):
+        self._record()
+        if self.path == "/seed":
+            self.send_response(200)
+            self.send_header("Set-Cookie", "JSESSIONID=abc; Path=/")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+        elif self.path == "/redirect-get":
+            self.send_response(302)
+            self.send_header("Location", "/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_POST(self):
+        self._record()
+        self.send_response(307)
+        self.send_header("Location", "/target")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+@needs_pwsh
+def test_install_ps1_http_seam_follows_no_redirect(tmp_path):
+    """The shipped Invoke-UiHttp on a real socket: a 302 on a GET and a 307
+    on a POST come back as statuses, /target is never requested, the
+    session's cookie rides the next request, the form goes out with no
+    charset, and a refused connection throws (Start-UISession turns that
+    into its own message)."""
+    _Handler.hits = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        scen = tmp_path / "scenario.json"
+        out = tmp_path / "out.json"
+        scen.write_text(json.dumps({"mode": "real",
+                                    "base": f"http://127.0.0.1:{server.server_address[1]}"}),
+                        encoding="utf-8")
+        proc = run_ps_file(PS_HARNESS, [TEMPLATES / "install.ps1", scen, out])
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    res = json.loads(out.read_text(encoding="utf-8-sig"))[0]["result"]
+    assert res["statuses"] == [200, 302, 307]
+    assert res["closed"] == "threw"
+    paths = [h[1] for h in _Handler.hits]
+    assert paths == ["/seed", "/redirect-get", "/redirect-post"]
+    assert "/target" not in paths
+    assert _Handler.hits[1][3] == "JSESSIONID=abc"
+    post = _Handler.hits[2]
+    assert post[2] == "application/x-www-form-urlencoded" and post[4] == "a=1&b=two"

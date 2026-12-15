@@ -111,15 +111,16 @@ def dashboard_delete_blockers(entry: dict, session_user: str | None) -> list[str
     The lock does not: ``locked``, ``edit`` and ``shared`` are per-viewer,
     and ``locked: true`` is how a non-owner sees a dashboard shared with it;
     an owner deletes a dashboard everyone else sees as locked. So only the
-    listed owner differing from the session user is reported. 8.18.7 and
-    9.0.2 not measured. *session_user* comes from ``/api/auth/currentuser``;
+    listed owner differing from the session user is reported. A non-owner's
+    delete was also measured leaving the dashboard in place on 8.18.7 and
+    9.0.2 (installer QA, 2026-12-14). *session_user* comes from ``/api/auth/currentuser``;
     when it is unknown the owner cannot be compared and nothing is reported.
     """
     if not listed_owner_differs(entry, session_user):
         return []
     owner = str(entry.get("owner") or "").strip()
-    return [f"listed owner {owner!r} differs from session user {session_user!r}; on "
-            f"9.1.1 only the owner's delete deletes (8.18.7 and 9.0.2 not measured)"]
+    return [f"listed owner {owner!r} differs from session user {session_user!r}; only "
+            f"the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1)"]
 
 
 def _dashboards_from_body(resp) -> list[dict]:

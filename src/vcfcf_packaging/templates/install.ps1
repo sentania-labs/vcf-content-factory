@@ -442,11 +442,25 @@ function Get-ExtDirectResult {
     return $payload
 }
 
+# Spellings of the local account, any case: unset, the Suite API name, the UI
+# form id, and the login page's display names ("Local Users" on 8.18.7,
+# "Local Account" on 9.x).  None needs a lookup.  Same list as install.py
+# _LOCAL_SPELLINGS.
+$script:LocalSpellings = @("", "local", "localitem", "local users", "local account")
+
+function Test-LocalAuthSource($raw) {
+    $v = if ($null -eq $raw) { "" } else { ([string]$raw).Trim().ToLowerInvariant() }
+    return $script:LocalSpellings -contains $v
+}
+
 function Resolve-AuthSource($raw) {
-    # Returns the canonical value used by the Suite API ('Local' for local accounts).
-    # The UI login helper translates 'Local' -> 'localItem' internally.
-    if (-not $raw -or $raw.Trim().ToLower() -eq 'local') { return 'Local' }
-    return $raw.Trim()
+    # Returns the canonical value used by the Suite API ('Local' for any local
+    # spelling, else the name as given, trimmed).  The Suite API token login
+    # sends this name; the UI login posts 'localItem' for 'Local' and
+    # otherwise resolves the name to the source's id on the instance
+    # (Start-UISession).
+    if (Test-LocalAuthSource $raw) { return 'Local' }
+    return ([string]$raw).Trim()
 }
 
 function Load-JsonFile($Path) {
@@ -1951,11 +1965,24 @@ function Get-SmGhostStateSkipCount {
 # tests/test_import_shortfall_and_widget_floor.py pins the texts.  If one
 # side changes, change both.
 # ---------------------------------------------------------------------------
-# Only DASHBOARDS (the measured type) is an error; every other type's
-# shortfall is a warning that changes no exit code, because its total is not
-# verified.  Promoting a type is one line here and in both Python copies.
-$script:ShortfallSeverity = @{ "DASHBOARDS" = "error" }
+# A shortfall is an error (exit 2) for the four types whose total is
+# measured to count the objects sent; every other type's is a warning that
+# changes no exit code.  For the strict types, fewer imported than total is
+# an error even when the rest were skipped or failed: under force=true, which
+# this installer sends, every measured healthy import counted every object as
+# imported.  Same tables as install.py and vcfcf_dashboards.client.
+$script:ShortfallSeverity = @{
+    "DASHBOARDS"         = "error"
+    "REPORT_DEFINITIONS" = "error"
+    "SUPER_METRICS"      = "error"
+    "VIEW_DEFINITIONS"   = "error"
+}
+$script:ShortfallStrictTypes = @("REPORT_DEFINITIONS", "SUPER_METRICS", "VIEW_DEFINITIONS")
+$script:ShortfallLicenseHint = ("On Aria Operations 8.18.7 the same signatures came from an instance " +
+    "whose license had expired (inferred, not proven); check its license " +
+    "under Administration > Management > Licensing.")
 $script:ShortfallPrefix = "IMPORT SHORTFALL: "
+$script:UnconfirmedPrefix = "NOT CONFIRMED: "
 $script:WidgetTypeFloors = @{ "Section" = @(9, 1, 1) }
 $script:WidgetTypeRefuseBelow = @{ "Section" = @(9, 1, 0) }
 $script:ImportLossSentence = ("the importer then aborts on that dashboard: a content import (sync, " +
@@ -2003,6 +2030,9 @@ function Get-ImportShortfallMessage {
             "'restoreData failed to import Dashboards'. Check which dashboards " +
             "exist on the instance.")
     }
+    if ($script:ShortfallStrictTypes -ccontains $ContentType) {
+        return $head + " " + $script:ShortfallLicenseHint
+    }
     return $head + (" What total counts for $ContentType has not been verified (no " +
         "healthy $ContentType import result with a total is recorded), so " +
         "this is a warning, not a failure. Check on the instance which " +
@@ -2017,14 +2047,59 @@ function Get-ImportUninterpretableMessage {
         "it with the import envelope.")
 }
 
+function Get-StateWord {
+    param($State)
+    # install.py _state_word: a plain word, else a placeholder.
+    if ($State -is [string] -and $State -cmatch '^[A-Za-z_]{1,40}\z') { return $State }
+    return "an unrecognised value"
+}
+
+function Get-ImportStateMessage {
+    param([string]$ContentType, $State, $Entry)
+    # install.py _import_state_message: a per-type state other than FINISHED
+    # under a FINISHED task.
+    $shown = ""
+    if ($null -ne (Get-PropValue $Entry "total")) {
+        $counts = @()
+        $bad = $false
+        foreach ($k in @("total", "imported", "skipped", "failed")) {
+            $c = ConvertTo-WholeCount (Get-PropValue $Entry $k)
+            if ($c -is [bool]) { $bad = $true } else { $counts += [long]$c }
+        }
+        if (-not $bad) {
+            $shown = " (imported=$($counts[1]) skipped=$($counts[2]) failed=$($counts[3]) of total $($counts[0]))"
+        }
+    }
+    $head = ("${ContentType}: the import result gives this content type the " +
+        "state $(Get-StateWord $State), not FINISHED$shown, while the task " +
+        "reported FINISHED.")
+    if ($script:ShortfallStrictTypes -ccontains $ContentType) {
+        return $head + " " + $script:ShortfallLicenseHint
+    }
+    if ($ContentType -ceq "DASHBOARDS") { return $head + " Check which dashboards exist on the instance." }
+    return $head + (" Check on the instance which objects exist, and report it " +
+        "with the import envelope.")
+}
+
+function Get-ImportNotImportedMessage {
+    param([string]$ContentType, [long[]]$Counts)
+    # install.py _import_not_imported_message.
+    return ("${ContentType}: the import imported $($Counts[1]) of $($Counts[0]) " +
+        "(skipped=$($Counts[2]) failed=$($Counts[3])), and the task still reported " +
+        "FINISHED. Under force=true, which this import sent, a healthy import " +
+        "counts every object as imported. " + $script:ShortfallLicenseHint)
+}
+
 function Get-ImportCountFindings {
     param($Result, [string[]]$ContentTypes = @())
     # @( @(severity, contentType, message), ... ) for a FINISHED import result,
     # sorted by content type (ordinal).  A FAILED task reports its own
-    # failure.  On 8.18.7 and 9.0.2 a dashboard with a widget type the build
-    # does not know aborts the whole dashboards batch and the task still
-    # reports FINISHED with imported=skipped=failed=0: counters short of total
-    # are the only sign.  Never throws.
+    # failure.  A per-type state other than FINISHED is an error (8.18.7 with
+    # an expired license: views and reports skipped=N, type state FAILED).
+    # Counters short of total are the only sign of a lost dashboards batch
+    # (8.18.7, 9.0.2: an unknown widget type) or of super metrics dropped by
+    # an 8.18.7 instance whose license expired.  Fewer imported than total is
+    # an error for the strict types.  Never throws.
     $found = @{}
     if ($null -eq $Result) { return ,@() }
     if ([string](Get-PropValue $Result "state") -cne "FINISHED") { return ,@() }
@@ -2033,6 +2108,11 @@ function Get-ImportCountFindings {
         $ctRaw = Get-PropValue $entry "contentType"
         $ct = if ($ctRaw -is [string] -and $ctRaw) { $ctRaw } else { "?" }
         if ($ContentTypes -and $ContentTypes.Count -gt 0 -and ($ContentTypes -notcontains $ct)) { continue }
+        $stateRaw = Get-PropValue $entry "state"
+        if ($stateRaw -is [string] -and $stateRaw -and $stateRaw -cne "FINISHED") {
+            $found[$ct] = @("error", $ct, (Get-ImportStateMessage -ContentType $ct -State $stateRaw -Entry $entry))
+            continue
+        }
         $totalRaw = Get-PropValue $entry "total"
         if ($null -eq $totalRaw) { continue }
         $counts = @()
@@ -2049,6 +2129,8 @@ function Get-ImportCountFindings {
             $sev = "warning"
             if ($script:ShortfallSeverity.ContainsKey($ct)) { $sev = $script:ShortfallSeverity[$ct] }
             $found[$ct] = @($sev, $ct, (Get-ImportShortfallMessage -ContentType $ct -Counts $counts))
+        } elseif (($script:ShortfallStrictTypes -ccontains $ct) -and $counts[1] -lt $counts[0]) {
+            $found[$ct] = @("error", $ct, (Get-ImportNotImportedMessage -ContentType $ct -Counts $counts))
         }
     }
     [string[]]$keys = @($found.Keys)
@@ -2076,6 +2158,78 @@ function Add-ImportShortfalls {
     return ,$errors.ToArray()
 }
 
+function Get-ImportTypeVerdict {
+    param($Result, [string]$ContentType, [long]$Sent)
+    # install.py _import_type_verdict: @{ Verdict; Imported; Message }.  "ok"
+    # only when the type's imported equals its total (or, with no total in the
+    # result, the count sent); "error" when the findings have an error for it;
+    # "unconfirmed" when the result does not say.  Never "ok" from the count
+    # sent alone.  Never throws.
+    $ct = $ContentType
+    $state = if ($null -ne $Result) { Get-PropValue $Result "state" } else { $null }
+    if ($null -eq $Result -or -not ($state -is [string] -and $state -ceq "FINISHED")) {
+        return @{ Verdict = "error"; Imported = $null
+            Message = "${ct}: the import task finished with the state $(Get-StateWord $state), not FINISHED." }
+    }
+    foreach ($f in (Get-ImportCountFindings -Result $Result -ContentTypes @($ct))) {
+        if ($f[0] -ceq "error") { return @{ Verdict = "error"; Imported = $null; Message = $f[2] } }
+    }
+    $check = " Check on the instance which of them exist."
+    $entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in (Get-PropList $Result "operationSummaries")) {
+        if ($null -eq $e -or $e -is [string] -or $e -is [System.ValueType] -or $e -is [System.Array]) { continue }
+        $ectRaw = Get-PropValue $e "contentType"
+        if ($ectRaw -is [string] -and $ectRaw -ceq $ct) { $entries.Add($e) }
+    }
+    if ($entries.Count -eq 0) {
+        return @{ Verdict = "unconfirmed"; Imported = $null
+            Message = ("${ct}: not confirmed imported: the import result has no $ct " +
+                "summary, so it does not say whether the $Sent sent were imported." + $check) }
+    }
+    $imported = [long]0
+    $total = [long]0
+    $hasTotal = $true
+    foreach ($e in $entries) {
+        $got = ConvertTo-WholeCount (Get-PropValue $e "imported")
+        $tot = Get-PropValue $e "total"
+        $totN = if ($null -ne $tot) { ConvertTo-WholeCount $tot } else { [long]0 }
+        if ($got -is [bool] -or $totN -is [bool]) {
+            return @{ Verdict = "unconfirmed"; Imported = $null
+                Message = ("${ct}: not confirmed imported: the import result's $ct " +
+                    "counters are not all whole numbers." + $check) }
+        }
+        $imported += [long]$got
+        if ($null -eq $tot) { $hasTotal = $false } else { $total += [long]$totN }
+    }
+    if (-not $hasTotal) {
+        if ($imported -eq $Sent) { return @{ Verdict = "ok"; Imported = $imported; Message = "" } }
+        return @{ Verdict = "unconfirmed"; Imported = $null
+            Message = ("${ct}: not confirmed imported: the import result has no total " +
+                "for $ct and says imported=$imported of the $Sent sent." + $check) }
+    }
+    if ($imported -eq $total -and -not ($total -eq 0 -and $Sent -gt 0)) {
+        return @{ Verdict = "ok"; Imported = $imported; Message = "" }
+    }
+    return @{ Verdict = "unconfirmed"; Imported = $null
+        Message = ("${ct}: not confirmed imported: the import result says " +
+            "imported=$imported of total $total for the $Sent sent." + $check) }
+}
+
+function Add-ImportUnconfirmed {
+    param($Ctx, [string]$Message)
+    # install.py _record_unconfirmed: a WARN and a line in the attention list
+    # (neither OK nor an error).
+    Write-Warn ($script:UnconfirmedPrefix + $Message)
+    if ($null -ne $Ctx["Advisories"]) { $Ctx.Advisories.Add($script:UnconfirmedPrefix + $Message) }
+}
+
+function Get-ViewDefCount {
+    param([string]$ViewsXml)
+    # install.py _count_view_defs: the VIEW_DEFINITIONS count sent.
+    if (-not $ViewsXml) { return 0 }
+    return ([regex]::Matches($ViewsXml, '<ViewDef[\s>/]')).Count
+}
+
 function Get-LostImportLines {
     param([string[]]$Lost)
     # The closing lines of a run with error-severity shortfalls, as
@@ -2089,8 +2243,9 @@ function Get-LostImportLines {
                 "Operations version cannot import (see IMPORT SHORTFALL above). " +
                 "Waiting or refreshing will not bring them back.")
         } else {
-            $why = ("the import accounted for fewer objects than it carried " +
-                "(see IMPORT SHORTFALL above).")
+            $why = ("the import result shows fewer imported than it carried, " +
+                "although the task reported FINISHED (see IMPORT SHORTFALL " +
+                "above). Waiting or refreshing will not bring them back.")
         }
         $lines.Add("ERROR: $ct were not imported: $why")
     }
@@ -2507,6 +2662,132 @@ function Invoke-ReportFeaturePreflight {
     }
     foreach ($w in $warnings) { Write-Warn $w }
     return @{ Read = $true; Version = $version }
+}
+
+# ---------------------------------------------------------------------------
+# Expired-license preflight (8.x).  install.py _expired_license_check,
+# _format_epoch_ms, _license_refusal_message and _preflight_license, which
+# re-state the factory's vcfcf_dashboards.client; this script ships
+# standalone.  Measured on Aria Operations 8.18.7 (2026-12-14): after its only
+# license expired, the instance dropped every super metric, view and report
+# definition from a content import while the task reported FINISHED (the
+# license as the cause is inferred, not proven).  Only a clear "every
+# license expired" refuses; a 404 (9.x) or any other answer skips the check.
+# ---------------------------------------------------------------------------
+$script:LicenseMaxEpochMs = [long]253402300799999
+$script:LicenseGatedKeys = @(
+    @("supermetrics", "super metrics"),
+    @("views", "views"),
+    @("reports", "report definitions"))
+
+function Get-RawMember {
+    param($Object, [string]$Name)
+    # A member read that keeps an array an array (Get-PropValue's return
+    # unrolls a one-element array); $null when absent.
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return ,$Object[$Name] }
+        return $null
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return ,$prop.Value
+}
+
+function Test-JsonObject {
+    param($Value)
+    # A parsed JSON object (not null, a string, a number, a boolean or an array).
+    return -not ($null -eq $Value -or $Value -is [string] -or $Value -is [System.ValueType] -or
+        $Value -is [System.Array])
+}
+
+function Test-ExpiredLicense {
+    param($Status, $Body, [long]$NowMs)
+    # install.py _expired_license_check: @{ Count; Latest } when every license
+    # has expired, else $null.  Never reads the license key.
+    if ($Status -ne 200 -or -not (Test-JsonObject $Body)) { return $null }
+    $lic = Get-RawMember $Body "solutionLicenses"
+    if ($lic -isnot [System.Array] -or $lic.Count -eq 0) { return $null }
+    $latest = $null
+    foreach ($entry in $lic) {
+        if (-not (Test-JsonObject $entry)) { return $null }
+        $statuses = Get-RawMember $entry "statuses"
+        $texts = @()
+        if ($statuses -is [System.Array]) { $texts = @($statuses | Where-Object { $_ -is [string] }) }
+        $date = Get-PropValue $entry "expirationDate"
+        $dateOk = (($date -is [int] -or $date -is [long]) -and [long]$date -gt 0 -and
+            [long]$date -lt $script:LicenseMaxEpochMs)
+        if ($texts.Count -gt 0) {
+            $expired = $false
+            foreach ($t in $texts) { if ($t.ToLowerInvariant().Contains("expired")) { $expired = $true } }
+        } else {
+            $expired = $dateOk -and [long]$date -lt $NowMs
+        }
+        if (-not $expired) { return $null }
+        if ($dateOk -and ($null -eq $latest -or [long]$date -gt $latest)) { $latest = [long]$date }
+    }
+    return @{ Count = $lic.Count; Latest = $latest }
+}
+
+function Format-EpochMs {
+    param($Ms)
+    # install.py _format_epoch_ms.
+    if ($null -eq $Ms) { return "an unknown date" }
+    # Epoch arithmetic, not DateTimeOffset.FromUnixTimeMilliseconds: that is
+    # .NET 4.6+, and Windows PowerShell 5.1 can run on 4.5.
+    $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
+    return $epoch.AddMilliseconds([double][long]$Ms).ToString(
+        "yyyy-MM-dd HH:mm 'UTC'", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-LicenseRefusalMessage {
+    param([int]$Count, $LatestMs, [string]$Kinds, [string]$Again)
+    # install.py _license_refusal_message.
+    return ("refused before import: every license on this instance has expired " +
+        "($Count license(s), the latest expired on $(Format-EpochMs $LatestMs); " +
+        "GET /api/deployment/licenses). After its license expired, an Aria " +
+        "Operations 8.18.7 instance silently dropped super metrics, views and " +
+        "report definitions from content imports while reporting them " +
+        "finished; the license as the cause is inferred, not proven. Nothing " +
+        "was imported ($Kinds). Apply a valid license (Administration > " +
+        "Management > Licensing), then $Again.")
+}
+
+function Invoke-LicensePreflight {
+    param([object[]]$Bundles)
+    # install.py _preflight_license: before anything is imported, refuse the
+    # run (exit 1) when a selected bundle carries super metrics, views or
+    # reports and every license on the instance has expired.  The whole run,
+    # not those types alone: the views ship in the dashboards' own import, and
+    # dashboards without their views install broken.  Any request failure or
+    # unclear answer skips the check.
+    $kinds = [System.Collections.Generic.List[string]]::new()
+    foreach ($pair in $script:LicenseGatedKeys) {
+        foreach ($b in $Bundles) {
+            # Test-BundleHasKey's test, read StrictMode-safe (a bundle may
+            # carry no manifest content at all).
+            $content = Get-PropValue (Get-PropValue $b "Manifest") "content"
+            $file = Get-PropValue (Get-PropValue $content $pair[0]) "file"
+            if ($file -and (Test-Path -LiteralPath (Join-Path (Get-PropValue $b "Dir") $file))) {
+                $kinds.Add($pair[1]); break
+            }
+        }
+    }
+    if ($kinds.Count -eq 0) { return }
+    $found = $null
+    try {
+        $r = Invoke-Api -Method GET -Path "/api/deployment/licenses"
+        $sc = Get-StatusCode $r
+        $body = if ($sc -eq 200) { $r } else { $null }
+        $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)
+        $now = [long][Math]::Floor(([DateTime]::UtcNow - $epoch).TotalMilliseconds)
+        $found = Test-ExpiredLicense -Status $sc -Body $body -NowMs $now
+    } catch {
+        return
+    }
+    if ($null -eq $found) { return }
+    Write-Fail (Get-LicenseRefusalMessage -Count $found.Count -LatestMs $found.Latest `
+        -Kinds ($kinds -join ", ") -Again "run the installer again")
 }
 
 function Write-AdvisoryTrailer {
@@ -3148,73 +3429,302 @@ $script:WebSession = $null
 $script:CsrfToken  = $null
 $script:UiTid      = 1
 
-function Start-UISession {
-    $cookieContainer = New-Object System.Net.CookieContainer
-    $iwrParams = @{ UseBasicParsing = $true }
-    if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
-        $iwrParams["SkipCertificateCheck"] = $true
+# /ui/ login rules (install.py's _ui_* helpers, re-stated: this script ships
+# standalone).  Wire format measured on 8.18.7, 9.0.2 and 9.1.1.
+$script:UiRedirectSourceTypes = @("SSO_SAML", "VIDM", "VIDB")
+$script:UiPageMarkers = @(
+    @("<!-- SessionResolve_Page -->",
+      ("the server answered its session-resolve page (the browser would reload " +
+       "to settle an existing session); the installer does not complete that step")),
+    @("<!-- Index_Page -->",
+      ("the server answered its index page (the browser would reload); the login " +
+       "answer 'ok' never came")))
+$script:UiBodyMeanings = @(
+    @("notAllowedInteractiveLogin", "this account may not log in interactively"),
+    @("concurrentSessionDetected", ("another session for this user is active; the " +
+        "installer does not force a login")),
+    @("MultipleDomainsExist", ("the source spans several domains; give the user as " +
+        "user@domain or dns.domain\user")),
+    @("SourceUnavailable", "the auth source is unavailable on the server"),
+    @("controllerDown", "the cluster controller is down"),
+    @("forceLogin", ("another session for this user is active (answer 'forceLogin'); " +
+        "the installer does not force a login")),
+    @("casaIsDown", "the cluster's CaSA service is down"),
+    @("locked", "the account is locked"),
+    @("role", "the password was accepted but the account holds no VCF Operations role"))
+
+function Get-PyStr($Value) {
+    # Python str() of a parsed JSON scalar, for names in messages.
+    if ($null -eq $Value) { return "None" }
+    if ($Value -is [bool]) { if ($Value) { return "True" } else { return "False" } }
+    return [string]$Value
+}
+
+function Get-UiSourceNames {
+    param([object[]]$Sources)
+    $names = @($Sources | ForEach-Object { Format-PyRepr (Get-PyStr (Get-PropValue $_ "name")) })
+    if ($names.Count -eq 0) { return "(none)" }
+    return $names -join ", "
+}
+
+function Get-UiAuthSourceEntry {
+    param($Status, [string]$Text, [string]$Wanted, [string]$OpsHost)
+    # install.py _ui_auth_source_entry: @{ Entry; Refusal } for the one
+    # getAuthSources entry named $Wanted (exact, then case-insensitive).
+    # Every refusal is before any credential is posted and says so.
+    $list = $null
+    if ($Status -eq 200 -and $Text -and $Text.TrimStart().StartsWith("[")) {
+        try { $list = @(ConvertFrom-Json -InputObject $Text) } catch { $list = $null }
     }
+    if ($null -eq $list) {
+        return @{ Entry = $null; Refusal = ("UI login: could not read the auth sources on " +
+            "$OpsHost (getAuthSources answered HTTP $Status, not a JSON list), so the " +
+            "available sources are unknown. No credential was sent.") }
+    }
+    $sources = @($list | Where-Object { Test-JsonObject $_ })
+    $w = if ($null -eq $Wanted) { "" } else { $Wanted.Trim() }
+    $nameOf = { param($e) $n = Get-PropValue $e "name"; if ($null -eq $n -or ($n -is [bool] -and -not $n)) { "" } else { Get-PyStr $n } }
+    $exact = @($sources | Where-Object { (& $nameOf $_) -ceq $w })
+    $matched = $exact
+    if ($exact.Count -eq 0) {
+        $matched = @($sources | Where-Object { (& $nameOf $_).ToLowerInvariant() -ceq $w.ToLowerInvariant() })
+    }
+    $names = Get-UiSourceNames $sources
+    if ($matched.Count -eq 0) {
+        return @{ Entry = $null; Refusal = ("UI login: auth source $(Format-PyRepr $w) not found " +
+            "on ${OpsHost}; available: $names. Give one of these names as the auth " +
+            "source. No credential was sent.") }
+    }
+    if ($matched.Count -gt 1) {
+        $how = if ($exact.Count -gt 0) { "exactly" } else { "ignoring case" }
+        return @{ Entry = $null; Refusal = ("UI login: auth source $(Format-PyRepr $w) does not " +
+            "name one source on ${OpsHost}: $($matched.Count) sources match it $how " +
+            "($(Get-UiSourceNames $matched)); available: $names. Give the exact name of " +
+            "one source. No credential was sent.") }
+    }
+    $entry = $matched[0]
+    $ename = Format-PyRepr (Get-PyStr (Get-PropValue $entry "name"))
+    $typeRaw = Get-PropValue $entry "type"
+    $stype = if ($null -eq $typeRaw -or ($typeRaw -is [bool] -and -not $typeRaw)) { "" } else { Get-PyStr $typeRaw }
+    if ($script:UiRedirectSourceTypes -contains $stype.ToUpperInvariant()) {
+        return @{ Entry = $null; Refusal = ("UI login: auth source $ename on $OpsHost is type " +
+            "$stype, which logs in through a browser redirect, not the /ui/ login form " +
+            "this installer uses; use a local account or a directory source (Active " +
+            "Directory, LDAP, vCenter). Available: $names. No credential was sent.") }
+    }
+    $idRaw = Get-PropValue $entry "id"
+    $id = if ($null -eq $idRaw -or ($idRaw -is [bool] -and -not $idRaw)) { "" } else { Get-PyStr $idRaw }
+    if (-not $id.Trim()) {
+        return @{ Entry = $null; Refusal = ("UI login: auth source $ename on $OpsHost has no " +
+            "id in getAuthSources; available: $names. No credential was sent.") }
+    }
+    return @{ Entry = $entry; Refusal = $null }
+}
 
-    $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $webSession.Cookies = $cookieContainer
-    $script:WebSession = $webSession
-
-    # Step 1: seed JSESSIONID
-    Invoke-WebRequest @iwrParams `
-        -Uri "https://$($script:OpsHost)/ui/login.action?vcf=1" `
-        -WebSession $script:WebSession | Out-Null
-
-    # Step 2: login
-    # The UI form expects 'localItem' for local accounts; translate from canonical 'Local'.
-    $uiAuthSource = if ($script:AuthSource -eq 'Local') { 'localItem' } else { $script:AuthSource }
-    $loginBody = ("mainAction=login" +
-        ("&userName="     + [uri]::EscapeDataString($script:User)) +
-        ("&password="     + [uri]::EscapeDataString($script:Password)) +
-        ("&authSourceId=" + [uri]::EscapeDataString($uiAuthSource)) +
-        "&authSourceName=Local+Account" +
-        "&authSourceType=" +
+function Get-UiLoginBody {
+    param([string]$User, [string]$Password, $Entry)
+    # install.py _ui_login_form.  $Entry $null is the local account: exactly
+    # the form this installer has always sent, byte for byte.
+    if ($null -eq $Entry) {
+        return ("mainAction=login" +
+            ("&userName="     + [uri]::EscapeDataString($User)) +
+            ("&password="     + [uri]::EscapeDataString($Password)) +
+            ("&authSourceId=" + [uri]::EscapeDataString("localItem")) +
+            "&authSourceName=Local+Account" +
+            "&authSourceType=" +
+            "&forceLogin=false" +
+            "&timezone=0" +
+            "&languageCode=us")
+    }
+    $nameRaw = Get-PropValue $Entry "name"
+    $typeRaw = Get-PropValue $Entry "type"
+    $sname = if ($null -eq $nameRaw) { "" } else { Get-PyStr $nameRaw }
+    $stype = if ($null -eq $typeRaw) { "" } else { Get-PyStr $typeRaw }
+    return ("mainAction=login" +
+        ("&userName="       + [uri]::EscapeDataString($User)) +
+        ("&password="       + [uri]::EscapeDataString($Password)) +
+        ("&authSourceId="   + [uri]::EscapeDataString((Get-PyStr (Get-PropValue $Entry "id")))) +
+        ("&authSourceName=" + [uri]::EscapeDataString($sname)) +
+        ("&authSourceType=" + [uri]::EscapeDataString($stype)) +
         "&forceLogin=false" +
         "&timezone=0" +
         "&languageCode=us")
+}
 
-    $loginResp = Invoke-WebRequest @iwrParams `
-        -Uri "https://$($script:OpsHost)/ui/login.action" `
-        -Method POST `
-        -ContentType "application/x-www-form-urlencoded" `
-        -Body $loginBody `
-        -WebSession $script:WebSession
-
-    if ($loginResp.Content.Trim() -ne "ok") {
-        Write-Fail "UI authentication failed: $($loginResp.Content)"
+function Get-UiSafeAnswer {
+    param([string]$Text, [string]$Password)
+    # install.py _ui_safe_answer: the password redacted, control characters
+    # blanked, an HTML answer reduced to its size, at most 200 characters.
+    $body = if ($null -eq $Text) { "" } else { $Text.Trim() }
+    if ($Password) { $body = $body.Replace($Password, "<redacted>") }
+    if ($body.StartsWith("<")) {
+        return "an HTML page ($([System.Text.Encoding]::UTF8.GetByteCount($body)) bytes)"
     }
+    $body = [regex]::Replace($body, '[\x00-\x1f\x7f]', ' ')
+    if ($body.Length -gt 200) { $body = $body.Substring(0, 200) }
+    return $body
+}
 
-    # Step 3: GET index.action WITHOUT following redirect to capture OPS_SESSION
+function Get-UiRefusalMessage {
+    param([string]$OpsHost, [string]$User, $Entry, [bool]$Local, [string]$Raw, [string]$Safe)
+    # install.py _ui_refusal_message: why the login answer was not 'ok',
+    # without the answer's own text (only a key it matched, or the safe
+    # summary).
+    $where = "UI login on $OpsHost as $(Format-PyRepr $User)"
+    $src = if ($Local) { "Local" } else { Get-PyStr (Get-PropValue $Entry "name") }
+    $srcR = Format-PyRepr $src
+    if ($Raw -ceq "?") {
+        if ($Local) {
+            return ("$where refused: credentials refused for source 'Local' (the " +
+                "local account). Check the user name and password.")
+        }
+        return ("$where refused: credentials or user form refused for source " +
+            "$srcR (the server gives one answer for both). A NETBIOS " +
+            "DOMAIN\user name is refused; user@domain (UPN) works.")
+    }
+    foreach ($m in $script:UiPageMarkers) {
+        if ($Raw.Contains($m[0])) { return "$where (source $srcR) not completed: $($m[1])." }
+    }
+    if (-not $Raw.StartsWith("<")) {
+        foreach ($m in $script:UiBodyMeanings) {
+            if ($Raw.Contains($m[0])) {
+                return "$where (source $srcR) refused: $($m[1]) (answer $(Format-PyRepr $m[0]))."
+            }
+        }
+    }
+    $shown = if ($Safe.StartsWith("an HTML page")) { $Safe } else { Format-PyRepr $Safe }
+    return "$where (source $srcR) failed: unexpected answer $shown."
+}
+
+$script:UiHttp = $null
+
+function Invoke-UiHttp {
+    param([string]$Method, [string]$Uri, [string]$Body = $null)
+    # The /ui/ login's HTTP seam: one request that never follows a redirect
+    # (a 307/308 would re-send the password to the Location), sharing the
+    # session's cookie container.  HttpClient rather than Invoke-WebRequest
+    # because the two PowerShells disagree on a 3xx with -MaximumRedirection
+    # 0 (5.1 returns it, 7 throws); here both see the status.  Returns
+    # @{ Status; Content; SetCookie }; throws on a transport error.
+    if ($null -eq $script:UiHttp) {
+        Add-Type -AssemblyName System.Net.Http
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $false
+        $handler.UseCookies = $true
+        $handler.CookieContainer = $script:WebSession.Cookies
+        if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
+            # PS 5.1: the ServicePointManager policy set at startup covers HttpClient.
+            $handler.ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
+        }
+        $script:UiHttp = New-Object System.Net.Http.HttpClient($handler)
+    }
+    $req = New-Object System.Net.Http.HttpRequestMessage(
+        (New-Object System.Net.Http.HttpMethod($Method)), $Uri)
+    if ($null -ne $Body) {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+        $req.Content = New-Object System.Net.Http.ByteArrayContent(,$bytes)
+        $req.Content.Headers.ContentType =
+            New-Object System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded")
+    }
+    $resp = $script:UiHttp.SendAsync($req).GetAwaiter().GetResult()
+    $setCookie = @()
+    $vals = $null
+    if ($resp.Headers.TryGetValues("Set-Cookie", [ref]$vals)) { $setCookie = @($vals) }
+    return @{
+        Status    = [int]$resp.StatusCode
+        Content   = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        SetCookie = $setCookie
+    }
+}
+
+function Close-UiHttp {
+    if ($null -ne $script:UiHttp) {
+        try { $script:UiHttp.Dispose() } catch {}
+        $script:UiHttp = $null
+    }
+}
+
+function Start-UISession {
+    # The /ui/ login (wire format measured on 8.18.7, 9.0.2 and 9.1.1).  A
+    # local source posts the localItem form exactly as before, with no lookup.
+    # Any other source is resolved by name through the anonymous
+    # getAuthSources list, in this session, before any credential is posted;
+    # the form then carries the source's id (the server reads only
+    # authSourceId).  No step follows a redirect.  No answer text that could
+    # echo the form reaches a message.  Same rules and texts as install.py
+    # UIClient.login.
+    $cookieContainer = New-Object System.Net.CookieContainer
+    $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+    $webSession.Cookies = $cookieContainer
+    $script:WebSession = $webSession
+    Close-UiHttp
+
+    $opsHost = $script:OpsHost
+    $loginUri = "https://$opsHost/ui/login.action"
+    $local = Test-LocalAuthSource $script:AuthSource
+
+    # Step 1: seed JSESSIONID, and resolve a directory source in the same
+    # session.  Nothing has been sent that carries a credential.  Write-Fail
+    # stays outside every try: a failure recorded inside is raised after it.
+    $entry = $null
+    $fail = $null
     try {
-        $indexResp = Invoke-WebRequest @iwrParams `
-            -Uri "https://$($script:OpsHost)/ui/index.action" `
-            -MaximumRedirection 0 `
-            -WebSession $script:WebSession `
-            -ErrorAction SilentlyContinue
+        Invoke-UiHttp -Method GET -Uri "${loginUri}?vcf=1" | Out-Null
+        if (-not $local) {
+            $r = Invoke-UiHttp -Method GET -Uri "${loginUri}?mainAction=getAuthSources"
+            $text = if ($r.Status -eq 200) { [string]$r.Content } else { "" }
+            $found = Get-UiAuthSourceEntry -Status $r.Status -Text $text `
+                -Wanted ([string]$script:AuthSource) -OpsHost $opsHost
+            if ($found.Refusal) {
+                $fail = $found.Refusal
+            } elseif ((Get-PyStr (Get-PropValue $found.Entry "id")) -ceq "localItem") {
+                # A name that resolves to the local entry is the local
+                # account: the legacy form.
+                $local = $true
+            } else {
+                $entry = $found.Entry
+            }
+        }
     } catch {
-        $indexResp = $_.Exception.Response
+        $fail = "UI login: cannot connect to $opsHost. No credential was sent."
     }
+    if ($fail) { Close-UiHttp; Write-Fail $fail }
+
+    # Step 2: the form; Step 3: index.action without the redirect (OPS_SESSION
+    # is set on the 302 and cleared if it is followed).
+    $index = $null
+    try {
+        $resp = Invoke-UiHttp -Method POST -Uri $loginUri `
+            -Body (Get-UiLoginBody -User $script:User -Password $script:Password -Entry $entry)
+        if ($resp.Status -ge 300 -and $resp.Status -lt 400) {
+            $fail = ("UI login on ${opsHost}: the login POST was redirected (HTTP " +
+                "$($resp.Status)); the redirect was not followed, so the credential " +
+                "went nowhere else. Check the host name and any proxy or load " +
+                "balancer in front of it.")
+        } else {
+            $raw = if ($null -eq $resp.Content) { "" } else { ([string]$resp.Content).Trim() }
+            if ($raw -cne "ok") {
+                $fail = Get-UiRefusalMessage -OpsHost $opsHost -User $script:User -Entry $entry `
+                    -Local $local -Raw $raw -Safe (Get-UiSafeAnswer -Text $raw -Password $script:Password)
+            } else {
+                $index = Invoke-UiHttp -Method GET -Uri "https://$opsHost/ui/index.action"
+            }
+        }
+    } catch {
+        $fail = ("UI login: the connection to $opsHost failed after the login form " +
+            "was sent or while sending it; the server may have received the " +
+            "credential. Check the host and the network, then retry.")
+    }
+    Close-UiHttp
+    if ($fail) { Write-Fail $fail }
 
     $opsCookie = $null
-    foreach ($c in $script:WebSession.Cookies.GetCookies("https://$($script:OpsHost)/")) {
+    foreach ($c in $script:WebSession.Cookies.GetCookies("https://$opsHost/")) {
         if ($c.Name -eq "OPS_SESSION") { $opsCookie = $c.Value; break }
     }
-    if (-not $opsCookie) {
-        if ($indexResp -and $indexResp.Headers) {
-            # $indexResp may be HttpResponseMessage (from catch) whose Headers
-            # is HttpResponseHeaders -- not indexable with []. Use GetValues().
-            $setCookie = $null
-            try { $setCookie = $indexResp.Headers.GetValues("Set-Cookie") } catch {}
-            if (-not $setCookie) {
-                try { $setCookie = $indexResp.Headers["Set-Cookie"] } catch {}
-            }
-            if ($setCookie -and ("$setCookie" -match "OPS_SESSION=([^;]+)")) {
-                $opsCookie = $Matches[1]
-            }
+    if (-not $opsCookie -and $index) {
+        foreach ($sc in @($index.SetCookie)) {
+            if ("$sc" -match "OPS_SESSION=([^;]+)") { $opsCookie = $Matches[1]; break }
         }
     }
     if (-not $opsCookie) {
@@ -3718,9 +4228,15 @@ function Install-Supermetrics($Ctx) {
     }
 
     $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
-    if ($short.Count -gt 0) { return }
+    if ($short -contains "SUPER_METRICS") { return }
+    # OK only from the result's own count, and only when it equals total.
     $smCount = @($smDict.PSObject.Properties.Name).Count
-    Write-Ok "Imported $smCount super metric(s)"
+    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "SUPER_METRICS" -Sent $smCount
+    if ($v.Verdict -ceq "ok") {
+        Write-Ok "Imported $($v.Imported) super metric(s)"
+    } else {
+        Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
+    }
 }
 
 function Install-Dashboard($Ctx) {
@@ -3795,7 +4311,13 @@ function Install-Dashboard($Ctx) {
         Write-Warn $advisory
         $Ctx.Advisories.Add($advisory)
     } elseif (-not ($short -contains "DASHBOARDS")) {
-        Write-Ok "Imported 1 dashboard"
+        # OK only from the result's own count, and only when it equals total.
+        $v = Get-ImportTypeVerdict -Result $importResult -ContentType "DASHBOARDS" -Sent @($dashIds).Count
+        if ($v.Verdict -ceq "ok") {
+            Write-Ok "Imported $($v.Imported) dashboard(s)"
+        } else {
+            Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
+        }
         # Post-import materialization check (#255) runs once at the end of
         # the run.  A dashboard the import skipped is not what this run put on
         # the instance, so it is not checked (same rule as install.py).
@@ -3817,7 +4339,13 @@ function Install-Dashboard($Ctx) {
             Write-Warn $advisory
             $Ctx.Advisories.Add($advisory)
         } else {
-            Write-Ok "Imported $nViews view(s)"
+            $v = Get-ImportTypeVerdict -Result $importResult -ContentType "VIEW_DEFINITIONS" `
+                -Sent (Get-ViewDefCount -ViewsXml $viewsXml)
+            if ($v.Verdict -ceq "ok") {
+                Write-Ok "Imported $($v.Imported) view(s)"
+            } else {
+                Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
+            }
         }
     }
 
@@ -4037,9 +4565,15 @@ function Install-Reports($Ctx) {
     $reportsZip = New-ReportsZip -ReportsXml $reportsXml -Marker $Ctx.Marker -OwnerId $Ctx.OwnerId
     $importResult = Import-ContentZip -ZipBytes $reportsZip -Label "reports"
     $short = Add-ImportShortfalls -Ctx $Ctx -Result $importResult
-    if ($short.Count -gt 0) { return }
+    if ($short -contains "REPORT_DEFINITIONS") { return }
+    # OK only from the result's own count, and only when it equals total.
     $nReports = ([regex]::Matches($reportsXml, "<ReportDef ")).Count
-    Write-Ok "Imported $nReports report definition(s)"
+    $v = Get-ImportTypeVerdict -Result $importResult -ContentType "REPORT_DEFINITIONS" -Sent $nReports
+    if ($v.Verdict -ceq "ok") {
+        Write-Ok "Imported $($v.Imported) report definition(s)"
+    } else {
+        Add-ImportUnconfirmed -Ctx $Ctx -Message $v.Message
+    }
     # Note: report uninstall (like dashboard and view uninstall) requires the
     # admin UI session via the SPA Ext.Direct path. Run --uninstall as admin.
 }
@@ -4270,7 +4804,14 @@ function Uninstall-Symptoms($Ctx) {
             continue
         }
         $r = Invoke-Api -Method DELETE -Path "/api/symptomdefinitions/$sid"
-        Write-Ok "Deleted: $name"
+        $sc = Get-StatusCode $r
+        if ($sc -eq 200 -or $sc -eq 204) {
+            Write-OkRemoved $Ctx "Deleted: $name"
+        } else {
+            $warn = "Symptom delete failed for '$name' ($sc)"
+            Write-Warn $warn
+            $Ctx.Warnings.Add($warn)
+        }
     }
 }
 
@@ -4299,7 +4840,14 @@ function Uninstall-Alerts($Ctx) {
             continue
         }
         $r = Invoke-Api -Method DELETE -Path "/api/alertdefinitions/$aid"
-        Write-Ok "Deleted: $name"
+        $sc = Get-StatusCode $r
+        if ($sc -eq 200 -or $sc -eq 204) {
+            Write-OkRemoved $Ctx "Deleted: $name"
+        } else {
+            $warn = "Alert delete failed for '$name' ($sc)"
+            Write-Warn $warn
+            $Ctx.Warnings.Add($warn)
+        }
     }
 }
 
@@ -4310,9 +4858,9 @@ function Uninstall-Alerts($Ctx) {
 # ---------------------------------------------------------------------------
 # Verified dashboard delete (issue #378)
 #
-# The UI deleteTab answers HTTP 200 whether or not it deleted anything: on
-# 9.1.1 only the owner's delete deletes, and a non-owner's (the built-in admin
-# account included) is a 200 no-op.  So the uninstall re-lists and reports
+# The UI deleteTab answers HTTP 200 whether or not it deleted anything: only
+# the owner's delete deletes, and a non-owner's (the built-in admin account
+# included) is a 200 no-op (measured on 8.18.7, 9.0.2 and 9.1.1).  So the uninstall re-lists and reports
 # each dashboard deleted, still listed, or not verified, and a survivor fails
 # the run (exit 2).  Same rule and texts as install.py's _uninstall_dashboards
 # (and the factory's vcfcf_dashboards.ui_client), re-stated because this
@@ -4362,8 +4910,8 @@ function Get-DashboardDeleteBlockers {
         return ""
     }
     return ("listed owner $(Format-PyRepr $owner) differs from session user " +
-        "$(Format-PyRepr ([string]$SessionUser)); on 9.1.1 only the owner's delete deletes " +
-        "(8.18.7 and 9.0.2 not measured)")
+        "$(Format-PyRepr ([string]$SessionUser)); only the owner's delete deletes " +
+        "(measured on 8.18.7, 9.0.2 and 9.1.1)")
 }
 
 function Invoke-VerifiedDashboardDelete {
@@ -4477,7 +5025,7 @@ function Uninstall-Dashboards($Ctx) {
         $Ctx.Warnings.Add($warn)
         return
     }
-    foreach ($d in $res.Deleted) { Write-Ok "Deleted (gone from the listing): $($d.name)" }
+    foreach ($d in $res.Deleted) { Write-OkRemoved $Ctx "Deleted (gone from the listing): $($d.name)" }
     foreach ($e in $res.Remaining) {
         $eOwner = [string](Get-PropValue $e "owner")
         $why = [string](Get-DashboardDeleteBlockers -Entry $e -SessionUser $sessionUser)
@@ -4506,6 +5054,25 @@ function Uninstall-Dashboards($Ctx) {
         Write-Warn $warn
         $Ctx.Warnings.Add($warn)
     }
+}
+
+function Write-OkRemoved($Ctx, [string]$Msg) {
+    # install.py _ok_removed: an uninstall OK line for an item this run
+    # removed, counted so the closing line never says everything was already
+    # absent when something was removed.
+    Write-Ok $Msg
+    if ($null -eq $Ctx["Removed"]) { $Ctx["Removed"] = [System.Collections.Generic.List[string]]::new() }
+    $Ctx["Removed"].Add($Msg)
+}
+
+function Get-UninstallAbsentLine([int]$Removed, [int]$NotFound) {
+    # install.py _uninstall_absent_line: the closing line of an uninstall with
+    # no failure and some items not found.
+    if ($Removed -gt 0) {
+        return ("Done. Removed $Removed item(s); $NotFound item(s) were " +
+            "already absent (not found).")
+    }
+    return "Done. All targeted content was already absent ($NotFound item(s) not found)."
 }
 
 # An uninstall warning that says the item was already absent (every
@@ -4537,7 +5104,7 @@ function Uninstall-Views($Ctx) {
         }
         try {
             Remove-View -ViewId $entry.Id -ViewName $entry.Name
-            Write-Ok "Deleted: $name"
+            Write-OkRemoved $Ctx "Deleted: $name"
         } catch {
             $warn = "View delete failed for '$name': $_"
             Write-Warn $warn
@@ -4568,7 +5135,7 @@ function Uninstall-Reports($Ctx) {
     if ($toDelete.Count -gt 0) {
         try {
             Remove-Reports -Reports $toDelete
-            foreach ($r in $toDelete) { Write-Ok "Deleted: $($r.Name)" }
+            foreach ($r in $toDelete) { Write-OkRemoved $Ctx "Deleted: $($r.Name)" }
         } catch {
             $warn = "Report batch delete failed: $_"
             Write-Warn $warn
@@ -4589,7 +5156,7 @@ function Uninstall-Supermetrics($Ctx) {
         }
         $sc = Remove-Supermetric -SmId $smId
         if ($sc -eq 200 -or $sc -eq 204) {
-            Write-Ok "Deleted: $name"
+            Write-OkRemoved $Ctx "Deleted: $name"
         } elseif ($sc -eq 409) {
             $warn = "Skipped: $name (referenced by other content; use -Force to override)"
             Write-Warn $warn
@@ -4614,7 +5181,7 @@ function Uninstall-CustomGroups($Ctx) {
         }
         $sc = Remove-CustomGroup -GroupId $cgId
         if ($sc -eq 200 -or $sc -eq 204) {
-            Write-Ok "Deleted: $name"
+            Write-OkRemoved $Ctx "Deleted: $name"
         } else {
             $warn = "Custom group delete returned HTTP $sc for '$name'"
             Write-Warn $warn
@@ -4685,12 +5252,18 @@ function Invoke-UninstallBundle {
     } | Sort-Object { $_.UninstallOrder })
 
     $warnings = [System.Collections.Generic.List[string]]::new()
+    # Shared with the global ctx (same list) so the closing line counts every
+    # bundle's removals; a caller without one gets its own.
+    $removed = $null
+    if ($null -ne $GlobalCtx -and $GlobalCtx -is [System.Collections.IDictionary]) { $removed = $GlobalCtx["Removed"] }
+    if ($null -eq $removed) { $removed = [System.Collections.Generic.List[string]]::new() }
     $ctx = @{
         BundleDir = $Bundle.Dir
         Manifest  = $manifest
         Warnings  = $warnings
         Force     = $Force
         Names     = @()
+        Removed   = $removed
     }
 
     foreach ($entry in $active) {
@@ -4746,6 +5319,9 @@ function Invoke-Install {
     Invoke-WidgetFloorPreflight -Bundles $SelectedBundles
     # And a report feature this version refuses loses its template (#369).
     $reportFeatureVersion = Invoke-ReportFeaturePreflight -Bundles $SelectedBundles
+    # And an 8.x instance whose every license expired drops super metrics,
+    # views and reports while reporting the import finished.
+    Invoke-LicensePreflight -Bundles $SelectedBundles
 
     $allAdvisories = [System.Collections.Generic.List[string]]::new()
     $globalCtx = @{
@@ -4931,7 +5507,7 @@ function Invoke-Uninstall {
         Write-Ok "UI session established"
     }
 
-    $globalCtx = @{ Force = $Force }
+    $globalCtx = @{ Force = $Force; Removed = [System.Collections.Generic.List[string]]::new() }
     $stepRef = [ref]$step
     foreach ($b in $SelectedBundles) {
         $warnings = Invoke-UninstallBundle -Bundle $b -GlobalCtx $globalCtx -Step $stepRef -TotalSteps $TOTAL
@@ -4961,7 +5537,7 @@ function Invoke-Uninstall {
             }
             exit 2
         } else {
-            Write-Host "Done. All targeted content was already absent ($($notFound.Count) item(s) not found)."
+            Write-Host (Get-UninstallAbsentLine $globalCtx.Removed.Count $notFound.Count)
         }
     } else {
         Write-Host "Done. All content removed successfully."

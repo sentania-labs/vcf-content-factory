@@ -59,6 +59,18 @@ class SuperMetricsHandler(ContentHandler):
         if not bundle:
             return result
 
+        # An instance whose every license has expired (8.18.7) drops super
+        # metrics from an import while reporting it finished: refuse before
+        # sending. Any unclear answer (9.x 404) skips this; the import result
+        # check below is what guarantees an honest status.
+        from vcfcf_dashboards.client import expired_license_refusal
+        refusal = expired_license_refusal(session, "super metrics")
+        if refusal:
+            for entry in bundle:
+                result.items.append(
+                    ItemResult(name=entry["name"], status="failed", message=refusal))
+            return result
+
         try:
             api_result = session.import_supermetrics_bundle(bundle)
         except VCFOpsError as exc:
@@ -78,15 +90,29 @@ class SuperMetricsHandler(ContentHandler):
             for msg in (s.get("errorMessages") or [])
         ]
 
-        from vcfcf_dashboards.client import import_shortfall_errors, print_import_count_warnings
+        from vcfcf_dashboards.client import (
+            import_shortfall_errors,
+            import_type_verdict,
+            print_import_count_warnings,
+        )
         print_import_count_warnings(api_result)
         shortfall = " ".join(import_shortfall_errors(api_result))
+        # "ok" only when the result says every super metric sent was imported
+        # (imported == total), never from the count sent.
+        verdict, _n, verdict_msg = import_type_verdict(
+            api_result, "SUPER_METRICS", len(bundle))
         for entry in bundle:
             if shortfall:
                 result.items.append(
                     ItemResult(name=entry["name"], status="failed",
                                message=f"IMPORT SHORTFALL: {shortfall}")
                 )
+            elif verdict == "error":
+                result.items.append(
+                    ItemResult(name=entry["name"], status="failed", message=verdict_msg))
+            elif verdict == "unconfirmed":
+                result.items.append(
+                    ItemResult(name=entry["name"], status="warn", message=verdict_msg))
             elif failed > 0 and errors:
                 result.items.append(
                     ItemResult(

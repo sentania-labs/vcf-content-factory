@@ -41,7 +41,8 @@ if ($errors) { throw "install.ps1 has parse errors: $errors" }
 $want = @(
     "Write-Ok", "Write-Warn", "Get-PropValue", "Get-StatusCode",
     "Get-AllDashboards", "Format-PyRepr", "Get-SessionUserName",
-    "Get-DashboardDeleteBlockers", "Invoke-VerifiedDashboardDelete", "Uninstall-Dashboards")
+    "Get-DashboardDeleteBlockers", "Invoke-VerifiedDashboardDelete", "Uninstall-Dashboards",
+    "Write-OkRemoved")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {

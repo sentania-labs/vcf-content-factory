@@ -48,7 +48,9 @@ $want = @(
     "Get-AllSkippedSummaries", "Get-DashboardAdvisoryNames",
     "Get-BoundedNames", "Get-ViewAdvisoryNames", "Get-DashboardIdNames",
     # issue #369: Install-Reports asks whether the bundle's reports set a floored feature
-    "Test-ReportsHaveFeatures")
+    "Test-ReportsHaveFeatures",
+    # 2026-12-14: OK only from the result's own count; a type state not FINISHED
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -71,12 +73,12 @@ foreach ($a in $assignments) {
     $left = $a.Left.Extent.Text
     if ($left -like '$script:WidgetType*' -or $left -like '$script:Shortfall*' -or
         $left -eq '$script:ImportLossSentence' -or $left -eq '$script:VersionUnreadableNote' -or
-        $left -like '$script:Advisory*') {
+        $left -like '$script:Advisory*' -or $left -eq '$script:UnconfirmedPrefix') {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }
 }
-if ($replayed -ne 8) { throw "expected 8 replayed constants, found $replayed" }
+if ($replayed -ne 11) { throw "expected 11 replayed constants, found $replayed" }
 
 # Write-Fail exits the installer; here it records the message and throws a
 # marker the case loop catches, so one run can cover several cases.
@@ -194,7 +196,7 @@ foreach ($case in @($scenario.other_installs)) {
     $fn = [string]$case.fn
     $lines = Get-InfoLines { & $fn $ctx }
     $results.Add([ordered]@{ kind = "other"; result = [ordered]@{
-        warnings = @($ctx.Warnings); lines = @($lines) } })
+        warnings = @($ctx.Warnings); advisories = @($ctx.Advisories); lines = @($lines) } })
 }
 
 $json = ConvertTo-Json -InputObject $results.ToArray() -Depth 20

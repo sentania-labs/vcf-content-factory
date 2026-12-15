@@ -221,8 +221,9 @@ class _Client:
 
     def import_content_zip(self, zip_bytes, label, **kw):
         self.sent.append((label, zip_bytes))
-        return {"state": "FINISHED", "summaries": [
-            {"contentType": "REPORTS", "imported": 3, "skipped": 0, "failed": 0, "total": 3}]}
+        return {"state": "FINISHED", "operationSummaries": [
+            {"contentType": "REPORT_DEFINITIONS", "imported": 3, "skipped": 0, "failed": 0,
+             "total": 3, "state": "FINISHED"}]}
 
 
 def _bundle(tmp_path, reports):

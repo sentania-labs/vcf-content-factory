@@ -86,7 +86,7 @@ def test_install_runs_the_report_and_prints_notes_in_both_branches(script_text):
 def test_dashboard_records_only_when_the_import_changed_it(script_text):
     body = script_text[script_text.index("function Install-Dashboard"):
                        script_text.index("function Install-SmEnable")]
-    else_at = body.index('Write-Ok "Imported 1 dashboard"')
+    else_at = body.index('Write-Ok "Imported $($v.Imported) dashboard(s)"')
     assert body.index("Get-DashboardIdNames", else_at) > else_at
     assert "$Ctx.Warnings.Add(" not in body
 

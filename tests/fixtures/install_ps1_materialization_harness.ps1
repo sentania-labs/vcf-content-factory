@@ -66,7 +66,11 @@ $want = @(
     "ConvertFrom-ReleaseName", "ConvertTo-VersionTuple", "Compare-VersionTuple",
     "Format-VersionTuple", "Get-ImportCheck",
     # issue #369: the report feature preflight Invoke-Install runs
-    "Invoke-ReportFeaturePreflight", "Test-ReportsHaveFeatures")
+    "Invoke-ReportFeaturePreflight", "Test-ReportsHaveFeatures",
+    # 2026-12-14: OK only from the result's own count; the license preflight
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount",
+    "Invoke-LicensePreflight", "Get-RawMember", "Test-JsonObject",
+    "Test-ExpiredLicense", "Format-EpochMs", "Get-LicenseRefusalMessage")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -89,7 +93,8 @@ foreach ($a in $assignments) {
     $left = $a.Left.Extent.Text
     if ($left -like '$script:Mat*' -or $left -like '$script:Advisory*' -or
         $left -like '$script:Shortfall*' -or $left -like '$script:WidgetType*' -or
-        $left -eq '$script:ImportLossSentence' -or $left -eq '$script:VersionUnreadableNote') {
+        $left -eq '$script:ImportLossSentence' -or $left -eq '$script:VersionUnreadableNote' -or
+        $left -eq '$script:UnconfirmedPrefix' -or $left -like '$script:License*') {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }

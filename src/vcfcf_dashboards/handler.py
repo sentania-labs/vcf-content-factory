@@ -178,6 +178,17 @@ class ViewsHandler(ContentHandler):
         if sm_resolver is None:
             return result
 
+        # Every license expired (8.18.7): the import would drop the views
+        # while reporting it finished. Refuse before sending; an unclear
+        # answer (9.x 404) skips this.
+        from .client import expired_license_refusal
+        license_refusal = expired_license_refusal(session, "views")
+        if license_refusal:
+            for v in views:
+                result.items.append(
+                    ItemResult(name=v.name, status="failed", message=license_refusal))
+            return result
+
         try:
             user = get_current_user(session)
             marker = discover_marker_filename(session)
@@ -197,10 +208,15 @@ class ViewsHandler(ContentHandler):
                 )
             return result
 
+        from .client import import_type_verdict
         state = api_result.get("state", "")
         all_skipped = _all_skipped_message(api_result, "VIEW_DEFINITIONS")
         shortfall = " ".join(import_shortfall_errors(api_result, ("VIEW_DEFINITIONS",)))
         print_import_count_warnings(api_result, ("VIEW_DEFINITIONS",))
+        # "ok" only when the result says every view sent was imported
+        # (imported == total); a task state other than FINISHED is a failure.
+        verdict, _n, verdict_msg = import_type_verdict(
+            api_result, "VIEW_DEFINITIONS", len(views))
         for v in views:
             if shortfall:
                 result.items.append(
@@ -211,12 +227,13 @@ class ViewsHandler(ContentHandler):
                 result.items.append(
                     ItemResult(name=v.name, status="warn", message=all_skipped)
                 )
-            elif state == "FINISHED":
+            elif verdict == "ok":
                 result.items.append(ItemResult(name=v.name, status="ok"))
             else:
                 result.items.append(
-                    ItemResult(name=v.name, status="warn",
-                               message=f"import state={state}")
+                    ItemResult(name=v.name,
+                               status="failed" if verdict == "error" else "warn",
+                               message=verdict_msg)
                 )
         return result
 

@@ -226,6 +226,33 @@ for super metrics and reports (views go through the dashboards path).
 6. **Tests:** fixtures for the three verbatim 8.18.7 envelopes in section 3
    and the three healthy 9.0.2 ones in section 4.
 
+### 6a. As implemented (installer template 2026-12-14-2)
+
+- Shared rule, three copies (`vcfcf_dashboards.client.import_type_verdict`,
+  `install.py _import_type_verdict`, `install.ps1 Get-ImportTypeVerdict`):
+  `ok` only when the type's summed `imported` equals its summed `total`
+  (and not `total == 0` with something sent), or with no `total`, equals the
+  count sent. An error finding for the type (shortfall, per-type state not
+  FINISHED, or `imported < total` for the strict types) makes it `error`. Anything
+  else, including no summary for the type, non-whole counters or `imported >
+  total`, is `unconfirmed`: a `NOT CONFIRMED:` WARN plus an attention-list
+  entry, exit 0. None of those shapes has been measured.
+- No skip is treated as healthy for the strict types: every measured
+  `force=true` import that worked had `skipped 0`. The dashboards
+  all-skipped advisory (unmapped owner) is kept as it was.
+- Item 3 is broader than written: `imported < total` (not only `== 0`)
+  is an error for the three types.
+- Item 4: the installers refuse the **whole run** (exit 1) rather than
+  only those three types, because views ship inside the dashboards' import.
+  In sync, each handler fails its own items. The rule is "every
+  `solutionLicenses[]` entry expired". If an entry has status strings, it
+  is expired when one of them contains `expired`. If it has none, it is
+  expired when `expirationDate` is in the past. Anything else, including a
+  404, a non-200 status, a body that is not JSON, or a transport error,
+  skips the check.
+- Exit codes are unchanged: 0 success, 1 refused before import, 2 partial
+  failure.
+
 ## 7. For lab-admin
 
 Nothing to read in appliance logs; the cause is visible through the API.

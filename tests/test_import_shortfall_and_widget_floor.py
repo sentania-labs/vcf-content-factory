@@ -135,15 +135,25 @@ class TestImportCountFindings:
         assert import_count_findings(LOST_BATCH) == [
             ("error", "DASHBOARDS", import_shortfall_message("DASHBOARDS", (2, 0, 0, 0)))]
 
-    def test_only_dashboards_is_an_error(self):
-        assert SHORTFALL_SEVERITY == {"DASHBOARDS": "error"}
+    def test_measured_types_are_errors_the_rest_warn(self):
+        """2026-12-14: total counts the objects sent for SUPER_METRICS,
+        VIEW_DEFINITIONS and REPORT_DEFINITIONS too (9.0.2 1 of 1, 8.18.7
+        16 of 16), so their shortfall is an error like DASHBOARDS. A type
+        whose total is unverified (here the synthetic REPORTS) still warns."""
+        assert SHORTFALL_SEVERITY == {"DASHBOARDS": "error", "REPORT_DEFINITIONS": "error",
+                                      "SUPER_METRICS": "error", "VIEW_DEFINITIONS": "error"}
         env = _envelope(_summary("SUPER_METRICS", 3, imported=2),
-                        _summary("REPORTS", 1), _summary("VIEW_DEFINITIONS", 2))
+                        _summary("REPORTS", 1), _summary("VIEW_DEFINITIONS", 2),
+                        _summary("REPORT_DEFINITIONS", 1))
         assert [(s, c) for s, c, _m in import_count_findings(env)] == [
-            ("warning", "REPORTS"), ("warning", "SUPER_METRICS"), ("warning", "VIEW_DEFINITIONS")]
+            ("warning", "REPORTS"), ("error", "REPORT_DEFINITIONS"),
+            ("error", "SUPER_METRICS"), ("error", "VIEW_DEFINITIONS")]
         msg = import_count_findings(env, ("REPORTS",))[0][2]
         assert "What total counts for REPORTS has not been verified" in msg
         assert "warning, not a failure" in msg and "Section" not in msg
+        sm = import_count_findings(env, ("SUPER_METRICS",))[0][2]
+        assert "has not been verified" not in sm and "warning" not in sm
+        assert "license had expired (inferred, not proven)" in sm
 
     def test_counts_that_add_up_are_not_flagged(self):
         assert import_count_findings(CLEAN) == []
@@ -228,14 +238,14 @@ class TestCmdSyncShortfall:
         # The existing by-id existence check still runs.
         assert mat == [["[VCF CF] Probe Section D1", "[VCF CF] Probe Plain D2"]]
 
-    def test_a_view_shortfall_warns_and_keeps_the_exit_code(self, monkeypatch, tmp_path, capsys):
+    def test_a_view_shortfall_is_an_error(self, monkeypatch, tmp_path, capsys):
+        """2026-12-14: VIEW_DEFINITIONS is error severity (was a warning)."""
         _stub_cli(monkeypatch, tmp_path, _envelope(_summary("DASHBOARDS", 2, imported=2),
                                                    _summary("VIEW_DEFINITIONS", 2, imported=1)))
         monkeypatch.setattr(dash_cli, "_report_materialization", lambda *a, **k: 0)
-        assert dash_cli.cmd_sync(_sync_args(tmp_path)) == 0
+        assert dash_cli.cmd_sync(_sync_args(tmp_path)) == 1
         err = capsys.readouterr().err
-        assert "WARNING: IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 1 of 2" in err
-        assert "ERROR" not in err
+        assert "ERROR: IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 1 of 2" in err
 
     def test_clean_counts_say_nothing(self, monkeypatch, tmp_path, capsys):
         _stub_cli(monkeypatch, tmp_path, _envelope(_summary("DASHBOARDS", 2, imported=2)))
@@ -273,18 +283,21 @@ class TestHandlersShortfall:
         assert all("SHORTFALL" not in i.message for i in result.items)
         assert all(i.message == "import state=FAILED" for i in result.items)
 
-    def test_views_handler_warns_and_keeps_status(self, monkeypatch, tmp_path, capsys):
+    def test_views_handler_shortfall_fails_the_view(self, monkeypatch, tmp_path, capsys):
         view = types.SimpleNamespace(name="[VCF CF] Stub View")
         monkeypatch.setattr(dash_handler, "load_view", lambda p: view)
         monkeypatch.setattr(dash_handler, "_sm_resolver_or_fail", lambda *a: (lambda n: None))
         self._stub(monkeypatch, _envelope(_summary("VIEW_DEFINITIONS", 1)))
         result = dash_handler.ViewsHandler().sync([str(tmp_path / "v.yaml")], object())
-        assert [i.status for i in result.items] == ["ok"]
-        assert "WARNING: IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 0 of 1" \
-            in capsys.readouterr().err
+        assert [i.status for i in result.items] == ["failed"]
+        assert result.items[0].message.startswith(
+            "IMPORT SHORTFALL: VIEW_DEFINITIONS: the import accounted for 0 of 1")
 
 
-class TestOtherTypesWarnOnly:
+class TestStrictTypesFail:
+    """2026-12-14: a SUPER_METRICS or REPORT_DEFINITIONS shortfall fails the
+    item (was a warning with status ok)."""
+
     def test_supermetrics_handler(self, monkeypatch, tmp_path, capsys):
         from vcfcf_supermetrics import handler as sm_handler
         sm = types.SimpleNamespace(id="i", name="[VCF CF] SM", formula="1", description="",
@@ -293,22 +306,33 @@ class TestOtherTypesWarnOnly:
         session = types.SimpleNamespace(
             import_supermetrics_bundle=lambda b: _envelope(_summary("SUPER_METRICS", 1)))
         result = sm_handler.SuperMetricsHandler().sync([str(tmp_path / "s.yaml")], session)
-        assert [i.status for i in result.items] == ["ok"]
-        assert "WARNING: IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 0 of 1" \
-            in capsys.readouterr().err
+        assert [i.status for i in result.items] == ["failed"]
+        assert result.items[0].message.startswith(
+            "IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 0 of 1")
 
-    def test_reports_handler(self, monkeypatch, capsys):
+    def _reports(self, monkeypatch, envelope):
         from vcfcf_reports import handler as rp_handler
         monkeypatch.setattr(rp_handler, "get_current_user", lambda s: {"id": "u1"})
         monkeypatch.setattr(rp_handler, "discover_marker_filename", lambda s: "1L.v1")
         monkeypatch.setattr(rp_handler, "build_import_zip", lambda *a, **k: b"zip")
-        monkeypatch.setattr(rp_handler, "import_reports_zip",
-                            lambda s, b: _envelope(_summary("REPORTS", 2, imported=1)))
+        monkeypatch.setattr(rp_handler, "import_reports_zip", lambda s, b: envelope)
         # features_used: the report feature floors (none floored here, so
         # plan_report_import makes no version request)
         rd = types.SimpleNamespace(name="[VCF CF] Report", features_used=lambda: [])
-        result = rp_handler.ReportsHandler().sync_loaded([rd], [], object())
-        assert [i.status for i in result.items] == ["ok"]
+        return rp_handler.ReportsHandler().sync_loaded([rd], [], object())
+
+    def test_reports_handler(self, monkeypatch, capsys):
+        result = self._reports(monkeypatch, _envelope(_summary("REPORT_DEFINITIONS", 2, imported=1)))
+        assert [i.status for i in result.items] == ["failed"]
+        assert result.items[0].message.startswith(
+            "IMPORT SHORTFALL: REPORT_DEFINITIONS: the import accounted for 1 of 2")
+
+    def test_reports_handler_unverified_type_warns(self, monkeypatch, capsys):
+        """A type whose total is unverified still only warns, and with no
+        REPORT_DEFINITIONS summary the report is not confirmed: warn, not ok."""
+        result = self._reports(monkeypatch, _envelope(_summary("REPORTS", 2, imported=1)))
+        assert [i.status for i in result.items] == ["warn"]
+        assert "not confirmed imported" in result.items[0].message
         assert "WARNING: IMPORT SHORTFALL: REPORTS: the import accounted for 1 of 2" \
             in capsys.readouterr().err
 
@@ -591,21 +615,33 @@ class TestInstallPyEntryPoints:
         # The end-of-run by-id existence check gets both ids.
         assert [i for i, _n in ctx["imported_dashboards"]] == ["dash-1", "dash-2"]
 
-    def test_install_supermetrics_shortfall_only_warns(self, install_mod, tmp_path, capsys):
+    def test_install_supermetrics_shortfall_is_an_error(self, install_mod, tmp_path, capsys):
         ctx = self._ctx(install_mod, tmp_path, _envelope(_summary("SUPER_METRICS", 2, imported=1)))
         install_mod._install_supermetrics(ctx)
         out = capsys.readouterr().out
-        assert ctx["warnings"] == []
-        assert "WARN  IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 1 of 2" in out
-        assert "Imported 1 super metric(s)" in out
+        assert ctx["warnings"] == ["IMPORT SHORTFALL: " + import_shortfall_message(
+            "SUPER_METRICS", (2, 1, 0, 0))]
+        assert "  ERROR  IMPORT SHORTFALL: SUPER_METRICS: the import accounted for 1 of 2" in out
+        assert "OK" not in out
 
-    def test_install_reports_shortfall_only_warns(self, install_mod, tmp_path, capsys):
+    def test_install_reports_shortfall_is_an_error(self, install_mod, tmp_path, capsys):
+        ctx = self._ctx(install_mod, tmp_path, _envelope(_summary("REPORT_DEFINITIONS", 1)))
+        install_mod._install_reports(ctx)
+        out = capsys.readouterr().out
+        assert len(ctx["warnings"]) == 1
+        assert "  ERROR  IMPORT SHORTFALL: REPORT_DEFINITIONS: the import accounted for 0 of 1" in out
+        assert "OK" not in out
+
+    def test_install_reports_unverified_type_only_warns(self, install_mod, tmp_path, capsys):
+        """No REPORT_DEFINITIONS summary: not OK, not an error, listed."""
         ctx = self._ctx(install_mod, tmp_path, _envelope(_summary("REPORTS", 1)))
         install_mod._install_reports(ctx)
         out = capsys.readouterr().out
         assert ctx["warnings"] == []
         assert "WARN  IMPORT SHORTFALL: REPORTS: the import accounted for 0 of 1" in out
-        assert "Imported 1 report definition(s)" in out
+        assert "OK" not in out
+        assert ctx["advisories"] and ctx["advisories"][0].startswith(
+            "NOT CONFIRMED: REPORT_DEFINITIONS: not confirmed imported")
 
     def _run_install(self, install_mod, monkeypatch, tmp_path, version, one_bundle=None):
         import argparse
@@ -685,6 +721,8 @@ def test_install_ps1_matches_the_factory(tmp_path, install_mod):
         "other_installs": [
             {"fn": "Install-Supermetrics", "import_result": _envelope(_summary("SUPER_METRICS", 2, imported=1))},
             {"fn": "Install-Reports", "import_result": _envelope(_summary("REPORTS", 1))},
+            {"fn": "Install-Supermetrics", "import_result": _envelope(_summary("SUPER_METRICS", 1, imported=1))},
+            {"fn": "Install-Reports", "import_result": _envelope(_summary("REPORT_DEFINITIONS", 1, imported=1))},
         ],
     }
     scen = tmp_path / "scenario.json"
@@ -727,15 +765,27 @@ def test_install_ps1_matches_the_factory(tmp_path, install_mod):
     assert any(ln.startswith("  ERROR  IMPORT SHORTFALL: DASHBOARDS") for ln in lost["lines"])
     assert not any("Imported 1 dashboard" in ln for ln in lost["lines"])
     assert [p[0] for p in lost["recorded"]] == ["dash-1", "dash-2"]
-    assert clean["warnings"] == [] and any("Imported 1 dashboard" in ln for ln in clean["lines"])
+    assert clean["warnings"] == [] and any("Imported 2 dashboard(s)" in ln for ln in clean["lines"])
 
-    sm, reports = by_kind["other"]
-    for got, ct, counts, ok_line in ((sm, "SUPER_METRICS", (2, 1, 0, 0), "Imported 1 super metric(s)"),
-                                     (reports, "REPORTS", (1, 0, 0, 0), "Imported 1 report definition(s)")):
-        assert got["warnings"] == []  # exit code unchanged
-        assert any(ln == "  WARN  IMPORT SHORTFALL: " + import_shortfall_message(ct, counts)
-                   for ln in got["lines"])
-        assert any(ok_line in ln for ln in got["lines"])
+    sm, reports, sm_ok, reports_ok = by_kind["other"]
+    # 2026-12-14: a SUPER_METRICS shortfall is an error (exit 2), no OK line.
+    sm_msg = "IMPORT SHORTFALL: " + import_shortfall_message("SUPER_METRICS", (2, 1, 0, 0))
+    assert sm["warnings"] == [sm_msg]
+    assert "  ERROR  " + sm_msg in sm["lines"]
+    assert not any(" OK " in ln or ln.startswith("  OK") for ln in sm["lines"])
+    # A type with an unverified total still warns; with no REPORT_DEFINITIONS
+    # summary the report is not confirmed: an attention line, no OK.
+    assert reports["warnings"] == []
+    assert "  WARN  IMPORT SHORTFALL: " + import_shortfall_message("REPORTS", (1, 0, 0, 0)) \
+        in reports["lines"]
+    unconfirmed = ("NOT CONFIRMED: " + install_mod._import_type_verdict(
+        _envelope(_summary("REPORTS", 1)), "REPORT_DEFINITIONS", 1)[2])
+    assert reports["advisories"] == [unconfirmed]
+    assert "  WARN  " + unconfirmed in reports["lines"]
+    assert not any(ln.startswith("  OK") for ln in reports["lines"])
+    # The 9.0.2 healthy controls (imported 1 of total 1) still print OK.
+    assert sm_ok["warnings"] == [] and "  OK  Imported 1 super metric(s)" in sm_ok["lines"]
+    assert reports_ok["warnings"] == [] and "  OK  Imported 1 report definition(s)" in reports_ok["lines"]
 
 
 def test_install_ps1_summary_ends_on_not_imported():

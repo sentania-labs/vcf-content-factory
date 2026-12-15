@@ -17,6 +17,28 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2026-12-14-2  install.py / install.ps1: OK for an imported type only when
+                the import result's own imported equals its total (or, with
+                no total, the count sent); never from the count sent. A
+                per-type state other than FINISHED is an error, and a
+                SUPER_METRICS, VIEW_DEFINITIONS or REPORT_DEFINITIONS
+                shortfall is an error like DASHBOARDS (exit 2, the run ends
+                on "ERROR: <type> were not imported"). A result that does
+                not say is a NOT CONFIRMED attention line (exit 0). On 8.x,
+                a run carrying super metrics, views or reports is refused
+                before import (exit 1) when every license on the instance
+                has expired (GET /api/deployment/licenses; a 404 or an
+                unclear answer never blocks). The /ui/ login resolves a
+                non-local auth source by name through getAuthSources and
+                posts its id; it stops before any credential is posted when
+                the source is not found, ambiguous, unreadable or a
+                browser-redirect type; it follows no redirect; and the
+                server's answer never reaches a message raw. The uninstall
+                counts what it removed, so its closing line no longer says
+                everything was already absent when something was removed;
+                the NOT DELETED remedy cites the non-owner delete as
+                measured on 8.18.7, 9.0.2 and 9.1.1. install.ps1 checks the
+                symptom and alert delete status as install.py does.
   2026-12-14-1  install.py / install.ps1: a dashboard uninstall re-lists after
                 the UI delete (which answers HTTP 200 whether or not it
                 deleted anything) and reports each dashboard deleted, still
@@ -92,4 +114,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2026-12-14-1"
+CURRENT_TEMPLATE_VERSION = "2026-12-14-2"
