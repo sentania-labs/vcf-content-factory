@@ -276,3 +276,231 @@ def test_extractor_ui_client_uses_the_shared_local_login(monkeypatch):
     s, host, csrf = extractor._build_ui_client(H902, "admin", PW, True)
     assert (s, host, csrf) == (http, H902, DUMMY_CSRF)
     assert http.lookups() == [] and http.logins()[0][3] == _LEGACY_LOCAL_FORM
+
+
+# ---------------------------------------------------------------------------
+# Review 2026-12-14: redirects, echoed answers, lookup shapes, local display
+# names, answer matching, transport failures, the extractor
+# ---------------------------------------------------------------------------
+
+from ui_login_fakes import FakeResp  # noqa: E402
+
+
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("source, user", [("Local", "admin"), ("ad", UPN)])
+def test_redirected_login_post_is_not_followed(status, source, user):
+    """B2: requests re-sends the body on 307/308; the POST must not follow."""
+    http = _http(post_answer=lambda form: FakeResp(
+        status, "", headers={"Location": "http://elsewhere.example/steal"}))
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, user, PW, source)
+    assert len(http.posts()) == 1 and http.posts()[0][1] == H902
+    assert ei.value.posted and ei.value.status == status
+    msg = str(ei.value)
+    assert f"the login POST was redirected (HTTP {status})" in msg
+    assert "elsewhere" not in msg and PW not in msg
+
+
+def test_index_step_is_a_get_without_body_or_credential():
+    seen = []
+
+    class _Rec(FakeUIHttp):
+        def get(self, url, params=None, allow_redirects=True, **kw):
+            seen.append((url, params, allow_redirects, sorted(kw)))
+            return super().get(url, params=params, allow_redirects=allow_redirects, **kw)
+
+    http = _Rec({H902: SOURCES_9_0})
+    ui_login(http, H902, UPN, PW, "ad")
+    index = [x for x in seen if x[0].endswith("/ui/index.action")]
+    assert index == [(f"https://{H902}/ui/index.action", None, False, [])]
+    assert all(PW not in repr(x) for x in seen)
+
+
+@pytest.mark.parametrize("answer", [
+    "<html><body>you sent password={pw}&userName=x</body></html>",
+    "error: password={pw} rejected",
+])
+def test_an_echoed_answer_never_carries_the_password(monkeypatch, answer):
+    """W1: a proxy page or answer that echoes the form."""
+    http = _http(post_answer=lambda form: FakeResp(200, answer.format(pw=form["password"])))
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW, "ad")
+    assert PW not in str(ei.value) and PW not in (ei.value.body or "")
+    if answer.startswith("<"):
+        assert "an HTML page (" in str(ei.value) and "you sent" not in str(ei.value)
+    else:
+        assert "<redacted>" in ei.value.body
+    # And through the dashboards client, whose callers print .body.
+    from vcfcf_dashboards import ui_client
+    monkeypatch.setattr(ui_client, "new_session", lambda v: http)
+    with pytest.raises(ui_client.UIClientError) as ei2:
+        ui_client.VCFOpsUIClient(H902, UPN, PW, auth_source="ad").login()
+    assert PW not in str(ei2.value) and PW not in (ei2.value.body or "")
+
+
+def test_redirected_lookup_is_not_followed():
+    """W2: the id must come from this host."""
+    evil = [{"id": "evil-id", "name": "ad", "type": "ACTIVE_DIRECTORY"}]
+
+    def lookup(host):
+        if host == H902:
+            return FakeResp(302, "", headers={"Location": "https://evil.example/x"})
+        return FakeResp(200, body=evil)
+
+    http = _http(lookup_answer=lookup)
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW, "ad")
+    assert "could not read the auth sources on" in str(ei.value)
+    assert "HTTP 302" in str(ei.value)
+    assert http.posts() == [] and not ei.value.posted
+
+
+@pytest.mark.parametrize("answer", [
+    FakeResp(500, "oops"),
+    FakeResp(200, body={"sources": [{"id": "x", "name": "ad"}]}),
+    FakeResp(200, body=[]),
+    FakeResp(200, body=["ad"]),
+    FakeResp(200, body=[{"id": None, "name": "ad", "type": "ACTIVE_DIRECTORY"}]),
+    FakeResp(200, body=[{"id": "s1", "name": "ad", "type": "sso_saml"}]),
+])
+def test_lookup_shapes_stop_with_nothing_posted(answer):
+    """W4: every unusable getAuthSources answer stops before the POST."""
+    http = _http(lookup_answer=lambda host: answer)
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW, "ad")
+    assert not ei.value.posted and http.posts() == []
+    assert "No credential was sent" in str(ei.value) or "no credential was sent" in str(ei.value)
+
+
+@pytest.mark.parametrize("name", ["Local Users", "Local Account", "local users"])
+@pytest.mark.parametrize("sources", [SOURCES_8_18, SOURCES_9_0], ids=["8.18", "9.x"])
+def test_local_display_names_are_local_on_both_versions(name, sources):
+    """N1: the local entry's display name on either build is the local account."""
+    http = FakeUIHttp({H902: sources})
+    ui_login(http, H902, "admin", PW, name)
+    assert http.lookups() == []
+    assert [c[3] for c in http.logins()] == [_LEGACY_LOCAL_FORM]
+    assert suite_auth_source(name) == "Local"
+
+
+def test_a_name_resolving_to_localitem_posts_the_legacy_form():
+    sources = [{"id": "localItem", "name": "Lokale Benutzer", "type": None}]
+    http = FakeUIHttp({H902: sources})
+    ui_login(http, H902, "admin", PW, "Lokale Benutzer")
+    assert [c[3] for c in http.logins()] == [_LEGACY_LOCAL_FORM]
+
+
+@pytest.mark.parametrize("answer, expect", [
+    ("forceLogin", "the factory does not force a login"),
+    ("concurrentSessionDetected;", "another session for this user is active"),
+    ("role.", "holds no VCF Operations role"),
+    ("<html><!-- SessionResolve_Page --></html>", "session-resolve page"),
+    ("<html><!-- Index_Page --></html>", "its index page"),
+    ("<html>a page that mentions role and locked</html>", "an HTML page ("),
+])
+def test_answers_are_matched_by_content(answer, expect):
+    """N2: the page JS matches answers by content; HTML only by its markers."""
+    http = _http(post_answer=lambda form: FakeResp(200, answer))
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW, "ad")
+    assert expect in str(ei.value)
+
+
+def test_transport_failure_after_the_post_says_so():
+    """N3: a dropped connection on the POST is not 'cannot connect'."""
+    import requests
+
+    def boom(form):
+        raise requests.exceptions.ConnectionError("reset by peer")
+
+    http = _http(post_answer=boom)
+    with pytest.raises(UILoginError) as ei:
+        ui_login(http, H902, UPN, PW, "ad")
+    msg = str(ei.value)
+    assert ei.value.posted
+    assert "failed during the /ui/ login, after the login form was sent" in msg
+    assert "may have received the credential" in msg and PW not in msg
+
+
+def test_installer_connect_failure_before_the_post_says_nothing_was_sent(monkeypatch):
+    import requests
+    from vcfcf_common import client as common_client
+    from vcfcf_managementpacks import installer
+
+    class _Down(FakeUIHttp):
+        def get(self, *a, **k):
+            raise requests.exceptions.ConnectionError("refused")
+
+    monkeypatch.setattr(common_client, "new_session", lambda v: _Down({}))
+    with pytest.raises(RuntimeError, match=r"no credential was sent"):
+        installer._UISession(H902, "admin", PW).login()
+
+
+# --- W3: the extractor passes the run's source to both of its clients -------
+
+def _extractor_args(**kw):
+    import argparse
+    base = dict(profile="devel", host=None, user=None, password=None,
+                no_verify_ssl=False, auth_source=None)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def _extractor_env(monkeypatch, source="ad"):
+    import os
+    from vcfcf_common import _env
+    monkeypatch.setattr(_env, "_LOADED", True)
+    for key in [k for k in os.environ if k.startswith("VCFOPS_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("VCFOPS_DEVEL_HOST", H902)
+    monkeypatch.setenv("VCFOPS_DEVEL_USER", UPN)
+    monkeypatch.setenv("VCFOPS_DEVEL_PASSWORD", PW)
+    if source is not None:
+        monkeypatch.setenv("VCFOPS_DEVEL_AUTH_SOURCE", source)
+
+
+@pytest.mark.parametrize("kw, want", [
+    ({}, "ad"),
+    ({"user": "other@int.example.net"}, "ad"),
+    ({"host": "ops-other.example", "user": "admin"}, "Local"),
+    ({"user": "admin", "auth_source": "Local"}, "Local"),
+])
+def test_extractor_credentials_carry_the_auth_source(monkeypatch, capsys, kw, want):
+    from vcfcf_extractor import cli as xcli
+    _extractor_env(monkeypatch)
+    *_, source = xcli._resolve_credentials(_extractor_args(**kw))
+    assert source == want
+    assert PW not in capsys.readouterr().out
+
+
+def test_extractor_unset_source_is_local_and_silent(monkeypatch, capsys):
+    from vcfcf_extractor import cli as xcli
+    _extractor_env(monkeypatch, source=None)
+    *_, source = xcli._resolve_credentials(_extractor_args())
+    assert source == "Local" and "Auth source" not in capsys.readouterr().out
+
+
+def test_extractor_clients_get_the_source(monkeypatch):
+    from vcfcf_common import client as common_client
+    from vcfcf_extractor import extractor
+    http = _http()
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    extractor._build_ui_client(H902, UPN, PW, True, "ad")
+    assert http.logins()[0][3]["authSourceId"] == _id(SOURCES_9_0)
+    c = extractor._build_sm_client(H902, UPN, PW, True, "ad")
+    assert c._auth_source == "ad"
+    assert extractor._build_sm_client(H902, "admin", PW, True, " LOCAL ")._auth_source == "Local"
+
+
+def test_extractor_list_dashboards_passes_the_source(monkeypatch):
+    from vcfcf_extractor import extractor
+    seen = []
+
+    def fake_build(host, user, password, verify_ssl, auth_source="Local"):
+        seen.append(auth_source)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(extractor, "_build_ui_client", fake_build)
+    assert extractor.list_dashboards(host=H902, user=UPN, password=PW, verify_ssl=True,
+                                     auth_source="ad") == 1
+    assert seen == ["ad"]

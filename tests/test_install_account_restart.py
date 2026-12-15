@@ -1070,7 +1070,7 @@ def test_non_local_profile_logs_in_and_watches_with_its_source(monkeypatch, tmp_
     assert "LOCAL login" not in captured.err
     # The login line names the source and where it came from.
     assert (f"Authenticating to /ui/ on {_HOST_91} as 'u-devel_9_1' (auth source "
-            f"'corp-ldap', VCFOPS_DEVEL_9_1_AUTH_SOURCE)") in captured.out
+            f"'corp-ldap' from VCFOPS_DEVEL_9_1_AUTH_SOURCE)") in captured.out
     # The watch's Suite API client: the source NAME, both times.
     assert [b["auth_source"] for b in built] == ["corp-ldap", "corp-ldap"]
     assert {b["host"] for b in built} == {_HOST_91}
@@ -1257,7 +1257,7 @@ def test_uninstall_logs_in_with_the_profiles_source(monkeypatch, capsys):
         installer.uninstall_pak("x", profile="devel")
     captured = capsys.readouterr()
     assert seen == [("ui", "corp-ad"), "login"]
-    assert "(auth source 'corp-ad', VCFOPS_DEVEL_AUTH_SOURCE)" in captured.out
+    assert "(auth source 'corp-ad' from VCFOPS_DEVEL_AUTH_SOURCE)" in captured.out
     assert _SECRET_318 not in captured.out + captured.err
 
 
@@ -1295,11 +1295,136 @@ def test_resolve_credentials_returns_the_profile_auth_source(monkeypatch):
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_USER", "u")
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", "p")
     *_, auth = installer._resolve_credentials(None, None, None, profile="devel_9_1")
-    assert auth == installer.ProfileAuth("Local", "devel_9_1") and auth.is_local
+    assert auth == installer.ProfileAuth("Local", "devel_9_1", "default", False)
+    assert auth.is_local
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", " corp-ad ")
     *_, auth = installer._resolve_credentials(None, None, None, profile="devel_9_1")
-    assert auth == installer.ProfileAuth("corp-ad", "devel_9_1") and not auth.is_local
+    assert auth == installer.ProfileAuth("corp-ad", "devel_9_1",
+                                         "VCFOPS_DEVEL_9_1_AUTH_SOURCE", False)
+    assert not auth.is_local
     assert auth.suite_source == "corp-ad"
     # A profile that does not resolve (CLI flags only) is Local.
     *_, auth = installer._resolve_credentials("h", "u", "p", profile="nope")
     assert auth.is_local and auth.source == "Local" and auth.suite_source == "Local"
+
+
+# ---------------------------------------------------------------------------
+# Review 2026-12-14 B1: --auth-source, and which source a CLI override uses
+# ---------------------------------------------------------------------------
+
+def _ad_profile(monkeypatch):
+    """devel profile for ops-a with AUTH_SOURCE=ad; no .env read."""
+    import os
+    from vcfcf_common import _env
+    monkeypatch.setattr(_env, "_LOADED", True)
+    for key in [k for k in os.environ if k.startswith("VCFOPS_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("VCFOPS_DEVEL_HOST", "ops-a.example")
+    monkeypatch.setenv("VCFOPS_DEVEL_USER", "svc-ops@int.example.net")
+    monkeypatch.setenv("VCFOPS_DEVEL_PASSWORD", _SECRET_318)
+    monkeypatch.setenv("VCFOPS_DEVEL_AUTH_SOURCE", "ad")
+
+
+@pytest.mark.parametrize("kw, source, origin", [
+    # --user alone, same host: the profile's source.
+    ({"user": "other@int.example.net"}, "ad", "VCFOPS_DEVEL_AUTH_SOURCE"),
+    # --host naming the profile's own host (any case): still the profile's.
+    ({"host": "OPS-A.example", "user": "admin"}, "ad", "VCFOPS_DEVEL_AUTH_SOURCE"),
+    # --host naming another host: Local, and the line says why.
+    ({"host": "ops-b.example", "user": "admin"}, "Local", "--host differs"),
+    # --auth-source wins over everything.
+    ({"user": "admin", "auth_source": "Local"}, "Local", "--auth-source"),
+    ({"host": "ops-b.example", "auth_source": "ad"}, "ad", "--auth-source"),
+])
+def test_cli_override_auth_source_rule(monkeypatch, kw, source, origin):
+    _ad_profile(monkeypatch)
+    *_, auth = installer._resolve_credentials(
+        kw.get("host"), kw.get("user"), "pw", profile="devel",
+        auth_source=kw.get("auth_source"))
+    assert auth.source == source
+    assert origin in auth.origin
+    assert installer._source_label(auth).startswith(f" (auth source {source!r} from ")
+
+
+def _wired_login(monkeypatch, tmp_path, **install_kw):
+    """Install with the profile from _ad_profile through the REAL /ui/ login
+    over the fake HTTP layer (ops-a and ops-b both have an 'ad' source) and
+    the DEFAULT suite factory; returns (http, built, out)."""
+    from ui_login_fakes import SOURCES_9_0, SOURCES_9_1, FakeUIHttp
+    from vcfcf_common import client as common_client
+    _, pak = _wire_install(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_resolve_credentials", _REAL_RESOLVE)
+    _ad_profile(monkeypatch)
+    http = FakeUIHttp({"ops-a.example": SOURCES_9_0, "ops-b.example": SOURCES_9_1})
+    session_cls, _ = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(common_client, "VCFOpsClient", _Client)
+    installer.install_pak(str(pak), profile="devel", materialization_check=False,
+                          content_check=False, **install_kw)
+    return http, built
+
+
+def test_auth_source_local_flag_logs_in_locally(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, user="admin", password="local-pw",
+                               auth_source="Local")
+    assert http.lookups() == []
+    (login,) = http.logins()
+    assert login[3]["authSourceId"] == "localItem"
+    assert login[3]["authSourceName"] == "Local Account"
+    assert built == ["Local", "Local"]
+    assert "(auth source 'Local' from --auth-source)" in capsys.readouterr().out
+
+
+def test_other_host_falls_to_local(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, host="ops-b.example",
+                               user="admin", password="local-pw")
+    assert http.lookups() == []
+    (login,) = http.logins()
+    assert login[1] == "ops-b.example" and login[3]["authSourceId"] == "localItem"
+    assert built == ["Local", "Local"]
+    out = capsys.readouterr().out
+    assert "(auth source 'Local' from default: --host differs from the profile's host" in out
+    assert "VCFOPS_DEVEL_AUTH_SOURCE='ad' is not used" in out
+
+
+def test_user_alone_keeps_the_profile_source(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, user="other@int.example.net",
+                               password="pw2")
+    (login,) = http.logins()
+    assert login[1] == "ops-a.example"
+    assert login[3]["authSourceId"] == next(e["id"] for e in
+                                            __import__("ui_login_fakes").SOURCES_9_0
+                                            if e["name"] == "ad")
+    assert built == ["ad", "ad"]
+    out = capsys.readouterr().out
+    assert "(auth source 'ad' from VCFOPS_DEVEL_AUTH_SOURCE)" in out
+    assert _SECRET_318 not in out
+
+
+@pytest.mark.parametrize("argv", [["install", "x.pak"], ["uninstall", "x"]])
+def test_cli_auth_source_flag_reaches_the_installer(monkeypatch, argv):
+    seen = {}
+    monkeypatch.setattr(installer, "install_pak", lambda **kw: seen.update(kw) or 0)
+    monkeypatch.setattr(installer, "uninstall_pak", lambda **kw: seen.update(kw))
+    assert cli.main(argv + ["--auth-source", "Local"]) == 0
+    assert seen["auth_source"] == "Local"
+    seen.clear()
+    assert cli.main(argv) == 0
+    assert seen["auth_source"] is None
+
+
+@pytest.mark.parametrize("cmd", ["install", "uninstall"])
+def test_help_states_the_auth_source_rule(capsys, cmd):
+    with pytest.raises(SystemExit):
+        cli.main([cmd, "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--auth-source NAME" in out
+    assert "logs in against the profile's AUTH_SOURCE unless --auth-source is given" in out
+    assert "a --host different from the profile's host uses Local" in out

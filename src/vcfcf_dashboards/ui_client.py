@@ -210,7 +210,8 @@ class VCFOpsUIClient:
         auth_source: str = "localItem",
         verify_ssl: bool = False,
     ):
-        # auth_source: the profile's source name. "Local", "localItem" or
+        # auth_source: the profile's source name. "Local", "localItem", the
+        # local entry's display name ("Local Users", "Local Account") or
         # empty is the local account; anything else is looked up on the
         # target at each login() (vcfcf_common.ui_login, issue #318).
         self._host = host

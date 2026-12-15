@@ -236,8 +236,7 @@ before any credential is posted. Callers: `installer._UISession` (pak
 `install` and `uninstall`), `vcfcf_dashboards.ui_client.VCFOpsUIClient`
 (and so `post_install`, `post_install_content` and the dashboards CLI's
 `from_env`), and `vcfcf_extractor.extractor._build_ui_client` (the
-extractor CLI does not read the profile's source, so it stays Local for
-both its sessions). Every Suite API session a pak install opens (the
+extractor passes the run's source to its UI and Suite API clients). Every Suite API session a pak install opens (the
 account watch's `account_restart.default_suite_factory`, the
 `post_install` and `post_install_content` suite factories) sends the
 profile's source **name**, or the literal `"Local"` for any local
@@ -526,6 +525,43 @@ cookies afterwards answers 302 (login redirect), so the session is gone.
    through the same lookup. `from_env` today puts the source name in
    `authSourceId` with name `Local Account`. That is shape F4 in the
    table above, answered `?` on all three versions.
+
+### Client rules (review 2026-12-14)
+
+Rules every `/ui/` login client follows; `vcfcf_common.ui_login` does, and
+the distribution installers (`src/vcfcf_packaging/templates/install.py`,
+`install.ps1`) must adopt the same in their follow-up change:
+
+1. **Never follow a redirect on the login POST.** `requests` (and
+   PowerShell's `Invoke-WebRequest` unless `-MaximumRedirection 0`) keeps the
+   method and body on 307/308, so a redirect re-sends the password to the
+   `Location`, plain http and another host included. The measured server
+   always answers the POST 200 (`ok` or `?`); any 3xx is a failure, reported
+   without naming the `Location`.
+2. **Never follow a redirect on `getAuthSources`.** Ids are per instance; only
+   the target host's own HTTP 200 JSON list counts. Anything else stops the
+   login before a credential is posted.
+3. **Never echo an answer that could contain the form.** Redact the password
+   from any answer text before it reaches a message or exception attribute,
+   and report an HTML answer only as "an HTML page (N bytes)".
+4. **Match answers by content, as the page JS does**: the HTML markers
+   `<!-- SessionResolve_Page -->` and `<!-- Index_Page -->`, then the keyword
+   answers (`role`, `locked`, `forceLogin`, `concurrentSessionDetected`,
+   `SourceUnavailable`, `MultipleDomainsExist`, ...) in a non-HTML body.
+5. **The local entry by any name is local.** `Local`, `localItem`, `Local
+   Users` (8.18.7) and `Local Account` (9.x) in any case post the `localItem`
+   form with no lookup and send Suite API `authSource: "Local"`; a name that
+   resolves to id `localItem` is posted as local too.
+6. **A transport failure from the POST on is not "cannot connect":** the
+   credential may already have reached the server; say so.
+7. **Which source a CLI run uses:** `--auth-source` wins; else a `--host`
+   that differs from the profile's host uses `Local` (the profile does not
+   describe that host); else the profile's `AUTH_SOURCE`, also when only
+   `--user`/`--password` are given; else `Local`. The login line names the
+   source and where it came from. (`vcfcf_common.ui_login.choose_auth_source`;
+   used by `vcfcf_managementpacks install`/`uninstall` and `vcfcf_extractor`.)
+8. The `index.action` step after `ok` is a `GET` with no body that does not
+   follow its 302; it sends only the session cookies.
 
 ### Attempts and cleanup
 

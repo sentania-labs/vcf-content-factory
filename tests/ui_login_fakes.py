@@ -45,11 +45,12 @@ class _Cookies(dict):
 
 
 class FakeResp:
-    def __init__(self, status=200, text="", body=None, cookies=None):
+    def __init__(self, status=200, text="", body=None, cookies=None, headers=None):
         self.status_code = status
         self.text = text if body is None else json.dumps(body)
         self._body = body
         self.cookies = _Cookies(cookies or {})
+        self.headers = dict(headers or {})
 
     def json(self):
         if self._body is None:
@@ -64,14 +65,24 @@ class FakeUIHttp:
     as a build without the action would). ``local_users``: user names the
     local account accepts. ``calls``: every request as
     ``(method, host, path, params_or_form)``.
+
+    ``post_answer(form) -> FakeResp`` and ``lookup_answer(host) -> FakeResp``
+    replace the measured answers (an echoing proxy page, a redirect, a
+    malformed source list). Both requests honour ``allow_redirects`` the
+    way ``requests`` does: a 3xx with a ``Location`` is followed when it is
+    True, and a 307/308 re-sends the POST body, recorded as a second call.
     """
 
-    def __init__(self, sources, *, local_users=("admin",), refuse_all=False):
+    def __init__(self, sources, *, local_users=("admin",), refuse_all=False,
+                 post_answer=None, lookup_answer=None):
         self.sources = sources
         self.local_users = set(local_users)
         self.refuse_all = refuse_all
+        self.post_answer = post_answer
+        self.lookup_answer = lookup_answer
         self.calls = []
         self.cookies = _Cookies()
+        self.headers = {}
         self.verify = False
 
     @staticmethod
@@ -85,6 +96,12 @@ class FakeUIHttp:
         params = dict(params or {})
         self.calls.append(("GET", host, path, params))
         if path == "/ui/login.action" and params.get("mainAction") == "getAuthSources":
+            if self.lookup_answer is not None:
+                r = self.lookup_answer(host)
+                if allow_redirects and 300 <= r.status_code < 400 and "Location" in r.headers:
+                    return self.get(r.headers["Location"], params=params,
+                                    allow_redirects=allow_redirects)
+                return r
             src = self.sources.get(host)
             if src is None:
                 return FakeResp(200, "<html>login</html>")
@@ -96,10 +113,19 @@ class FakeUIHttp:
             return FakeResp(302, "", cookies={"OPS_SESSION": payload.decode()})
         return FakeResp(404, "")
 
-    def post(self, url, data=None, **kw):
+    def post(self, url, data=None, allow_redirects=True, **kw):
         host, path = self._split(url)
         form = dict(data or {})
         self.calls.append(("POST", host, path, form))
+        if self.post_answer is not None:
+            r = self.post_answer(form)
+            if (allow_redirects and r.status_code in (307, 308)
+                    and "Location" in r.headers):
+                # requests keeps the method and the body on 307/308.
+                self.calls.append(("POST", self._split(r.headers["Location"])[0],
+                                   self._split(r.headers["Location"])[1], form))
+                return FakeResp(200, "ok")
+            return r
         if path != "/ui/login.action":
             return FakeResp(404, "")
         return FakeResp(200, "ok" if self._accepts(host, form) else "?")
@@ -117,6 +143,9 @@ class FakeUIHttp:
     # helpers for assertions
     def logins(self):
         return [c for c in self.calls if c[0] == "POST" and c[2] == "/ui/login.action"]
+
+    def posts(self):
+        return [c for c in self.calls if c[0] == "POST"]
 
     def lookups(self):
         return [c for c in self.calls

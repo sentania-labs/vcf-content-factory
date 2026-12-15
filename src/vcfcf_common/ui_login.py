@@ -8,7 +8,8 @@ dashboard/view UI client and the extractor all perform (issue #318):
    (anonymous, same session) resolves the profile's source name to its id.
 2. ``POST /ui/login.action`` (form). Body ``ok`` is success.
 3. ``GET /ui/index.action`` without following the 302: its ``OPS_SESSION``
-   cookie is base64 JSON carrying ``csrfToken``.
+   cookie is base64 JSON carrying ``csrfToken``. This GET carries no form
+   body and no credential, only the session cookies.
 
 Wire format, measured on 8.18.7, 9.0.2 and 9.1.1:
 ``knowledge/context/wire-formats/auth_source_wire_formats.md`` §"Non-local UI
@@ -18,16 +19,26 @@ its name. Every refusal is the same answer (200, body ``?``), so the one
 failure this module can name precisely is a source that is not on the
 instance, and that is checked before any credential is posted.
 
+Client rules (review 2026-12-14, same note §Client rules):
+
+- Neither the lookup nor the login POST follows a redirect. A redirected
+  POST (307/308) would re-send the password to the ``Location``, plain
+  http included; a redirected lookup would resolve the id on another host.
+- No answer text that could echo the posted form reaches a message or an
+  exception attribute: the password is redacted from it, and an HTML
+  answer is reported only as "an HTML page (N bytes)".
+
 These are unsupported internal UI endpoints, not the Suite API.
 
-Nothing here logs, prints or puts a credential, cookie or token into an
-exception message: failures name the host, the user and the source only.
+Nothing here logs or prints. Exception messages name the host, the user,
+the source and the server's source names; never the password, a cookie or
+a token, and never the raw text of an answer that could echo the form.
 """
 from __future__ import annotations
 
 import base64
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 #: The UI form's id for the local-account entry (every version).
 LOCAL_SOURCE_ID = "localItem"
@@ -36,28 +47,47 @@ LOCAL_SOURCE_ID = "localItem"
 LOCAL_SOURCE_NAME = "Local Account"
 #: The Suite API's name for the local source.
 SUITE_LOCAL_SOURCE = "Local"
+#: Spellings of the local account (any case): the Suite API name, the UI
+#: id, and the local entry's display names (``Local Users`` on 8.18.7,
+#: ``Local Account`` on 9.x; review N1). None needs a lookup.
+LOCAL_SPELLINGS = ("", "local", LOCAL_SOURCE_ID.lower(), "local users", "local account")
 #: Source types the login page sends to a browser redirect flow instead of
 #: this form (the page JS dispatch); they cannot log in here.
 REDIRECT_SOURCE_TYPES = ("SSO_SAML", "VIDM", "VIDB")
 
-#: Meanings the login page's own JS gives other answer bodies (not observed
-#: by the factory; mapped from the page source).
+#: Markers in an HTML answer the login page's JS acts on (it reloads).
+_PAGE_MARKERS = {
+    "<!-- SessionResolve_Page -->": (
+        "the server answered its session-resolve page (the browser would reload "
+        "to settle an existing session); the factory does not complete that step"),
+    "<!-- Index_Page -->": (
+        "the server answered its index page (the browser would reload); the login "
+        "answer 'ok' never came"),
+}
+#: Meanings the login page's own JS gives other answers, matched by content
+#: as the page does (not observed by the factory; mapped from the page
+#: source and the wire note's answer table). Longest first so no key
+#: shadows a longer one.
 _BODY_MEANINGS = {
-    "role": "the password was accepted but the account holds no VCF Operations role",
-    "locked": "the account is locked",
-    "concurrentSessionDetected": "another session for this user is active",
-    "SourceUnavailable": "the auth source is unavailable on the server",
+    "notAllowedInteractiveLogin": "this account may not log in interactively",
+    "concurrentSessionDetected": ("another session for this user is active; the "
+                                  "factory does not force a login"),
     "MultipleDomainsExist": ("the source spans several domains; give the user as "
                              "user@domain or dns.domain\\user"),
+    "SourceUnavailable": "the auth source is unavailable on the server",
     "controllerDown": "the cluster controller is down",
+    "forceLogin": ("another session for this user is active (answer 'forceLogin'); "
+                   "the factory does not force a login"),
     "casaIsDown": "the cluster's CaSA service is down",
-    "notAllowedInteractiveLogin": "this account may not log in interactively",
+    "locked": "the account is locked",
+    "role": "the password was accepted but the account holds no VCF Operations role",
 }
 
 
 class UILoginError(RuntimeError):
     """The ``/ui/`` login failed. ``posted`` says whether credentials were
-    sent; ``body`` is the server's login answer when there was one."""
+    sent; ``body`` is a safe summary of the server's login answer (password
+    redacted, HTML reduced to its size), never its raw text."""
 
     def __init__(self, message: str, *, posted: bool, status: Optional[int] = None,
                  body: Optional[str] = None):
@@ -68,9 +98,10 @@ class UILoginError(RuntimeError):
 
 
 def is_local_source(source: Optional[str]) -> bool:
-    """True for an unset source, ``Local`` in any case, or the UI id
-    ``localItem``: the local account, which needs no lookup."""
-    return (source or "").strip().lower() in ("", "local", LOCAL_SOURCE_ID.lower())
+    """True for an unset source, ``Local`` in any case, the UI id
+    ``localItem``, or the local entry's display name (``Local Users``,
+    ``Local Account``): the local account, which needs no lookup."""
+    return (source or "").strip().lower() in LOCAL_SPELLINGS
 
 
 def suite_auth_source(source: Optional[str]) -> str:
@@ -80,20 +111,52 @@ def suite_auth_source(source: Optional[str]) -> str:
     return SUITE_LOCAL_SOURCE if is_local_source(source) else (source or "").strip()
 
 
+def choose_auth_source(*, profile_source: Optional[str], profile_var: str,
+                       profile_host: Optional[str], host_flag: Optional[str],
+                       source_flag: Optional[str]) -> Tuple[str, str]:
+    """Which auth source a CLI run logs in with, and where it came from.
+
+    Review B1 (2026-12-14): ``--auth-source`` wins. Otherwise a ``--host``
+    that differs from the profile's host does not inherit the profile's
+    source (the profile does not describe that host): Local. Otherwise
+    the profile's source (``--user``/``--password`` alone keep it), else
+    the default Local. Returns ``(source, origin)``; *origin* is the text
+    the login line shows.
+    """
+    flag = (source_flag or "").strip()
+    if flag:
+        return flag, "--auth-source"
+    hflag = (host_flag or "").strip()
+    prof = (profile_source or "").strip()
+    if hflag and hflag.lower() != (profile_host or "").strip().lower():
+        if prof and not is_local_source(prof):
+            return (SUITE_LOCAL_SOURCE,
+                    f"default: --host differs from the profile's host, so "
+                    f"{profile_var}={prof!r} is not used; pass --auth-source to "
+                    f"choose one")
+        return SUITE_LOCAL_SOURCE, "default"
+    if prof:
+        return prof, profile_var
+    return SUITE_LOCAL_SOURCE, "default"
+
+
 def get_auth_sources(session, host: str) -> List[Dict[str, Any]]:
     """``GET /ui/login.action?mainAction=getAuthSources`` (anonymous): the
     sources the login page offers, each ``{"id", "name", "type"}``.
 
-    Raises :class:`UILoginError` (nothing posted) when the answer cannot be
-    read as that list.
+    Does not follow a redirect (review W2): the ids are per instance, so
+    only this host's answer counts. Raises :class:`UILoginError` (nothing
+    posted) when the answer is not HTTP 200 with a JSON list.
     """
     r = session.get(f"https://{host}/ui/login.action",
-                    params={"mainAction": "getAuthSources"})
+                    params={"mainAction": "getAuthSources"}, allow_redirects=False)
     status = getattr(r, "status_code", None)
-    try:
-        body = r.json()
-    except ValueError:
-        body = None
+    body = None
+    if status == 200:
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
     if status != 200 or not isinstance(body, list):
         raise UILoginError(
             f"could not read the auth sources on {host} (getAuthSources answered "
@@ -165,21 +228,40 @@ def login_form(user: str, password: str, entry: Optional[Dict[str, Any]]) -> Dic
     }
 
 
+def safe_answer(text: Optional[str], password: Optional[str]) -> str:
+    """A login answer fit for a message (review W1): the password redacted
+    wherever it appears, and an HTML answer reduced to "an HTML page (N
+    bytes)" with none of its text."""
+    body = (text or "").strip()
+    if password:
+        body = body.replace(password, "<redacted>")
+    if body.startswith("<"):
+        return f"an HTML page ({len(body.encode('utf-8', 'replace'))} bytes)"
+    return body[:200]
+
+
 def _refusal_message(host: str, user: str, source: Optional[str], local: bool,
-                     body: str) -> str:
+                     raw: str, safe: str) -> str:
     where = f"UI login on {host} as {user!r}"
     src = SUITE_LOCAL_SOURCE if local else source
-    if body == "?":
+    if raw == "?":
         if local:
             return (f"{where} refused: credentials refused for source {src!r} (the "
                     f"local account). Check the profile's USER and PASSWORD.")
         return (f"{where} refused: credentials or user form refused for source "
                 f"{src!r} (the server gives one answer for both). A NETBIOS "
                 f"DOMAIN\\user name is refused; user@domain (UPN) works.")
-    for key, meaning in _BODY_MEANINGS.items():
-        if body == key:
-            return f"{where} (source {src!r}) refused: {meaning} (answer {key!r})."
-    return f"{where} (source {src!r}) failed: unexpected answer {body[:200]!r}."
+    # Matched by content, as the page JS does (review N2). Only keys are
+    # named, never the answer's text.
+    for marker, meaning in _PAGE_MARKERS.items():
+        if marker in raw:
+            return f"{where} (source {src!r}) not completed: {meaning}."
+    if not raw.startswith("<"):
+        for key, meaning in _BODY_MEANINGS.items():
+            if key in raw:
+                return f"{where} (source {src!r}) refused: {meaning} (answer {key!r})."
+    shown = safe if safe.startswith("an HTML page") else repr(safe)
+    return f"{where} (source {src!r}) failed: unexpected answer {shown}."
 
 
 def ui_login(session, host: str, user: str, password: str,
@@ -189,9 +271,13 @@ def ui_login(session, host: str, user: str, password: str,
     *auth_source* is the profile's source name (``Local``/unset for the
     local account, or a directory source name such as ``ad``). A non-local
     name is looked up on this host in this call, every call: ids differ per
-    instance and are never cached. Raises :class:`UILoginError`; transport
-    errors (``requests`` exceptions) propagate for the caller to word.
+    instance and are never cached. Raises :class:`UILoginError`. A
+    transport error before the POST (the seed or the lookup) propagates
+    for the caller to word, with nothing sent; one from the POST on is a
+    :class:`UILoginError` with ``posted=True`` (review N3).
     """
+    import requests
+
     local = is_local_source(auth_source)
     # Step 1: seed JSESSIONID (and, for a directory source, resolve its id
     # in the same session before any credential is posted).
@@ -200,20 +286,41 @@ def ui_login(session, host: str, user: str, password: str,
     if not local:
         entry = resolve_auth_source(get_auth_sources(session, host),
                                     str(auth_source), host)
+        if str(entry.get("id")) == LOCAL_SOURCE_ID:
+            # A name that resolves to the local entry (a localized display
+            # name, say) is the local account: post the legacy form (N1).
+            entry, local = None, True
 
-    # Step 2: the form.
-    r = session.post(f"https://{host}/ui/login.action",
-                     data=login_form(user, password, entry))
-    body = (r.text or "").strip()
-    if body != "ok":
+    try:
+        # Step 2: the form. Never follow a redirect: a 307/308 would re-send
+        # the password to the Location (review B2).
+        r = session.post(f"https://{host}/ui/login.action",
+                         data=login_form(user, password, entry), allow_redirects=False)
+        status = getattr(r, "status_code", None)
+        if status is not None and 300 <= status < 400:
+            raise UILoginError(
+                f"UI login on {host}: the login POST was redirected (HTTP {status}); "
+                f"the redirect was not followed, so the credential went nowhere "
+                f"else. Check the host name and any proxy or load balancer in front "
+                f"of it.", posted=True, status=status)
+        raw = (r.text or "").strip()
+        if raw != "ok":
+            safe = safe_answer(raw, password)
+            raise UILoginError(
+                _refusal_message(host, user, entry.get("name") if entry else None,
+                                 local, raw, safe),
+                posted=True, status=status, body=safe)
+
+        # Step 3: OPS_SESSION from the 302, never following it (the redirect
+        # target clears the cookie). A GET with no body: cookies only.
+        r = session.get(f"https://{host}/ui/index.action", allow_redirects=False)
+    except requests.exceptions.RequestException as exc:
         raise UILoginError(
-            _refusal_message(host, user, entry.get("name") if entry else None,
-                             local, body),
-            posted=True, status=getattr(r, "status_code", None), body=body[:200])
+            f"connection to {host} failed during the /ui/ login, after the login "
+            f"form was sent or while sending it ({type(exc).__name__}); the "
+            f"server may have received the credential. Check the host and the "
+            f"network, then retry.", posted=True) from None
 
-    # Step 3: OPS_SESSION from the 302, never following it (the redirect
-    # target clears the cookie).
-    r = session.get(f"https://{host}/ui/index.action", allow_redirects=False)
     ops_cookie = r.cookies.get("OPS_SESSION") or session.cookies.get("OPS_SESSION")
     if not ops_cookie:
         raise UILoginError(
