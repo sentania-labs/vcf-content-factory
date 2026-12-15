@@ -107,11 +107,23 @@ AVG, MAX and PERCENTILE use the **raw 5-minute samples** (`/stats` with no
 rollup). On 9.0.2 they matched to every printed digit for 25 cells; hourly
 rollups would differ by up to 3x on MAX and P95.
 
-PERCENTILE p uses the `(n+1)·p` interpolated estimator (Apache Commons Math
-default): with `r = 0.95·(n+1)`, the value is
-`s[floor(r)-1] + frac(r)·(s[floor(r)] - s[floor(r)-1])` on the sorted
-samples. Checked exactly for 6 cells. Nearest-rank or `PERCENTILE.INC` can
-differ by one sample step (up to 3.5% on spiky disk throughput).
+PERCENTILE is an interpolated percentile of the sorted samples, but which
+interpolation is **not settled**. On 9.0.2 with about 7,700 samples the
+`(n+1)·p` estimator (`r = 0.95·(n+1)`, value
+`s[floor(r)-1] + frac(r)·(s[floor(r)] - s[floor(r)-1])`) reproduced 6 cells
+exactly. A second pass the same day found that on 9.1.1 with only 205
+samples the `(n-1)·p + 1` estimator (`PERCENTILE.INC`) reproduced the cells
+exactly and `(n+1)·p` was off by up to 40% on spiky disk throughput, while
+on 9.0.2 at about 1,080 samples `(n+1)·p` still fitted better (5 of 34
+cells off by more than 0.1%, against 17 with INC). Treat a recomputed P95
+as agreeing when either estimator matches; at thousands of samples they
+differ by a sample step at most. Nearest-rank differs by up to 3.5% on
+spiky series.
+
+A CURRENT column renders `-` when the key's last sample is stale: host and
+cluster `cpu|totalCapacity_average` / `mem|totalCapacity_average` whose
+last sample was about 50 minutes old rendered `-`, and a CURRENT cell can
+lag the stats API by one sample when a sample lands during the run.
 
 The window is relative, `now - 30 days` at generation time. Coverage is not
 reported: the CSV does not say when statistics cover only part of the
