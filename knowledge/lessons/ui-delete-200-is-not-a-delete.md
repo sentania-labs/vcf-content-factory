@@ -37,7 +37,7 @@ parsed, not that it took effect. After any delete through the UI session:
 - delete by id: a name can match several copies;
 - compare the listed owner with the session user (`/api/auth/currentuser`)
   before the call, and name the difference as the cause when an id
-  survives (9.1.1; 8.18.7 and 9.0.2 not measured);
+  survives (measured on 8.18.7, 9.0.2 and 9.1.1);
 - know the re-list's blind spot: when two owners hold one id, each account
   lists only the other's copy, so deleting your own copy looks like
   nothing happened. That errs safe (never "deleted" for a survivor); a
