@@ -1,0 +1,251 @@
+id: 41f62da9-395d-41d4-88dd-116774a745e6
+name: "[VCF CF] OCVS Sizing - Datastore 30 Day"
+description: >
+  OCVS host-reduction sizing extract, one row per datastore. Statistics cover the last 30
+  days at whatever resolution Operations retains; Avg, P95 and Max columns are computed
+  over that window, Current columns are the latest value. An empty cell means the value
+  was not collected. Intended for CSV export. A datastore has no cluster column: the
+  cluster is the object the report is run on, and a shared datastore correctly appears
+  under every cluster that mounts it. A vSAN datastore has no datastore performance
+  statistics (its performance is on the vSAN cluster row), so its IOPS, throughput and
+  latency cells are empty.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: Datastore
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: summary|type
+    display_name: "Datastore Type"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|parentDatacenter
+    display_name: "Datacenter"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: capacity|total_capacity
+    display_name: "Capacity Total Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: capacity|total_capacity
+    display_name: "Capacity Total Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: capacity|total_capacity
+    display_name: "Capacity Total Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: capacity|used_space
+    display_name: "Capacity Used Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: capacity|used_space
+    display_name: "Capacity Used Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: capacity|used_space
+    display_name: "Capacity Used Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: capacity|available_space
+    display_name: "Capacity Available Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: capacity|available_space
+    display_name: "Capacity Available Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: capacity|available_space
+    display_name: "Capacity Available Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: capacity|provisioned
+    display_name: "Capacity Provisioned Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: capacity|provisioned
+    display_name: "Capacity Provisioned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: capacity|provisioned
+    display_name: "Capacity Provisioned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: capacity|consumer_provisioned
+    display_name: "Consumer Provisioned Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: capacity|consumer_provisioned
+    display_name: "Consumer Provisioned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: capacity|consumer_provisioned
+    display_name: "Consumer Provisioned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|numberReadAveraged_average
+    display_name: "Read IOPS Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS P95"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|numberWriteAveraged_average
+    display_name: "Write IOPS Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|read_average
+    display_name: "Read Throughput Avg (KBps)"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|read_average
+    display_name: "Read Throughput P95 (KBps)"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|read_average
+    display_name: "Read Throughput Max (KBps)"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|write_average
+    display_name: "Write Throughput Avg (KBps)"
+    unit: ""
+    transformation: AVG
+
+  - attribute: datastore|write_average
+    display_name: "Write Throughput P95 (KBps)"
+    unit: ""
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|write_average
+    display_name: "Write Throughput Max (KBps)"
+    unit: ""
+    transformation: MAX
+
+  - attribute: datastore|totalReadLatency_average
+    display_name: "Read Latency Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: datastore|totalReadLatency_average
+    display_name: "Read Latency P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|totalReadLatency_average
+    display_name: "Read Latency Max (ms)"
+    unit: "msec"
+    transformation: MAX
+
+  - attribute: datastore|totalWriteLatency_average
+    display_name: "Write Latency Avg (ms)"
+    unit: "msec"
+    transformation: AVG
+
+  - attribute: datastore|totalWriteLatency_average
+    display_name: "Write Latency P95 (ms)"
+    unit: "msec"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: datastore|totalWriteLatency_average
+    display_name: "Write Latency Max (ms)"
+    unit: "msec"
+    transformation: MAX
+
+  - attribute: summary|diskCapacity
+    display_name: "Disk Capacity"
+    unit: ""
+    is_property: true
+
+  - attribute: summary|accessible
+    display_name: "Accessible"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: datastore|hostcount
+    display_name: "Host Count"
+    unit: ""
+    is_property: true
+
+  - attribute: summary|total_number_hosts
+    display_name: "Hosts"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|total_number_vms
+    display_name: "VMs"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|total_number_clusters
+    display_name: "Clusters"
+    unit: ""
+    transformation: CURRENT

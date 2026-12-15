@@ -1,0 +1,51 @@
+id: 82425bdc-b20e-4738-97a8-9ea1bac1314d
+name: '[VCF CF] OCVS Sizing Report'
+description: 'Run this report on the compute cluster you are sizing (or on a datacenter,
+  the vCenter adapter instance or vSphere World to cover several clusters in one run)
+  and choose CSV as the output format. It holds five tables: cluster, host, VM, datastore
+  and vSAN cluster CPU, memory and storage usage, contention, IOPS, throughput and
+  latency, plus capacity and inventory facts, for OCVS sizing. The statistics cover
+  the last 30 days over whatever sample resolution VCF Operations still retains. An
+  empty cell means the value was not collected. Host, VM and vSAN rows carry their
+  cluster name; datastores have no cluster property.
+
+  '
+sections:
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - Cluster 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - Host 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - VM 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - Datastore 30 Day'
+- colorize: false
+  orientation: Landscape
+  type: View
+  view: '[VCF CF] OCVS Sizing - vSAN Cluster 30 Day'
+settings:
+  output_formats:
+  - csv
+  - pdf
+  show_page_footer: true
+subject_types:
+- adapter_kind: VMWARE
+  resource_kind: ClusterComputeResource
+  type: self
+- adapter_kind: VMWARE
+  resource_kind: Datacenter
+  type: self
+- adapter_kind: VMWARE
+  resource_kind: VMwareAdapter Instance
+  type: self
+- adapter_kind: VMWARE
+  resource_kind: vSphere World
+  type: self

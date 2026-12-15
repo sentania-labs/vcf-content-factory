@@ -1,0 +1,387 @@
+id: 99a7b2e6-a1f2-4e2a-9520-4aa34d1a58dc
+name: "[VCF CF] OCVS Sizing - Cluster 30 Day"
+description: >
+  OCVS host-reduction sizing extract, one row per cluster. Statistics cover the last 30
+  days at whatever resolution Operations retains; Avg, P95 and Max columns are computed
+  over that window, Current columns are the latest value. An empty cell means the value
+  was not collected. Intended for CSV export.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: ClusterComputeResource
+
+summary: false
+
+time_window:
+  unit: DAYS
+  count: 30
+
+columns:
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand Avg (GHz)"
+    unit: "ghz"
+    transformation: AVG
+
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand P95 (GHz)"
+    unit: "ghz"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|demandmhz
+    display_name: "CPU Demand Max (GHz)"
+    unit: "ghz"
+    transformation: MAX
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage Avg (GHz)"
+    unit: "ghz"
+    transformation: AVG
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage P95 (GHz)"
+    unit: "ghz"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|usagemhz_average
+    display_name: "CPU Usage Max (GHz)"
+    unit: "ghz"
+    transformation: MAX
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention Avg (%)"
+    unit: "percent"
+    transformation: AVG
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention P95 (%)"
+    unit: "percent"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: cpu|capacity_contentionPct
+    display_name: "CPU Contention Max (%)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|host_demand
+    display_name: "Memory Demand Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|consumed_average
+    display_name: "Memory Consumed Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|active_average
+    display_name: "Memory Active Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|active_average
+    display_name: "Memory Active P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|active_average
+    display_name: "Memory Active Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|host_contentionPct
+    display_name: "Memory Contention Avg (%)"
+    unit: "percent"
+    transformation: AVG
+
+  - attribute: mem|host_contentionPct
+    display_name: "Memory Contention P95 (%)"
+    unit: "percent"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|host_contentionPct
+    display_name: "Memory Contention Max (%)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|vmmemctl_average
+    display_name: "Memory Ballooned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|swapout_average
+    display_name: "Memory Swapped Out Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: mem|reservedCapacity_average
+    display_name: "Memory Reserved Capacity Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: mem|reservedCapacity_average
+    display_name: "Memory Reserved Capacity P95 (GB)"
+    unit: "gb"
+    transformation: PERCENTILE
+    percentile: 95
+
+  - attribute: mem|reservedCapacity_average
+    display_name: "Memory Reserved Capacity Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: summary|total_number_hosts
+    display_name: "Hosts Total Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|total_number_hosts
+    display_name: "Hosts Total Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: summary|total_number_hosts
+    display_name: "Hosts Total Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: summary|number_running_hosts
+    display_name: "Hosts Running Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|number_running_hosts
+    display_name: "Hosts Running Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: summary|number_running_hosts
+    display_name: "Hosts Running Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: summary|total_number_vms
+    display_name: "VMs Total Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|total_number_vms
+    display_name: "VMs Total Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: summary|total_number_vms
+    display_name: "VMs Total Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: summary|number_running_vms
+    display_name: "VMs Running Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: summary|number_running_vms
+    display_name: "VMs Running Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: summary|number_running_vms
+    display_name: "VMs Running Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: cpu|vcpus_allocated_on_all_powered_on_vms
+    display_name: "vCPUs Allocated to Powered-On VMs Current"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: cpu|vcpus_allocated_on_all_powered_on_vms
+    display_name: "vCPUs Allocated to Powered-On VMs Avg"
+    unit: ""
+    transformation: AVG
+
+  - attribute: cpu|vcpus_allocated_on_all_powered_on_vms
+    display_name: "vCPUs Allocated to Powered-On VMs Max"
+    unit: ""
+    transformation: MAX
+
+  - attribute: diskspace|total_capacity
+    display_name: "Disk Capacity Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|total_capacity
+    display_name: "Disk Capacity Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|total_capacity
+    display_name: "Disk Capacity Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|total_usage
+    display_name: "Disk Used Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|total_usage
+    display_name: "Disk Used Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|total_usage
+    display_name: "Disk Used Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|total_provisioned
+    display_name: "Disk Provisioned Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|total_provisioned
+    display_name: "Disk Provisioned Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|total_provisioned
+    display_name: "Disk Provisioned Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Current (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Avg (GB)"
+    unit: "gb"
+    transformation: AVG
+
+  - attribute: diskspace|snapshot
+    display_name: "Snapshot Space Max (GB)"
+    unit: "gb"
+    transformation: MAX
+
+  - attribute: configuration|dasConfig|failoverLevel
+    display_name: "HA Failover Level"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: cpu|capacity_provisioned
+    display_name: "CPU Capacity Provisioned (GHz)"
+    unit: "ghz"
+    transformation: CURRENT
+
+  - attribute: cpu|haTotalCapacity_average
+    display_name: "CPU HA Total Capacity (GHz)"
+    unit: "ghz"
+    transformation: CURRENT
+
+  - attribute: cpu|corecount_provisioned
+    display_name: "CPU Cores Provisioned (cores)"
+    unit: ""
+    transformation: CURRENT
+
+  - attribute: mem|totalCapacity_average
+    display_name: "Memory Total Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: mem|host_usable
+    display_name: "Memory Usable (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: mem|haTotalCapacity_average
+    display_name: "Memory HA Total Capacity (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: configuration|dasConfig|enabled
+    display_name: "HA Enabled"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|dasConfig|admissionControlEnabled
+    display_name: "HA Admission Control Enabled"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|dasConfig|admissionControlPolicyId
+    display_name: "HA Admission Control Policy Id"
+    unit: ""
+    is_property: true
+
+  - attribute: configuration|dasConfig|cpuFailoverPercent
+    display_name: "HA CPU Failover (%)"
+    unit: "percent"
+    is_property: true
+
+  - attribute: configuration|dasConfig|memFailoverPercent
+    display_name: "HA Memory Failover (%)"
+    unit: "percent"
+    is_property: true
+
+  - attribute: configuration|drsConfig|enabled
+    display_name: "DRS Enabled"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|drsConfig|defaultVmBehavior
+    display_name: "DRS Default VM Behavior"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
