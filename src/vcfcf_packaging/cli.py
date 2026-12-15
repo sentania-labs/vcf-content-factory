@@ -93,20 +93,10 @@ def cmd_build(args) -> int:
 
 
 def _is_release_manifest(manifest: Path) -> bool:
-    """Return True if the manifest path lives under bundles/releases/.
-
-    Detects both relative paths like ``bundles/releases/foo.yaml`` and
-    absolute paths whose parent directory is named ``releases`` (the check
-    is by immediate parent directory name only, so it does not care how
-    deep ``releases/`` sits under the repo root).
-    """
-    # Resolve to absolute so ``bundles/releases/foo.yaml`` and
-    # ``./bundles/releases/foo.yaml`` both work.
-    try:
-        resolved = manifest.resolve()
-    except Exception:
-        resolved = manifest
-    return resolved.parent.name == "releases"
+    """Return True if the manifest path lives under bundles/releases/
+    (``vcfcf_packaging.releases.is_release_manifest``, the one rule)."""
+    from .releases import is_release_manifest
+    return is_release_manifest(manifest)
 
 
 def _build_release_to_dist(
@@ -745,7 +735,6 @@ def cmd_sync(args) -> int:
     # Import here to avoid pulling in requests at module import time
     from .syncer import sync_bundle, sync_all_bundles, uninstall_bundle
     from .handler import discover_handlers
-    from .loader import load_all_bundles as _load_all
 
     # Propagate --profile into VCFOPS_PROFILE so that VCFOpsClient.from_env()
     # inside the syncer picks up the right profile.  Only override if the user
@@ -777,11 +766,15 @@ def cmd_sync(args) -> int:
 
     if uninstall:
         # Load all bundles for cross-bundle sharing awareness
+        # The manifests checked for shared content, found from the
+        # manifest's own repo root (not the working directory), each loaded
+        # on its own so a bad one is named.
         all_bundles = None
         if not force:
+            from .syncer import SharingScanError, load_sharing_manifests
             try:
-                all_bundles = _load_all(DEFAULT_BUNDLES_DIR)
-            except Exception as exc:  # noqa: BLE001
+                all_bundles = load_sharing_manifests(manifest_path)
+            except SharingScanError as exc:
                 # Unchecked sharing would delete what another bundle uses;
                 # never fall back to deleting without the check.
                 print(f"FATAL: cannot check which content other bundles share, "
@@ -1725,14 +1718,27 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument(
         "--uninstall",
         action="store_true",
-        help="uninstall (delete) the bundle's content from the instance; an item "
-             "another sync-enabled bundle lists is kept and named, and the run "
-             "exits 3 (2 on any failure)",
+        help="uninstall (delete) the bundle's content from the instance. Kept, "
+             "named and counted: an item another sync-enabled bundle or "
+             "third_party project lists; a super metric, view or dashboard whose "
+             "instance id is not the YAML's; a name-only item (symptom, alert, "
+             "custom group, recommendation) that cannot be proved the bundle's; "
+             "one the instance refuses as in use; reports (no delete API). Exit 0 "
+             "every listed item is now absent, 3 something listed is still there, "
+             "2 a failure, 1 nothing deleted. A release manifest protects nothing: "
+             "content installed from a release zip that ships this bundle or its "
+             "files is removed too (a NOTE names each such release). Views and "
+             "custom groups are not checked for use by content outside bundles: "
+             "a dashboard of your own that uses a bundle view loses it",
     )
     ps.add_argument(
         "--force",
         action="store_true",
-        help="with --uninstall: skip cross-bundle sharing checks and delete unconditionally",
+        help="with --uninstall: skip the cross-bundle sharing check, and delete by "
+             "name an item whose ownership cannot be proved (an id-less YAML, a "
+             "third-party bundle's symptom, alert, custom group or recommendation). "
+             "Never deletes a super metric, view or dashboard whose instance id is "
+             "not the YAML's, nor a factory bundle's unprefixed name-only item",
     )
     ps.add_argument(
         "--profile",

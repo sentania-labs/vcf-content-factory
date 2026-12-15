@@ -46,11 +46,24 @@ from typing import List, Optional
 # Result types
 # ---------------------------------------------------------------------------
 
+#: What a delete left on the instance, for bundle uninstall's exit code and
+#: summary (``vcfcf_packaging.syncer``). A delete handler sets it where the
+#: status alone does not say: ``removed``, ``absent`` (already gone),
+#: ``shared`` (another bundle lists it), ``not_owned`` (not this bundle's
+#: copy, or ownership cannot be proved), ``in_use`` (the instance refused:
+#: still referenced), ``unsupported`` (the type cannot be deleted here),
+#: ``info`` (context, not an item the run was asked to remove). Empty: the
+#: caller infers it from status and message.
+DELETE_OUTCOMES = ("removed", "absent", "shared", "not_owned", "in_use",
+                   "unsupported", "info")
+
+
 @dataclass
 class ItemResult:
     name: str
     status: str          # "ok", "warn", "skipped", "failed"
     message: str = ""
+    outcome: str = ""    # delete only: one of DELETE_OUTCOMES, or "" (inferred)
 
 
 @dataclass

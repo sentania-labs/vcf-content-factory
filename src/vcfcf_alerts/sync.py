@@ -97,8 +97,9 @@ def _plan(alerts, recommendations, install_all: bool, source: Optional[str] = No
 
 def _drop_refused_only(to_install, maps: Dict[str, Dict[str, int]], sendable: Set[str]):
     """``(to_install, skipped)``: ``to_install`` without each recommendation
-    that only refused alerts reference (an alert in ``maps`` not in
-    ``sendable``), and those as ``(recommendation, [alert name, ...])``.
+    that only refused alerts reference (an alert in ``maps``, alert name to
+    the keys it references, not in ``sendable``), and those as
+    ``(recommendation, [alert name, ...])``.
 
     A recommendation no alert references stays: bundle sync installs every
     one its manifest lists, and only a refusal decides one is not needed.
@@ -226,7 +227,16 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
             wires[a.name] = a.to_wire(sym_map, rec_by_name)
         except AlertValidationError as exc:
             events.append(SyncEvent("failed", "alert", a.name, f"not synced: {exc}"))
-    to_install, skipped = _drop_refused_only(to_install, maps, set(wires))
+    # Every alert's references, the refused ones' too: an alert refused in
+    # _plan (a reference the set does not define, legacy inline text) has no
+    # map, but the references that do resolve still name recommendations
+    # only it may use.
+    refs: Dict[str, Dict[str, int]] = {}
+    for a in alerts:
+        refs[a.name] = maps.get(a.name) or {
+            rec_by_name[ref.name].id: ref.priority
+            for ref in (getattr(a, "recommendations", None) or []) if ref.name in rec_by_name}
+    to_install, skipped = _drop_refused_only(to_install, refs, set(wires))
     for r, users in skipped:
         events.append(SyncEvent(
             "warn", "recommendation", r.name,

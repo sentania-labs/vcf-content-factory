@@ -305,10 +305,15 @@ def cmd_delete(args) -> int:
         # The alert is gone (or never synced) but its YAML names factory
         # recommendations: remove them, as bundle uninstall does when the
         # alert is already gone. Unforced: one another alert uses is kept.
+        events = [delete_recommendation(client, k, check_absent=True) for k in keys]
+        if all(e.action == "absent" for e in events):
+            # Nothing on the instance, nothing done: still "not found".
+            print(f"not found: {args.name} (its recommendations are already absent)",
+                  file=sys.stderr)
+            return 1
         print(f"alert not on the instance: {args.name}; removing the "
               f"recommendations its YAML names")
-        return _print_events([delete_recommendation(client, k, check_absent=True)
-                              for k in keys])
+        return _print_events(events)
     # The alert first, then each factory recommendation it had attached,
     # never forced (issue #346).
     return _print_events(delete_alert_and_recommendations(client, ad, owned))

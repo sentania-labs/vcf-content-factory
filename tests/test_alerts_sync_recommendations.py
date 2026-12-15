@@ -761,7 +761,10 @@ def test_w4_syncer_uninstall_passes_bundle_recommendations(repo, monkeypatch, ca
             got["recs"] = [r.id for r in recommendations]
             return DeleteResult(content_type="alerts")
 
-    rc = uninstall_bundle(manifest.relative_to(repo), handlers=[_H()], session=object())
+    from vcfcf_packaging.syncer import load_sharing_manifests
+    rel = manifest.relative_to(repo)
+    rc = uninstall_bundle(rel, handlers=[_H()], session=object(),
+                          all_bundles=load_sharing_manifests(rel))
     assert rc == 0 and got["recs"] == [K1]
 
 
@@ -1045,3 +1048,37 @@ def test_delete_unknown_alert_still_not_found(repo, monkeypatch, capsys):
     rc = alerts_cli.main(["delete", "[VCF CF] No Such Alert"])
     assert rc == 1 and "not found" in capsys.readouterr().err
     assert K1 in fake.recs
+
+
+def test_alert_refused_in_plan_does_not_import_its_resolvable_recommendation(repo, monkeypatch):
+    """W2 (framework review): an alert refused before the symptom check (a
+    reference the manifest does not define) still names, through its other
+    references, recommendations only it uses; they are not imported."""
+    a = _write_alert(repo, _alert_doc(), "a.yaml")
+    b = _write_alert(repo, _alert_doc(name="[VCF CF] Probe Alert Two", recs=[
+        {"name": R2, "priority": 1}, {"name": "[VCF CF] Not In Manifest", "priority": 2}]),
+        "b.yaml")
+    recs = [r for r in load_recommendations(repo / "content" / "recommendations")]
+    fake = FakeOps()
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    result = AlertsHandler().sync_loaded([load_file(a), load_file(b)], [str(a), str(b)],
+                                         object(), recommendations=recs)
+    items = {i.name: (i.status, i.message) for i in result.items}
+    assert _imported_keys(fake) == {K1}            # R1: listed, no alert uses it
+    assert K2 not in fake.recs
+    st, msg = items[f"recommendation {R2} ({K2})"]
+    assert st == "warn" and "[VCF CF] Probe Alert Two" in msg
+    assert items["[VCF CF] Probe Alert Two"][0] == "failed"
+
+
+def test_delete_absent_alert_with_absent_recommendations_is_not_found(repo, monkeypatch, capsys):
+    """N1: nothing on the instance and nothing done is still "not found"."""
+    _write_alert(repo, _alert_missing_symptom(recs=TWO_RECS), "b.yaml")
+    fake = FakeOps(recs={})
+    monkeypatch.setattr(VCFOpsAlertsClient, "from_env",
+                        classmethod(lambda cls, **kw: _client(fake)))
+    rc = alerts_cli.main(["delete", "[VCF CF] Probe Alert Two"])
+    err = capsys.readouterr().err
+    assert rc == 1 and "not found: [VCF CF] Probe Alert Two" in err and "already absent" in err
+    assert not [c for c in fake.calls if c[0] == "DELETE"]

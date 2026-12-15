@@ -390,7 +390,12 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   alert's YAML. When that alert is not on the instance, it instead removes
   the factory keys the alert's YAML (`content/alerts`) names, the same way
   (unforced, absent reported, kept when referenced): the way to remove a
-  recommendation an earlier sync left attached to nothing.
+  recommendation an earlier sync left attached to nothing. Exit codes for
+  that case: 0 when something was deleted or kept as referenced, 1 ("not
+  found: <name> (its recommendations are already absent)") when every key
+  was already gone and nothing happened, or when no alert YAML has that
+  name or it names no factory recommendation; a failed delete is 1 as for
+  any failed event.
 - **Alerts that cannot be sent orphan nothing** (fix after the first live
   run, 2026-12-14: six Synology alerts were refused for symptoms not on the
   instance, and their six recommendations were imported anyway). After the
@@ -401,14 +406,45 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   recommendation no alert references. Sync never deletes: an orphan from an
   earlier run is removed with `vcfcf_alerts delete "<alert name>"` or bundle
   uninstall.
-- **Bundle uninstall's sharing guard** (`vcfcf_packaging sync --uninstall`,
-  same fix): a file, or a recommendation key, another sync-enabled bundle
-  manifest also lists is kept and the run names that bundle; the rest is
-  deleted. A bundle's own manifest (compared by resolved path; it was once
-  compared by object identity, so every file "shared" with itself and
-  uninstall deleted nothing) and release manifests (sync installs nothing
-  from one) never count. Exit 0 all removed or absent, 2 any failure, 3 when
-  something was kept as shared (`NOTHING REMOVED` when nothing was).
+- **Bundle uninstall** (`vcfcf_packaging sync --uninstall`, same fix and its
+  framework review, `reviews/framework/packaging-uninstall-guard-2026-12-14.md`).
+  Before anything is deleted, and listed before the deletes start:
+  - *Sharing.* A file, or a recommendation key, that another sync-enabled
+    manifest lists is kept and that manifest named. The manifests are every
+    `bundles/**/*.yaml` and `third_party/*/PROJECT.yaml` of the uninstalled
+    manifest's repo root (not the working directory), each loaded on its
+    own; one that does not load stops the run (exit 1, the file named).
+    Without `--force` the scan must exist, be non-empty, and include the
+    uninstalled manifest itself, else exit 1, nothing deleted. A bundle's own
+    manifest never counts (compared by resolved path; once by object
+    identity, so every file "shared" with itself and uninstall deleted
+    nothing). Release manifests (by path: a file in a `releases/`
+    directory, `releases.is_release_manifest`, the one rule) never count:
+    sync installs nothing from one. A NOTE names each release whose
+    artifact is the bundle or one of its files, since content installed
+    from that release's zip is the same content and is removed too.
+  - *Ownership.* Super metrics, views and dashboards are deleted only as the
+    instance object whose id is the YAML id (RULE-007); a same-named object
+    with another id is kept, both ids named, even with `--force`. A view or
+    dashboard name several objects carry is refused (none deleted, each id
+    listed). Symptoms, alerts, custom groups and recommendations have no id
+    the YAML fixes, so they go by name: a factory bundle deletes only
+    factory-prefixed names (no override); a third-party bundle keeps a
+    symptom or alert whose name is in the stock baseline
+    (`stock_ids_baseline.json`: symptom and alert names), and every custom
+    group and recommendation (the baseline has neither), unless `--force`.
+    An unloadable baseline keeps them too.
+  - *Not checked.* Use outside bundles: a view or custom group used by a
+    dashboard, report or policy of your own is deleted and that content
+    breaks ("The view does not exist."). Only a super metric is protected,
+    by the server's 409.
+  - *Exit.* 0: every listed item is now absent (removed, or already
+    absent). 3: nothing failed, but a listed item is still there: kept as
+    shared, kept as not this bundle's, refused as in use (a super metric's
+    409, a recommendation another alert references), or not deletable by
+    uninstall (reports: no delete API), each named with its reason and
+    counted in the summary, `NOTHING REMOVED` leading the last line when
+    nothing was removed. 2: a failure. 1: fatal, nothing deleted.
 - **Every state.** The alert-definition schema allows one state per
   severity, each with its own `recommendationPriorityMap`. The collision
   guard, the `detached` report and delete read the keys of all states; the
