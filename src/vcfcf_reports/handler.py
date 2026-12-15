@@ -171,6 +171,7 @@ class ReportsHandler(ContentHandler):
                 ItemResult(
                     name=name,
                     status="skipped",
+                    outcome="unsupported",
                     message=(
                         "Report definitions cannot be deleted via the API. "
                         "Remove via Ops UI: Administration > Content > Reports."

@@ -63,7 +63,7 @@ These files cost almost nothing to scan and prevent re-deriving known knowledge.
 | `alert_fidelity_wire_format.md` | Alert, symptom and recommendation fidelity (2026-11-12): explicit alert `id`, recommendation `id` (key), `disable_in_base_policy`, alert wait/cancel cycles on the XML path, symptom `symptom_def_type` and `omit:`; REST `to_wire` (sync) and bundle, discrete and release builds refuse XML-only fields; ids keep their case and must be unique case-insensitively; symptom-set thresholds render (ANY/ALL) or are refused; symptom `omit:` version floors; 4/4 alerts and 2/2 symptoms round trip |
 | `recommendation_sync_wire_format.md` | Recommendations outside a pak (issue #346, 2026-12-14, 8.18.7 and 9.0.2; 9.1.1 unreachable): REST `POST /api/recommendations` refuses an id and mints `Recommendation-ud-<uuid>` (no dedupe, no name); content-zip `recommendationdefs.xml` keeps the factory key and updates in place, bare key fails the file with `failed: 0`; attach via `states[].recommendationPriorityMap` on alert POST/PUT (omitting it detaches); zip alerts duplicate REST alerts by name; delete semantics (`force` leaves dangling refs); descriptions are sanitized HTML; recommended hybrid for sync |
 | `pak_wire_format.md` | .pak wire format |
-| `auth_source_wire_formats.md` | Auth source wire formats |
+| `auth_source_wire_formats.md` | Auth source wire formats; non-local (AD) `/ui/login.action` form, failure signatures and discovery, measured on 8.18.7, 9.0.2 and 9.1.1 |
 | `ui_import_formats.md` | UI import format investigation |
 | `alertdef_symptomset_import.md` | Alert content-import multi-tier SymptomSet encoding |
 | `symptomdef_severity_import.md` | SymptomDefinition severity: content-import XML vs REST JSON divergence |
