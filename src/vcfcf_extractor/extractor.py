@@ -73,25 +73,24 @@ def _build_sm_client(host: str, user: str, password: str, verify_ssl: bool):
     )
 
 
-def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool):
+def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool,
+                     auth_source: str = "Local"):
     """Build an authenticated /ui/ Struts session for dashboard calls.
 
-    Uses the three-step /ui/ login pattern documented in
-    knowledge/context/api-surface/pak_ui_upload_investigation.md and implemented in
-    vcfcf_managementpacks/installer.py _UISession.login():
+    The shared three-step /ui/ login (``vcfcf_common.ui_login``, the one the
+    pak installer and the dashboard UI client use):
 
       Step 1: GET /ui/login.action?vcf=1      -- seed JSESSIONID
       Step 2: POST /ui/login.action (form)    -- authenticate
       Step 3: GET /ui/index.action (no redir) -- receive OPS_SESSION cookie;
                                                  decode to get csrfToken
 
-    IMPORTANT: Do NOT follow the 302 redirect from index.action.
-    Following it invalidates OPS_SESSION.
+    ``auth_source`` defaults to the local account, as before; the extractor's
+    CLI does not read the profile's source (its Suite API client is Local
+    too, so the two agree).
 
     Returns (session, host, csrf_token).
     """
-    import base64
-    import json as _json
     import requests
     import urllib3
 
@@ -99,62 +98,17 @@ def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool):
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     from vcfcf_common.client import new_session
+    from vcfcf_common.ui_login import ui_login
 
     # new_session: an explicit verify_ssl=False must beat REQUESTS_CA_BUNDLE (#174).
     s = new_session(verify_ssl)
-
-    # Step 1: seed JSESSIONID
     try:
-        s.get(f"https://{host}/ui/login.action", params={"vcf": "1"})
+        csrf_token = ui_login(s, host, user, password, auth_source)
     except requests.exceptions.ConnectionError as e:
         raise RuntimeError(
             f"Cannot connect to https://{host}: {e}. "
             "Check VCFOPS_HOST and network connectivity."
         ) from e
-
-    # Step 2: authenticate with form fields (not JSON)
-    r = s.post(
-        f"https://{host}/ui/login.action",
-        data={
-            "mainAction": "login",
-            "userName": user,
-            "password": password,
-            "authSourceId": "localItem",
-            "authSourceName": "Local Account",
-            "authSourceType": "",
-            "forceLogin": "false",
-            "timezone": "0",
-            "languageCode": "us",
-        },
-    )
-    if r.text.strip() != "ok":
-        raise RuntimeError(
-            f"UI login failed for user '{user}': {r.text!r}. "
-            "Check VCFOPS_USER and VCFOPS_PASSWORD."
-        )
-
-    # Step 3: receive OPS_SESSION cookie (do NOT follow redirect)
-    r = s.get(
-        f"https://{host}/ui/index.action",
-        allow_redirects=False,
-    )
-    ops_cookie = r.cookies.get("OPS_SESSION") or s.cookies.get("OPS_SESSION")
-    if not ops_cookie:
-        raise RuntimeError(
-            "OPS_SESSION cookie not received from /ui/index.action. "
-            "Check credentials and that the account has UI access."
-        )
-    try:
-        ops_data = _json.loads(base64.b64decode(ops_cookie))
-    except Exception as e:
-        raise RuntimeError(f"Failed to decode OPS_SESSION cookie: {e}") from e
-
-    csrf_token = ops_data.get("csrfToken")
-    if not csrf_token:
-        raise RuntimeError(
-            f"csrfToken not found in OPS_SESSION payload. "
-            f"Keys present: {list(ops_data.keys())}"
-        )
 
     return s, host, csrf_token
 

@@ -321,8 +321,12 @@ def report_pak_content(
     suite_factory: Optional[Callable[..., object]] = None,
     sleep: Callable[[float], None] = time.sleep,
     wait_s: int = CONTENT_WAIT_S,
+    auth_source: str = "Local",
 ) -> int:
-    """Run the post-install content count for one pak and print it."""
+    """Run the post-install content count for one pak and print it.
+
+    ``auth_source`` is the profile's source name; the default factories log
+    in with it, as the installer's /ui/ login did (issue #318)."""
     try:
         inv = _pak_content.read_pak_content_inventory(pak_path)
     except (OSError, zipfile.BadZipFile) as exc:
@@ -336,14 +340,16 @@ def report_pak_content(
 
         def ui_factory(h, u, pw, v):
             return VCFOpsUIClient(host=h, username=u, password=pw,
-                                  auth_source="localItem", verify_ssl=v)
+                                  auth_source=auth_source, verify_ssl=v)
     if suite_factory is None:
         from vcfcf_common.client import VCFOpsClient
+        from vcfcf_common.ui_login import suite_auth_source
 
         def suite_factory(h, u, pw, v):
-            # Local: the credentials the installer's local-only /ui/ login proved.
+            # The installer's source by name ("Local" for any local spelling).
             return VCFOpsClient(host=h, username=u, password=pw,
-                                auth_source="Local", verify_ssl=v)
+                                auth_source=suite_auth_source(auth_source),
+                                verify_ssl=v)
 
     def _err(msg: str) -> None:
         print(msg, file=sys.stderr)

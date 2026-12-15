@@ -226,16 +226,26 @@ mainAction=login
 &languageCode=us
 ```
 
-**The pak installer is local-only (issue #318, 2026-11-11).**
-`src/vcfcf_managementpacks/installer.py` sends the `Local Account`
-triplet (`authSourceId=localItem`) for both `install` and `uninstall`,
-and every Suite API session the install opens afterwards (the account
-watch, `account_restart.default_suite_factory`, and the post-install
-dashboard check in `post_install.py`) sends `authSource: "Local"`.
-The non-local payload is now measured: see **Non-local UI login
-(measured 2026-12-14)** below. The login and the watch still have to
-move to the profile's source **together**; moving one without the
-other reintroduces the failure.
+**Implemented (issue #318, 2026-12-14).** Every factory `/ui/` login now
+goes through one function, `vcfcf_common.ui_login.ui_login`, which follows
+the spec at the end of **Non-local UI login (measured 2026-12-14)** below:
+a Local profile (unset, `local` in any case, or `localItem`) posts the
+`localItem` triplet exactly as before with no lookup; any other source is
+resolved by name through `getAuthSources` on that host, in that session,
+before any credential is posted. Callers: `installer._UISession` (pak
+`install` and `uninstall`), `vcfcf_dashboards.ui_client.VCFOpsUIClient`
+(and so `post_install`, `post_install_content` and the dashboards CLI's
+`from_env`), and `vcfcf_extractor.extractor._build_ui_client` (the
+extractor CLI does not read the profile's source, so it stays Local for
+both its sessions). Every Suite API session a pak install opens (the
+account watch's `account_restart.default_suite_factory`, the
+`post_install` and `post_install_content` suite factories) sends the
+profile's source **name**, or the literal `"Local"` for any local
+spelling. Not yet live-verified with the factory code; the measurements
+below were made with direct requests. The distribution installers
+(`src/vcfcf_packaging/templates/install.py` and `install.ps1`) keep their
+own copy of the login, which sends a non-Local source's **name** as
+`authSourceId` (shape F4, refused): they are not fixed.
 
 Field source: the page's own JS in
 `/ui/login.action` body. The `authSourceType` value comes from

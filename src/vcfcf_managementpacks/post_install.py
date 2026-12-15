@@ -616,6 +616,7 @@ def report_pak_dashboards(
     ui_factory: Optional[Callable[..., object]] = None,
     suite_factory: Optional[Callable[..., object]] = None,
     sleep: Callable[[float], None] = time.sleep,
+    auth_source: str = "Local",
 ) -> int:
     """Run the post-install materialization check for one pak and print it.
 
@@ -626,7 +627,9 @@ def report_pak_dashboards(
     wait polls (default :data:`BOUND_SOURCE_WAIT_S`) and the Summary clones
     are checked and repaired; with it off they are only read and reported
     (:func:`report_summary_copies`), with no effect on the return code. Credentials are never printed. ``ui_factory(host, user, password, verify_ssl)`` and
-    ``suite_factory(...)`` are injectable for tests.
+    ``suite_factory(...)`` are injectable for tests. ``auth_source`` is the
+    profile's source name; the default factories log in with it, as the
+    installer's own /ui/ login did (issue #318).
     """
     from vcfcf_dashboards.client import list_adapter_kind_keys, materialization_recheck_wait
     from vcfcf_dashboards.cli import report_materialization_statuses
@@ -652,18 +655,20 @@ def report_pak_dashboards(
         from vcfcf_dashboards.ui_client import VCFOpsUIClient
 
         def ui_factory(h, u, pw, v):
-            # The installer's own /ui/ session logs in as a local account.
+            # The profile's source, as the installer's own /ui/ login used:
+            # the client resolves it on this host at login (issue #318).
             return VCFOpsUIClient(host=h, username=u, password=pw,
-                                  auth_source="localItem", verify_ssl=v)
+                                  auth_source=auth_source, verify_ssl=v)
     if suite_factory is None:
         from vcfcf_common.client import VCFOpsClient
+        from vcfcf_common.ui_login import suite_auth_source
 
         def suite_factory(h, u, pw, v):
-            # Local, the source that authenticated: these are the credentials
-            # the installer's local-only /ui/ login just proved, the same rule
-            # as the account watch (issue #318).
+            # The same source by name ("Local" for any local spelling), as
+            # the account watch (issue #318).
             return VCFOpsClient(host=h, username=u, password=pw,
-                                auth_source="Local", verify_ssl=v)
+                                auth_source=suite_auth_source(auth_source),
+                                verify_ssl=v)
 
     def _adapter_kinds() -> Optional[set]:
         try:
