@@ -90,6 +90,19 @@ _LEGACY_RELEASE_NAMES: frozenset[str] = frozenset({
 })
 
 
+def is_release_manifest(manifest) -> bool:
+    """True when ``manifest`` is a release manifest: it sits in a directory
+    named ``releases`` (``bundles/releases/<slug>.yaml``). The one rule
+    every caller uses (build routing, bundle sync and uninstall): by path,
+    never by content, so an ordinary bundle can never be taken for one.
+    """
+    try:
+        resolved = Path(manifest).resolve()
+    except Exception:  # noqa: BLE001
+        resolved = Path(manifest)
+    return resolved.parent.name == "releases"
+
+
 class ReleaseValidationError(ValueError):
     pass
 

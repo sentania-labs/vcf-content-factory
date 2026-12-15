@@ -21,6 +21,13 @@ Exit code contract:
     0, all items OK (or no items to process)
     1, fatal (auth failure, bundle load error)
     2, partial failure (at least one item failed; others may have succeeded)
+    3, uninstall only: nothing failed, but at least one listed item is still
+       on the instance: kept as shared with another sync-enabled bundle, kept
+       as not this bundle's copy (id mismatch, unprovable ownership), refused
+       by the instance as in use, or of a type uninstall cannot delete
+       (reports). Each is named with its reason and counted in the summary;
+       NOTHING REMOVED leads the last line when nothing was removed. Exit 0
+       on uninstall means every listed item is now absent.
 """
 from __future__ import annotations
 
@@ -32,6 +39,7 @@ from .handler import ContentHandler, DeleteResult, ItemResult, SyncResult, disco
 from .stock_ids import import_allowlist
 from .loader import Bundle, BundleValidationError, load_bundle, load_all_bundles
 from .navigation import print_navigation_prerequisites
+from .releases import is_release_manifest
 
 
 # ---------------------------------------------------------------------------
@@ -126,44 +134,222 @@ def _unsynced_manifest_content(bundle: Bundle, bundle_path: str | Path) -> List[
     return msgs
 
 
-def _get_names_for_type(bundle: Bundle, content_type: str) -> List[str]:
-    """Return display names for all content items of a type in the bundle."""
-    mapping = {
-        "supermetrics": [sm.name for sm in bundle.supermetrics],
-        "customgroups": [cg.name for cg in bundle.customgroups],
-        "views": [v.name for v in bundle.views],
-        "dashboards": [d.name for d in bundle.dashboards],
-        "reports": [r.name for r in bundle.reports],
-        # symptoms/alerts: names not available without the package loader;
-        # the handler is responsible for resolving them from the YAML files.
-        "symptoms": [],
-        "alerts": [],
-    }
-    return mapping.get(content_type, [])
+def _path_key(path) -> str:
+    """A manifest or content file's identity for the sharing check: its
+    resolved path."""
+    try:
+        return str(Path(path).resolve())
+    except (OSError, RuntimeError, TypeError):
+        return str(path)
+
+
+class SharingScanError(Exception):
+    """The manifests an uninstall checks for sharing could not all be read."""
+
+
+def _repo_root_of(manifest) -> Path:
+    """The repo root a manifest belongs to (the bundle loader's own rule),
+    never the working directory."""
+    from .loader import _find_repo_root
+    return _find_repo_root(Path(manifest).resolve().parent)
+
+
+def sharing_manifest_paths(root: Path) -> List[Path]:
+    """Every manifest under ``root`` whose content a sync can install: each
+    bundle under ``bundles/`` (release manifests excepted:
+    :func:`releases.is_release_manifest`) and each third-party project's
+    ``third_party/*/PROJECT.yaml``."""
+    root = Path(root)
+    paths = [p for p in sorted((root / "bundles").rglob("*.y*ml"))
+             if not is_release_manifest(p)]
+    paths += sorted((root / "third_party").glob("*/PROJECT.yaml"))
+    return paths
+
+
+def load_sharing_manifests(manifest) -> List[Bundle]:
+    """Load :func:`sharing_manifest_paths` of ``manifest``'s repo root, each
+    on its own so an error names its file. Raises :class:`SharingScanError`
+    on the first that does not load: an unread manifest is a sharer nobody
+    checked."""
+    out: List[Bundle] = []
+    for p in sharing_manifest_paths(_repo_root_of(manifest)):
+        try:
+            out.append(load_bundle(p))
+        except Exception as exc:  # noqa: BLE001
+            raise SharingScanError(f"{p}: {exc}") from exc
+    return out
+
+
+def _scan_problem(bundle: Bundle, all_bundles: Optional[List[Bundle]]) -> Optional[str]:
+    """Why the sharing scan cannot be trusted, or None. A scan that is
+    missing, empty, or lacks the uninstalled manifest itself read the wrong
+    tree (once: ``bundles`` relative to the working directory, which found
+    nothing elsewhere and let every shared file be deleted)."""
+    if not all_bundles:
+        return ("no manifests were scanned for shared content"
+                if all_bundles is None else
+                "the scan for shared content found no manifests")
+    own = _path_key(bundle.source_path)
+    if own not in {_path_key(o.source_path) for o in all_bundles}:
+        return (f"the scan for shared content did not include {bundle.source_path} "
+                f"itself, so it read another tree")
+    return None
+
+
+def _sharing_bundles(bundle: Bundle, all_bundles: List[Bundle]) -> List[Bundle]:
+    """The bundles the uninstall of ``bundle`` must not take content from.
+
+    Another bundle is a different manifest (by resolved path, never object
+    identity: ``all_bundles`` is loaded separately, so the uninstalled
+    bundle's own manifest is in it as a different object, which once made
+    every file share with itself and uninstall delete nothing), with
+    ``sync`` enabled, that is not a release manifest (by path, the one
+    rule). A release manifest names what a release ships; sync never
+    installs one, so no copy on the instance depends on it, and a bundle's
+    own release must not block it (the uninstall says so: a NOTE per
+    release that ships this content).
+    """
+    own = _path_key(bundle.source_path)
+    return [o for o in all_bundles
+            if o.sync_enabled
+            and _path_key(o.source_path) != own
+            and not is_release_manifest(o.source_path)]
+
+
+def _bundle_label(b: Bundle) -> str:
+    return f"'{b.name}' ({b.source_path})"
 
 
 def _check_cross_bundle_sharing(
     bundle: Bundle,
     content_type: str,
     all_bundles: List[Bundle],
-) -> List[str]:
-    """Return YAML path strings that are shared with other sync-enabled bundles.
+) -> Dict[str, List[str]]:
+    """``{yaml path: [sharing bundle label, ...]}`` for each of the bundle's
+    files of ``content_type`` another sync-enabled bundle also lists
+    (:func:`_sharing_bundles`). ``recommendations`` is matched by key."""
+    if content_type == "recommendations":
+        ours = {r.id: r for r in (getattr(bundle, "recommendations", None) or [])}
+        out: Dict[str, List[str]] = {}
+        for other in _sharing_bundles(bundle, all_bundles):
+            for r in getattr(other, "recommendations", None) or []:
+                if r.id in ours:
+                    out.setdefault(r.id, []).append(_bundle_label(other))
+        return out
+    our_paths = {_path_key(p): p for p in _get_yaml_paths_for_type(bundle, content_type)}
+    out = {}
+    for other in _sharing_bundles(bundle, all_bundles):
+        for p in _get_yaml_paths_for_type(other, content_type):
+            key = _path_key(p)
+            if key in our_paths:
+                out.setdefault(our_paths[key], []).append(_bundle_label(other))
+    return out
 
-    Used during uninstall to warn before deleting content referenced in
-    multiple bundles.  Only checks other bundles where sync_enabled=True.
+
+#: Types whose YAML carries the id the instance keeps (RULE-007): deleted
+#: only as the object with that id.
+ID_TYPES = ("supermetrics", "views", "dashboards")
+
+_SINGULAR = {"supermetrics": "super metric", "views": "view", "dashboards": "dashboard",
+             "customgroups": "custom group", "symptoms": "symptom", "alerts": "alert",
+             "reports": "report", "recommendations": "recommendation"}
+
+
+def _stock_names() -> Optional[Dict[str, set]]:
+    """``{"symptoms": names, "alerts": names}`` from the stock baseline, or
+    None when it does not load (callers then keep, fail closed)."""
+    from .stock_ids import StockIdBaselineError, load_baseline
+    try:
+        baseline = load_baseline()
+    except StockIdBaselineError:
+        return None
+    out: Dict[str, set] = {"symptoms": set(), "alerts": set()}
+    for e in baseline.entries():
+        if e.type == "symptom" and e.name:
+            out["symptoms"].add(e.name)
+        elif e.type == "alert" and e.name:
+            out["alerts"].add(e.name)
+    return out
+
+
+def _ownership_refusal(bundle: Bundle, content_type: str, obj, force: bool,
+                       stock: "Optional[Dict[str, set]] | str") -> Optional[str]:
+    """Why ``obj`` is not deleted because it cannot be proved the bundle's
+    own, or None to delete it.
+
+    - Super metrics, views, dashboards: the handler deletes only the
+      instance object with the YAML id. A YAML with no id is kept (name
+      alone proves nothing) unless ``--force``.
+    - Symptoms, alerts, custom groups, recommendations (no stable id on the
+      instance; deleted by name): a factory bundle deletes only factory-
+      prefixed names (no override). A third-party bundle keeps a symptom or
+      alert whose name is in the stock baseline, and every custom group and
+      recommendation (the baseline has none of either), unless ``--force``.
+    - Reports: never deleted (no delete API); the handler says so.
     """
-    our_paths = set(_get_yaml_paths_for_type(bundle, content_type))
-    if not our_paths:
-        return []
-    shared: List[str] = []
-    for other in all_bundles:
-        if other is bundle:
+    what = _SINGULAR.get(content_type, content_type)
+    if content_type in ID_TYPES:
+        if not getattr(obj, "id", None) and not force:
+            return (f"kept: the YAML carries no id to prove the {what} on the instance "
+                    f"is this bundle's; use --force to delete it by name")
+        return None
+    if content_type == "reports":
+        return None
+    from vcfcf_core.naming import is_factory_name
+    if getattr(bundle, "factory_native", True):
+        if not is_factory_name(obj.name):
+            return (f"kept: a factory bundle deletes a {what} by name only when the name "
+                    f"carries the factory prefix, and this one does not")
+        return None
+    if force:
+        return None
+    if content_type in ("symptoms", "alerts"):
+        if not isinstance(stock, dict):
+            return (f"kept: the stock baseline did not load, so this {what} name cannot "
+                    f"be checked against stock content; use --force to delete it")
+        if obj.name in stock[content_type]:
+            return (f"kept: a VCF Operations stock {what} has this name, and a {what} is "
+                    f"deleted by name; use --force if it is this bundle's own")
+        return None
+    return (f"kept: a {what} is deleted by name, and there is no stock baseline for "
+            f"{content_type}, so a third-party bundle's {what} cannot be proved its own; "
+            f"use --force to delete it")
+
+
+def _release_notes(bundle: Bundle, root: Path) -> List[str]:
+    """One NOTE per release manifest whose artifact is this bundle's
+    manifest or one of its files: a release's zip installs that same
+    content, and this uninstall removes it too (release manifests do not
+    protect content; see :func:`_sharing_bundles`)."""
+    import yaml
+    ours: Dict[str, str] = {_path_key(bundle.source_path): "this bundle"}
+    for ct in SYNC_CONTENT_TYPES:
+        for o in getattr(bundle, ct, None) or []:
+            if getattr(o, "source_path", None):
+                ours[_path_key(o.source_path)] = f"{_SINGULAR.get(ct, ct)} {o.name}"
+    for r in getattr(bundle, "recommendations", None) or []:
+        if getattr(r, "source_file", None):
+            ours[_path_key(r.source_file)] = f"recommendation {r.name}"
+    notes: List[str] = []
+    rel_dir = Path(root) / "bundles" / "releases"
+    for p in sorted(rel_dir.glob("*.y*ml")) if rel_dir.is_dir() else []:
+        try:
+            raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001  a NOTE, not a gate
             continue
-        if not other.sync_enabled:
+        if not isinstance(raw, dict):
             continue
-        other_paths = set(_get_yaml_paths_for_type(other, content_type))
-        shared.extend(str(p) for p in our_paths & other_paths)
-    return shared
+        for a in raw.get("artifacts") or []:
+            src = a.get("source") if isinstance(a, dict) else None
+            if not src:
+                continue
+            hit = ours.get(_path_key(Path(root) / src))
+            if hit:
+                notes.append(
+                    f"release '{raw.get('name', p.stem)}' ({p}) ships {hit}: content "
+                    f"installed from that release's zip is the same content, and this "
+                    f"uninstall removes it too")
+    return notes
 
 
 def _authenticate():
@@ -412,6 +598,12 @@ def sync_all_bundles(bundles_dir: str | Path = "bundles") -> int:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 1
 
+    # Release manifests install nothing (the loader reads no content from
+    # one); syncing each as an empty bundle only printed a false WARN.
+    releases = [b for b in bundles if is_release_manifest(b.source_path)]
+    bundles = [b for b in bundles if not is_release_manifest(b.source_path)]
+    if releases:
+        print(f"Skipping {len(releases)} release manifest(s): sync installs nothing from one.")
     active = [b for b in bundles if b.sync_enabled]
     skipped = [b for b in bundles if not b.sync_enabled]
 
@@ -449,29 +641,52 @@ def uninstall_bundle(
 ) -> int:
     """Uninstall a single bundle (reverse sync_order).
 
+    Before anything is deleted, each item must be the bundle's own and not
+    another bundle's: see :func:`_ownership_refusal` (super metrics, views
+    and dashboards are deleted only as the instance object with the YAML id)
+    and :func:`_check_cross_bundle_sharing`. What is kept is said, with the
+    reason, before the deletes start.
+
     Args:
-        bundle_path: Path to a bundles/*.yaml manifest.
-        force: When True, skip cross-bundle sharing check and pass force=True
-               to each handler's delete().
+        bundle_path: Path to a bundles/*.yaml manifest (or a PROJECT.yaml).
+        force: Skip the sharing check; delete id-less YAML objects, and a
+            third-party bundle's name-only objects, by name; pass force=True
+            to each handler's delete(). Never deletes a super metric, view
+            or dashboard whose instance id differs from the YAML id, nor a
+            factory bundle's unprefixed name-only object.
         handlers: Pre-discovered handlers (or None to discover now).
         session: Pre-authenticated VCFOpsClient (or None to authenticate now).
-        all_bundles: All known bundles for cross-bundle sharing check.
-            When None and force=False, sharing check is skipped.
+        all_bundles: The manifests checked for sharing
+            (:func:`load_sharing_manifests`). Without ``force`` it must be
+            given, non-empty, and contain ``bundle_path`` itself; otherwise
+            nothing is deleted and the result is 1.
 
-    Returns:
-        0 on full success, 2 on partial failure, 1 on fatal.
+    Returns (:func:`_uninstall_summary`): 0 when every listed item is now
+    absent from the instance (removed, or already absent); 3 when nothing
+    failed but something listed is still there (kept as shared, not this
+    bundle's copy, refused as in use, a type uninstall cannot delete); 2 on
+    any failure; 1 on fatal (nothing deleted).
     """
     try:
         bundle = load_bundle(bundle_path)
     except BundleValidationError as exc:
         print(f"FATAL: {exc}", file=sys.stderr)
         return 1
+    if is_release_manifest(bundle_path):
+        print(f"FATAL: {bundle_path} is a release manifest: sync installs nothing "
+              f"from one, so there is nothing to uninstall. Uninstall the bundle or "
+              f"the file it ships.", file=sys.stderr)
+        return 1
+    if not force:
+        problem = _scan_problem(bundle, all_bundles)
+        if problem:
+            print(f"FATAL: {problem}; nothing deleted. Shared content cannot be "
+                  f"protected without it (use --force to delete without the check).",
+                  file=sys.stderr)
+            return 1
 
     if handlers is None:
         handlers = discover_handlers()
-
-    if session is None:
-        session = _authenticate()
 
     # Reverse sync order for uninstall
     handlers_in_unsync_order = sorted(handlers, key=lambda h: h.sync_order, reverse=True)
@@ -479,63 +694,174 @@ def uninstall_bundle(
     print(f"\nUninstalling bundle: {bundle.name}")
     if force:
         print("  (--force: skipping cross-bundle sharing checks)")
+    for note in _release_notes(bundle, _repo_root_of(bundle_path)):
+        print(f"  NOTE  {note}")
 
-    # Print what will be removed
-    for content_type in ("reports", "alerts", "symptoms", "dashboards", "views",
-                         "customgroups", "supermetrics"):
-        names = _get_names_for_type(bundle, content_type)
-        if names:
-            print(f"  {content_type}: {', '.join(names)}")
-
+    counts: Dict[str, int] = {k: 0 for k in _SUMMARY_LABELS}
     any_failure = False
+    stock: "Optional[Dict[str, set]] | str" = "unloaded"
 
+    # What is kept and why, per type, before anything is deleted (and
+    # before the list of what will be deleted, so it never lists an item
+    # that is then kept).
+    plans = []
     for handler in handlers_in_unsync_order:
         content_type = handler.content_type
-        yaml_paths = _get_yaml_paths_for_type(bundle, content_type)
-        if not yaml_paths:
+        if not _get_yaml_paths_for_type(bundle, content_type):
             continue
-
-        # Cross-bundle sharing check (skip if --force or no all_bundles provided)
-        if not force and all_bundles:
+        objs = [o for o in (getattr(bundle, content_type, None) or [])]
+        recs = (list(getattr(bundle, "recommendations", None) or [])
+                if content_type == "alerts" else [])
+        shared: Dict[str, List[str]] = {}
+        shared_recs: Dict[str, List[str]] = {}
+        if not force:
             shared = _check_cross_bundle_sharing(bundle, content_type, all_bundles)
-            if shared:
-                _print_warn(
-                    f"{content_type}: {len(shared)} file(s) shared with other "
-                    f"sync-enabled bundle(s), skipping deletion. "
-                    f"Use --force to override."
-                )
+            if recs:
+                shared_recs = _check_cross_bundle_sharing(bundle, "recommendations", all_bundles)
+        if (stock == "unloaded" and not force and not getattr(bundle, "factory_native", True)
+                and content_type in ("symptoms", "alerts")):
+            stock = _stock_names()
+        kept: List[tuple] = []          # (type, label, outcome, reason)
+        names: List[str] = []
+        ids: Dict[str, str] = {}
+        for o in objs:
+            p = str(o.source_path)
+            label = f"{o.name} ({p})"
+            if p in shared:
+                kept.append((content_type, label, "shared",
+                             f"kept: also listed by sync-enabled bundle "
+                             f"{', '.join(shared[p])}. Use --force to delete it anyway."))
                 continue
+            why = _ownership_refusal(bundle, content_type, o, force, stock)
+            if why:
+                kept.append((content_type, label, "not_owned", why))
+                continue
+            # Every handler deletes by display name (symptoms were once
+            # passed YAML paths, looked up as names and never found).
+            names.append(o.name)
+            if content_type in ID_TYPES and getattr(o, "id", None):
+                ids[o.name] = str(o.id)
+        keep_recs = set()
+        for r in recs:
+            label = f"{r.name} ({r.id})"
+            if r.id in shared_recs:
+                kept.append(("recommendations", label, "shared",
+                             f"kept: also listed by sync-enabled bundle "
+                             f"{', '.join(shared_recs[r.id])}. Use --force to delete it anyway."))
+                keep_recs.add(r.id)
+                continue
+            why = _ownership_refusal(bundle, "recommendations", r, force, stock)
+            if why:
+                kept.append(("recommendations", label, "not_owned", why))
+                keep_recs.add(r.id)
+        plans.append((handler, content_type, names, ids, recs, keep_recs, kept))
 
-        # For symptoms/alerts the handler resolves names from the YAML paths.
-        # For the four core types we can pass display names instead.
-        names = _get_names_for_type(bundle, content_type)
-        if not names:
-            # For types where we can't resolve names (symptoms/alerts without
-            # their packages), pass yaml_paths as "names", the handler
-            # is responsible for resolving.
-            names = yaml_paths
+    for _h, content_type, names, _i, recs, keep_recs, _k in plans:
+        if names:
+            print(f"  will delete {content_type}: {', '.join(names)}")
+        rec_names = [r.name for r in recs if r.id not in keep_recs]
+        if rec_names:
+            print(f"  will delete recommendations (with the alerts): {', '.join(rec_names)}")
+    for _h, _c, _n, _i, _r, _kr, kept in plans:
+        for ct, label, outcome, reason in kept:
+            _print_warn(f"{ct}: {label}: {reason}")
+            counts[outcome] += 1
 
+    if session is None and any(names or [r for r in recs if r.id not in keep_recs]
+                               for _h, _c, names, _i, recs, keep_recs, _k in plans):
+        session = _authenticate()
+
+    for handler, content_type, names, ids, recs, keep_recs, _kept in plans:
+        if not names and not [r for r in recs if r.id not in keep_recs]:
+            continue
         print(f"\n  [{content_type}] deleting {len(names)} item(s)...")
-        # The alerts handler deletes the bundle's recommendations after the
-        # alerts that used them (issue #346).
-        extra = ({"recommendations": list(getattr(bundle, "recommendations", None) or [])}
-                 if content_type == "alerts" else {})
+        extra: dict = {}
+        if content_type in ID_TYPES and ids:
+            extra["ids"] = ids
+        if content_type == "alerts":
+            # The alerts handler deletes the bundle's recommendations after
+            # the alerts that used them (issue #346); a kept one it leaves.
+            extra["recommendations"] = recs
+            if keep_recs:
+                extra["keep_recommendations"] = keep_recs
         try:
             result = handler.delete(names, session, force=force, **extra)
         except Exception as exc:  # noqa: BLE001
             _print_fail(f"{content_type}: unexpected error: {exc}")
             any_failure = True
+            counts["failed"] += len(names)
             continue
 
         for item in result.items:
-            if item.status == "ok":
-                _print_ok(item.name)
-            elif item.status in ("skipped", "warn"):
-                msg = f": {item.message}" if item.message else ""
-                _print_warn(f"{item.name}{msg}")
-            else:
-                msg = f": {item.message}" if item.message else ""
+            outcome = _delete_outcome(item)
+            msg = f": {item.message}" if item.message else ""
+            if outcome == "failed":
                 _print_fail(f"{item.name}{msg}")
                 any_failure = True
+            elif outcome == "removed":
+                _print_ok(item.name)
+            elif outcome in ("absent", "info"):
+                print(f"  INFO  {item.name}{msg}")
+            else:
+                _print_warn(f"{item.name}{msg}")
+            if outcome != "info":
+                counts[outcome] += 1
 
-    return 2 if any_failure else 0
+    return _uninstall_summary(bundle, counts, any_failure)
+
+
+#: Summary buckets, in print order. ``other`` is a handler answer that left
+#: the item on the instance for a reason it did not classify.
+_SUMMARY_LABELS = {
+    "removed": "removed",
+    "absent": "already absent",
+    "shared": "kept as shared",
+    "not_owned": "kept as not this bundle's",
+    "in_use": "kept as in use",
+    "unsupported": "not deletable by uninstall",
+    "other": "not removed for another reason",
+    "failed": "failed",
+}
+
+#: Buckets that leave a listed item on the instance without a failure: exit 3.
+_LEFT_ON_INSTANCE = ("shared", "not_owned", "in_use", "unsupported", "other")
+
+
+def _delete_outcome(item: ItemResult) -> str:
+    """The summary bucket of one handler delete item."""
+    if item.status == "failed":
+        return "failed"
+    if getattr(item, "outcome", ""):
+        return item.outcome
+    msg = item.message or ""
+    if item.status == "ok" and msg in ("", "deleted"):
+        return "removed"
+    if msg.startswith("not found") or msg == "already absent":
+        return "absent"
+    return "other"
+
+
+def _uninstall_summary(bundle: Bundle, counts: Dict[str, int], any_failure: bool) -> int:
+    """Print the closing lines of an uninstall and return its exit code.
+
+    Exit contract: 2 when anything failed; else 3 when any listed item is
+    still on the instance for a non-failure reason (each counted under its
+    reason, and named on a line above); else 0 (every listed item is now
+    absent: removed or already absent). NOTHING REMOVED leads the last line
+    when something is left and nothing was removed.
+    """
+    parts = ", ".join(f"{label} {counts.get(k, 0)}" for k, label in _SUMMARY_LABELS.items())
+    print(f"\n  Uninstall summary ({bundle.name}): {parts}")
+    left = sum(counts.get(k, 0) for k in _LEFT_ON_INSTANCE)
+    if counts.get("unsupported"):
+        _print_warn(f"{counts['unsupported']} item(s) uninstall cannot delete (reports have "
+                    f"no delete API): remove them in the UI, Administration > Content > Reports")
+    if left:
+        lead = "NOTHING REMOVED: " if counts.get("removed", 0) == 0 else ""
+        detail = ", ".join(f"{_SUMMARY_LABELS[k]} {counts[k]}"
+                           for k in _LEFT_ON_INSTANCE if counts.get(k))
+        _print_warn(f"{lead}{left} listed item(s) are still on the instance ({detail}); "
+                    f"see the lines above for each one's reason")
+    if any_failure:
+        return 2
+    return 3 if left else 0

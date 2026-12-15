@@ -7,7 +7,10 @@ recommends:
 1. Refuse, before anything is sent, every alert whose recommendations do not
    resolve to keys with valid priorities, and the whole run when a
    recommendation key has no ``Recommendation-df-`` / ``-ud-`` prefix (content
-   import fails the whole file on one, silently).
+   import fails the whole file on one, silently). Then, after reading the
+   instance's symptoms and still before any import, refuse every alert whose
+   body cannot be built (a symptom not on the instance), and leave out each
+   recommendation only refused alerts use, so a refused alert orphans none.
 2. Import the recommendations by content zip (REST cannot create one under
    the factory's key) and require the RECOMMENDATION_DEFINITIONS summary to
    be FINISHED with ``imported == total``; then GET each key.
@@ -92,6 +95,30 @@ def _plan(alerts, recommendations, install_all: bool, source: Optional[str] = No
     return maps, to_install, events, abort
 
 
+def _drop_refused_only(to_install, maps: Dict[str, Dict[str, int]], sendable: Set[str]):
+    """``(to_install, skipped)``: ``to_install`` without each recommendation
+    that only refused alerts reference (an alert in ``maps``, alert name to
+    the keys it references, not in ``sendable``), and those as
+    ``(recommendation, [alert name, ...])``.
+
+    A recommendation no alert references stays: bundle sync installs every
+    one its manifest lists, and only a refusal decides one is not needed.
+    """
+    used = {k for n, m in maps.items() if n in sendable for k in m}
+    refused_users: Dict[str, List[str]] = {}
+    for n, m in maps.items():
+        if n not in sendable:
+            for k in m:
+                refused_users.setdefault(k, []).append(n)
+    keep, skipped = [], []
+    for r in to_install:
+        if r.id in refused_users and r.id not in used:
+            skipped.append((r, sorted(refused_users[r.id])))
+        else:
+            keep.append(r)
+    return keep, skipped
+
+
 def _install_recommendations(client, recs) -> Tuple[List[SyncEvent], Set[str]]:
     """Import ``recs`` and verify each key. Returns events and the keys that
     did not install."""
@@ -169,6 +196,8 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
     then check each attachment. ``recommendations`` is every Recommendation
     the alerts may reference; only the referenced ones are imported unless
     ``install_all`` (bundle sync, which installs what the manifest lists).
+    Either way a recommendation that only refused alerts use (a symptom not
+    on the instance, say) is not imported; it is reported ``skipped``.
     ``recommendation_source`` names where they came from in a missing-
     reference message. Any ``failed`` event means the sync did not fully
     apply."""
@@ -184,6 +213,36 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
     except VCFOpsAlertsError as exc:
         events.append(SyncEvent("failed", "symptoms", "symptom resolution", str(exc)))
         return events
+
+    # Which alerts can be sent is settled before anything is imported: an
+    # alert whose body cannot be built (a symptom not on the instance, most
+    # often) is refused here, and a recommendation only refused alerts use
+    # is not imported, so a refused alert leaves nothing orphaned behind.
+    rec_by_name = {r.name: r for r in recommendations}
+    wires: Dict[str, dict] = {}
+    for a in alerts:
+        if a.name not in maps:
+            continue  # refused in _plan
+        try:
+            wires[a.name] = a.to_wire(sym_map, rec_by_name)
+        except AlertValidationError as exc:
+            events.append(SyncEvent("failed", "alert", a.name, f"not synced: {exc}"))
+    # Every alert's references, the refused ones' too: an alert refused in
+    # _plan (a reference the set does not define, legacy inline text) has no
+    # map, but the references that do resolve still name recommendations
+    # only it may use.
+    refs: Dict[str, Dict[str, int]] = {}
+    for a in alerts:
+        refs[a.name] = maps.get(a.name) or {
+            rec_by_name[ref.name].id: ref.priority
+            for ref in (getattr(a, "recommendations", None) or []) if ref.name in rec_by_name}
+    to_install, skipped = _drop_refused_only(to_install, refs, set(wires))
+    for r, users in skipped:
+        events.append(SyncEvent(
+            "warn", "recommendation", r.name,
+            f"not imported: only {', '.join(users)} use{'s' if len(users) == 1 else ''} "
+            f"it, and {'it is' if len(users) == 1 else 'they are'} refused above",
+            ident=r.id, action="skipped"))
 
     not_installed: Set[str] = set()
     if to_install:
@@ -208,10 +267,9 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
         events.extend(rec_events)
         not_installed |= missing
 
-    rec_by_name = {r.name: r for r in recommendations}
     for a in alerts:
-        if a.name not in maps:
-            continue  # refused in _plan
+        if a.name not in wires:
+            continue  # refused in _plan or above
         want = maps[a.name]
         blocked = sorted(k for k in want if k in not_installed)
         if blocked:
@@ -219,11 +277,7 @@ def sync_alerts(client, alerts, recommendations, *, install_all: bool = False,
                 "failed", "alert", a.name,
                 f"not synced: recommendation(s) {', '.join(blocked)} did not install"))
             continue
-        try:
-            wire = a.to_wire(sym_map, rec_by_name)
-        except AlertValidationError as exc:
-            events.append(SyncEvent("failed", "alert", a.name, str(exc)))
-            continue
+        wire = wires[a.name]
         try:
             existing = client.find_by_name(a.name)
             if existing:
@@ -299,11 +353,15 @@ def delete_recommendation(client, key: str, *, check_absent: bool = False) -> Sy
     return SyncEvent("ok", "recommendation", key, "", ident=key, action="deleted")
 
 
-def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) -> List[SyncEvent]:
+def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str],
+                                     keep: Iterable[str] = ()) -> List[SyncEvent]:
     """Delete ``alert`` (an instance alert body with ``id`` and ``states``),
     then each recommendation it had attached (any state) whose key is in
     ``owned_keys`` (the factory's), via :func:`delete_recommendation`.
-    Recommendations the factory does not define are kept."""
+    Recommendations the factory does not define are kept. A key in ``keep``
+    (one the caller keeps and has already reported, such as a recommendation
+    another bundle lists) is left alone and not reported again."""
+    keep = set(keep)
     events: List[SyncEvent] = []
     name, aid = alert.get("name", "?"), alert["id"]
     attached = sorted(attached_recommendation_keys(alert))  # all states
@@ -314,6 +372,8 @@ def delete_alert_and_recommendations(client, alert: dict, owned_keys: Set[str]) 
         return events
     events.append(SyncEvent("ok", "alert", name, "", ident=aid, action="deleted"))
     for key in attached:
+        if key in keep:
+            continue
         if key not in owned_keys:
             events.append(SyncEvent("info", "recommendation", key,
                                     "kept: not a recommendation the factory defines",

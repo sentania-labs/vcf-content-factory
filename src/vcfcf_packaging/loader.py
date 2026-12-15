@@ -11,8 +11,9 @@ on:
   ``src/vcfcf_common`` sibling, falling back to the manifest's parent's
   parent);
 - resolve report sections against ``content/views`` and
-  ``content/dashboards`` under the working directory (the pre-row-3
-  report loader default, kept verbatim). For a third-party
+  ``content/dashboards`` of the manifest's repo root when it has a
+  ``content/`` tree, else under the working directory (the pre-row-3
+  report loader default). For a third-party
   ``PROJECT.yaml`` the project's own ``views/`` and ``dashboards/`` come
   first and that same factory content second (since 2026-11-13): a
   project report may name its own view, or a factory view it cross-links
@@ -83,22 +84,28 @@ def load_bundle(path: str | Path) -> Bundle:
     """Load a bundle manifest and every content object it references, with
     the factory's root sniff, minting and provenance (see module docstring)."""
     path = Path(path)
-    kwargs = dict(repo_root=_find_repo_root(path.parent), on_missing_id=_mint_id_into_file,
+    root = _find_repo_root(path.parent)
+    kwargs = dict(repo_root=root, on_missing_id=_mint_id_into_file,
                   provenance_of=_provenance_of)
+    # Report sections resolve against the manifest's repo when it has a
+    # content/ tree, so a load from another working directory (bundle
+    # uninstall's sharing scan) resolves them too; otherwise content/ under
+    # the working directory, as before.
+    content = root / "content" if (root / "content").is_dir() else Path("content")
     if path.name != "PROJECT.yaml":
-        return _core.load_bundle(path, report_views_dir=Path("content/views"),
-                                 report_dashboards_dir=Path("content/dashboards"), **kwargs)
+        return _core.load_bundle(path, report_views_dir=content / "views",
+                                 report_dashboards_dir=content / "dashboards", **kwargs)
     # A third-party project's report names its own views and dashboards
-    # (beside PROJECT.yaml) or factory content it cross-links (content/
-    # under the working directory, as before). Own first: a project report
+    # (beside PROJECT.yaml) or factory content it cross-links (``content``
+    # above). Own first: a project report
     # naming its own view could not resolve against content/ alone (found
     # by import-local, 2026-11-13). The index is built after the project's
     # views and dashboards load, so an id minted into one is seen.
     index = Path(tempfile.mkdtemp(prefix="vcfcf-report-names-"))
 
     def report_dirs():
-        _write_name_index([path.parent / "views", Path("content/views")], index / "views", False)
-        _write_name_index([path.parent / "dashboards", Path("content/dashboards")], index / "dashboards", True)
+        _write_name_index([path.parent / "views", content / "views"], index / "views", False)
+        _write_name_index([path.parent / "dashboards", content / "dashboards"], index / "dashboards", True)
         return index / "views", index / "dashboards"
     try:
         return _core.load_bundle(path, report_dirs=report_dirs, **kwargs)

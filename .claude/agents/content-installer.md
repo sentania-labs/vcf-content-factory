@@ -75,8 +75,38 @@ python3 -m vcfcf_supermetrics enable [file]
 python3 -m vcfcf_supermetrics list|delete "<name>"
 python3 -m vcfcf_customgroups list|list-types|delete "<name>"
 python3 -m vcfcf_symptoms list
-python3 -m vcfcf_alerts list
+python3 -m vcfcf_alerts list|delete "<name>"
+
+# Bundle sync / uninstall
+python3 -m vcfcf_packaging sync bundles/<name>.yaml
+python3 -m vcfcf_packaging sync --uninstall bundles/<name>.yaml
 ```
+
+**Reading a bundle uninstall.** The exit code says what is left on the
+instance, so report it with the summary line, never as a bare
+pass/fail:
+
+- `0`: every item the manifest lists is now absent.
+- `3`: nothing failed, but something is still there on purpose: kept
+  because another bundle lists it, kept because the instance's object
+  with that name is not this bundle's copy (different id), refused by
+  the server as in use, or a type uninstall cannot delete (reports).
+  This is an intended partial result. Quote each kept item with its
+  reason; do not retry and do not reach for `--force`.
+- `2`: a delete failed. Quote the FAIL lines.
+- `1`: fatal, nothing was deleted (auth, an unreadable manifest in
+  `bundles/` or `third_party/`, a release manifest given as the target).
+
+`--force` is the user's decision, never yours: it turns the sharing
+check off. Uninstall does not check whether a user's own dashboard
+uses a bundle view or custom group; say so when you report a removal.
+
+**`vcfcf_alerts delete "<name>"`** removes the alert and the factory
+recommendations it owns, unforced. When the alert is not on the
+instance but its YAML exists, it removes the recommendations that YAML
+names (the cleanup for recommendations an earlier sync left
+unattached). A recommendation another alert still references is
+reported as kept, not as a failure.
 
 ## Management pack (.pak) installs
 

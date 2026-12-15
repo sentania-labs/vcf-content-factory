@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 from vcfcf_packaging.handler import (
     ContentHandler,
@@ -225,7 +225,17 @@ class ViewsHandler(ContentHandler):
         names: List[str],
         session: VCFOpsClient,
         force: bool = False,
+        ids: Optional[Dict[str, str]] = None,
     ) -> DeleteResult:
+        """Delete each view by name through the UI session.
+
+        A name more than one view carries is refused: none is deleted and
+        each copy's id is listed (the listing once collapsed duplicates to
+        the last one, which was deleted whoever owned it). ``ids`` (bundle
+        uninstall): ``{name: YAML id}``; a name in it is deleted only when
+        the one view of that name carries that id, otherwise kept and
+        reported (``not_owned``).
+        """
         result = DeleteResult(content_type=self.content_type)
         try:
             ui = VCFOpsUIClient.from_env()
@@ -254,23 +264,37 @@ class ViewsHandler(ContentHandler):
                 elif isinstance(item, list):
                     all_views.extend(item)
 
-            by_name = {
-                v.get("name", ""): v["id"]
-                for v in all_views
-                if "id" in v and v.get("name")
-            }
+            by_name: dict = {}
+            for v in all_views:
+                if "id" in v and v.get("name"):
+                    by_name.setdefault(v["name"], []).append(str(v["id"]))
 
             for name in names:
-                view_id = by_name.get(name)
-                if not view_id:
+                view_ids = by_name.get(name) or []
+                if not view_ids:
                     result.items.append(
-                        ItemResult(name=name, status="skipped",
+                        ItemResult(name=name, status="skipped", outcome="absent",
                                    message="not found on instance")
                     )
                     continue
+                if len(view_ids) > 1:
+                    result.items.append(ItemResult(
+                        name=name, status="failed",
+                        message=(f"{len(view_ids)} views carry this name "
+                                 f"({', '.join(view_ids)}); none deleted. Remove the "
+                                 f"intended copy by id in the UI.")))
+                    continue
+                view_id = view_ids[0]
+                want = (ids or {}).get(name)
+                if want and view_id.lower() != want.lower():
+                    result.items.append(ItemResult(
+                        name=name, status="skipped", outcome="not_owned",
+                        message=f"kept: not this bundle's copy (instance id {view_id}, "
+                                f"bundle id {want})"))
+                    continue
                 try:
                     ui.delete_view(view_id, name)
-                    result.items.append(ItemResult(name=name, status="ok"))
+                    result.items.append(ItemResult(name=name, status="ok", outcome="removed"))
                 except (UIClientError, Exception) as exc:
                     result.items.append(
                         ItemResult(name=name, status="failed", message=str(exc))
@@ -457,7 +481,14 @@ class DashboardsHandler(ContentHandler):
         names: List[str],
         session: VCFOpsClient,
         force: bool = False,
+        ids: Optional[Dict[str, str]] = None,
     ) -> DeleteResult:
+        """Delete each dashboard by name, verified by a strict re-list.
+
+        ``ids`` (bundle uninstall): ``{name: YAML id}``; a name in it is
+        deleted only as the dashboard carrying that id, otherwise kept and
+        reported (``not_owned``). A name several dashboards carry is refused.
+        """
         result = DeleteResult(content_type=self.content_type)
         try:
             ui = VCFOpsUIClient.from_env()
@@ -482,21 +513,28 @@ class DashboardsHandler(ContentHandler):
 
             to_delete = []
             for name in names:
-                ids = by_name.get(name) or []
-                if not ids:
+                listed = by_name.get(name) or []
+                if not listed:
                     result.items.append(
-                        ItemResult(name=name, status="skipped",
+                        ItemResult(name=name, status="skipped", outcome="absent",
                                    message="not found on instance")
                     )
                     continue
-                if len(ids) > 1:
+                if len(listed) > 1:
                     result.items.append(ItemResult(
                         name=name, status="failed",
-                        message=(f"{len(ids)} dashboards carry this name "
-                                 f"({', '.join(ids)}); none deleted. Delete by id: "
+                        message=(f"{len(listed)} dashboards carry this name "
+                                 f"({', '.join(listed)}); none deleted. Delete by id: "
                                  f"python3 -m vcfcf_dashboards delete-dashboard <id>...")))
                     continue
-                to_delete.append((ids[0], name))
+                want = (ids or {}).get(name)
+                if want and listed[0].lower() != want.lower():
+                    result.items.append(ItemResult(
+                        name=name, status="skipped", outcome="not_owned",
+                        message=f"kept: not this bundle's copy (instance id {listed[0]}, "
+                                f"bundle id {want})"))
+                    continue
+                to_delete.append((listed[0], name))
 
             if to_delete:
                 try:
@@ -507,7 +545,7 @@ class DashboardsHandler(ContentHandler):
                 try:
                     res = ui.delete_dashboards_verified(to_delete, before=all_dashboards)
                     for _, name in res.deleted:
-                        result.items.append(ItemResult(name=name, status="ok"))
+                        result.items.append(ItemResult(name=name, status="ok", outcome="removed"))
                     for e in res.remaining:
                         why = dashboard_delete_blockers(e, session_user)
                         result.items.append(ItemResult(

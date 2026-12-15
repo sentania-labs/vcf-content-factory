@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 from vcfcf_packaging.handler import (
     ContentHandler,
@@ -106,21 +106,49 @@ class SuperMetricsHandler(ContentHandler):
         names: List[str],
         session: VCFOpsClient,
         force: bool = False,
+        ids: Optional[Dict[str, str]] = None,
     ) -> DeleteResult:
+        """Delete each super metric by name.
+
+        ``ids`` (bundle uninstall): ``{name: YAML id}``. A name in it is
+        deleted only as the instance object carrying that id; a same-named
+        super metric with another id is kept and reported
+        (``not_owned``), never deleted. A name not in it is deleted by name,
+        as before (the caller decided, e.g. ``--force`` on an id-less YAML).
+        """
         result = DeleteResult(content_type=self.content_type)
         for name in names:
             try:
-                sm = session.find_by_name(name)
+                want = (ids or {}).get(name)
+                if want:
+                    matches = session.find_all_by_name(name)
+                    ours = [m for m in matches
+                            if str(m.get("id", "")).lower() == want.lower()]
+                    if not ours:
+                        if matches:
+                            others = ", ".join(sorted(str(m.get("id", "?")) for m in matches))
+                            result.items.append(ItemResult(
+                                name=name, status="skipped", outcome="not_owned",
+                                message=f"kept: not this bundle's copy (instance id "
+                                        f"{others}, bundle id {want})"))
+                        else:
+                            result.items.append(ItemResult(
+                                name=name, status="skipped", outcome="absent",
+                                message="not found on instance"))
+                        continue
+                    sm = ours[0]
+                else:
+                    sm = session.find_by_name(name)
                 if sm is None:
                     result.items.append(
-                        ItemResult(name=name, status="skipped",
+                        ItemResult(name=name, status="skipped", outcome="absent",
                                    message="not found on instance")
                     )
                     continue
                 # DELETE returns 409 when SM is still referenced by a view/formula
                 r = session._request("DELETE", f"/api/supermetrics/{sm['id']}")
                 if r.status_code in (200, 204):
-                    result.items.append(ItemResult(name=name, status="ok"))
+                    result.items.append(ItemResult(name=name, status="ok", outcome="removed"))
                 elif r.status_code == 409:
                     if force:
                         # Force: still can't delete a referenced SM via the API.
@@ -129,6 +157,7 @@ class SuperMetricsHandler(ContentHandler):
                             ItemResult(
                                 name=name,
                                 status="warn",
+                                outcome="in_use",
                                 message="409 Conflict: still referenced by other content; "
                                         "delete dependents first",
                             )
@@ -138,6 +167,7 @@ class SuperMetricsHandler(ContentHandler):
                             ItemResult(
                                 name=name,
                                 status="skipped",
+                                outcome="in_use",
                                 message="referenced by other content (use --force to attempt deletion)",
                             )
                         )
@@ -154,6 +184,5 @@ class SuperMetricsHandler(ContentHandler):
                     ItemResult(name=name, status="failed", message=str(exc))
                 )
         return result
-
 
 HANDLER = SuperMetricsHandler()

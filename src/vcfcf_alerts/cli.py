@@ -9,7 +9,9 @@ from typing import List
 from vcfcf_common._profile_cli import add_profile_arg, validate_profile_arg, resolve_profile_from_args
 
 from .client import VCFOpsAlertsClient, VCFOpsAlertsError
-from .sync import delete_alert_and_recommendations, format_event, sync_alerts
+from .sync import (
+    delete_alert_and_recommendations, delete_recommendation, format_event, sync_alerts,
+)
 from .loader import (
     AlertDef, AlertValidationError,
     Recommendation,
@@ -266,18 +268,52 @@ def cmd_disable(args) -> int:
     return 0
 
 
+def _yaml_recommendation_keys(name: str, recs: List[Recommendation]) -> "List[str] | None":
+    """The keys of the factory recommendations the alert YAML named ``name``
+    references (under ``content/alerts``), or None when no alert YAML has
+    that name. An alert sync refused may have left these on the instance
+    attached to nothing (before the refusal moved ahead of the import)."""
+    try:
+        defs = load_dir(DEFAULT_ALERT_DIR)
+    except AlertValidationError as e:
+        print(f"WARN: cannot read {DEFAULT_ALERT_DIR} for {name!r}'s recommendations: {e}",
+              file=sys.stderr)
+        return None
+    by_name = {r.name: r for r in recs}
+    for d in defs:
+        if d.name == name:
+            return sorted({by_name[ref.name].id for ref in d.recommendations
+                           if ref.name in by_name})
+    return None
+
+
 def cmd_delete(args) -> int:
     try:
-        owned = {r.id for r in _load_sync_recommendations(args)}
+        recs = _load_sync_recommendations(args)
     except AlertValidationError as e:
         print(f"INVALID: {e}", file=sys.stderr)
         return 1
+    owned = {r.id for r in recs}
     profile, default = resolve_profile_from_args(args)
     client = VCFOpsAlertsClient.from_env(profile=profile, default_profile=default)
     ad = client.find_by_name(args.name)
     if not ad:
-        print(f"not found: {args.name}", file=sys.stderr)
-        return 1
+        keys = _yaml_recommendation_keys(args.name, recs)
+        if not keys:
+            print(f"not found: {args.name}", file=sys.stderr)
+            return 1
+        # The alert is gone (or never synced) but its YAML names factory
+        # recommendations: remove them, as bundle uninstall does when the
+        # alert is already gone. Unforced: one another alert uses is kept.
+        events = [delete_recommendation(client, k, check_absent=True) for k in keys]
+        if all(e.action == "absent" for e in events):
+            # Nothing on the instance, nothing done: still "not found".
+            print(f"not found: {args.name} (its recommendations are already absent)",
+                  file=sys.stderr)
+            return 1
+        print(f"alert not on the instance: {args.name}; removing the "
+              f"recommendations its YAML names")
+        return _print_events(events)
     # The alert first, then each factory recommendation it had attached,
     # never forced (issue #346).
     return _print_events(delete_alert_and_recommendations(client, ad, owned))
@@ -329,7 +365,9 @@ def build_parser() -> argparse.ArgumentParser:
     pd = sub.add_parser(
         "delete",
         help="delete an alert definition by name, then the factory "
-             "recommendations it had attached that no other alert uses",
+             "recommendations it had attached that no other alert uses; "
+             "with the alert not on the instance, the factory "
+             "recommendations its YAML (content/alerts) names",
     )
     pd.add_argument("name")
     pd.add_argument(
