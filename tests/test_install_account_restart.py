@@ -993,22 +993,23 @@ def test_default_suite_factory_uses_its_arguments_not_a_profile(monkeypatch):
 # ---------------------------------------------------------------------------
 # Issue #318: a profile's auth source
 # ---------------------------------------------------------------------------
-# The /ui/ login is local-only (its payload for a non-local source is not
-# known), and the account watch runs only after that login has succeeded, so
-# its credentials are a proven LOCAL account: the watch authenticates with
-# Local whatever the profile says (honouring the profile's source could only
-# make it fail). A non-Local profile gets a loud warning before the login
-# that the source is not used, and the watch's failure lines name the source
-# the session really used. A Local profile prints nothing new.
+# The /ui/ login resolves the profile's source to its id on the target
+# (vcfcf_common.ui_login), and every Suite API session the install opens
+# afterwards (the account watch, the post-install checks) passes the same
+# source by NAME ("Local" for any local spelling, review W2). The two move
+# together, so the watch runs exactly when the login it follows succeeded
+# (review B1). A Local profile prints nothing new.
 
 from vcfcf_common.client import VCFOpsError  # noqa: E402
 
 _SECRET_318 = "pw-318-must-never-print"
+_REAL_UISESSION = installer._UISession
 
 
 def _auth_source_install(monkeypatch, tmp_path, auth_source, **install_kw):
     """Install on the devel_9_1 profile through the DEFAULT suite factory;
-    returns (events, built): ``built`` records each VCFOpsClient's kwargs."""
+    returns (events, built): ``built`` records each VCFOpsClient's kwargs,
+    ``events`` the /ui/ login (with its auth source) and every warning."""
     from vcfcf_common import client as common_client
     pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", _SECRET_318)
@@ -1028,8 +1029,17 @@ def _auth_source_install(monkeypatch, tmp_path, auth_source, **install_kw):
         real_warn(msg)
 
     monkeypatch.setattr(installer, "_warn", warn)
-    monkeypatch.setattr(installer._UISession, "login",
-                        lambda self: events.append("login"), raising=False)
+    fake_session = installer._UISession
+
+    class _Recording(fake_session):
+        def __init__(self, **kw):
+            events.append(("ui", kw.get("auth_source")))
+            super().__init__(**{k: v for k, v in kw.items() if k != "auth_source"})
+
+        def login(self):
+            events.append("login")
+
+    monkeypatch.setattr(installer, "_UISession", _Recording)
     installer.install_pak(str(pak), profile="devel_9_1",
                           materialization_check=False, **install_kw)
     return events, built
@@ -1043,41 +1053,36 @@ def test_local_or_unset_auth_source_adds_no_output(monkeypatch, tmp_path, capsys
     text = captured.out + captured.err
     assert "auth source" not in text
     assert "#318" not in text
-    assert [e for e in events if isinstance(e, tuple)] == []
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "warn"] == []
     # Before the upload and after the verify, both the literal "Local": no
     # wire change, whatever case or spacing the profile used (review W2).
     assert [b["auth_source"] for b in built] == ["Local", "Local"]
 
 
-def test_non_local_auth_source_warns_before_the_ui_login(monkeypatch, tmp_path, capsys):
+def test_non_local_profile_logs_in_and_watches_with_its_source(monkeypatch, tmp_path,
+                                                               capsys):
     events, built = _auth_source_install(monkeypatch, tmp_path, "corp-ldap")
     captured = capsys.readouterr()
-    login_at = events.index("login")
-    before = [e[1] for e in events[:login_at] if isinstance(e, tuple)]
-    assert len(before) == 1
-    w = before[0]
-    assert "auth source 'corp-ldap'" in w
-    assert "VCFOPS_DEVEL_9_1_AUTH_SOURCE" in w
-    assert "this command does not use it" in w
-    assert "LOCAL login as 'u-devel_9_1'" in w
-    assert "nothing is installed" in w
-    assert "account watch runs as that same local account" in w
-    # The watch says what it runs as.
-    after = [e[1] for e in events[login_at:] if isinstance(e, tuple)]
-    assert any("Account watch" in m and "auth source 'Local'" in m
-               and "'corp-ldap' is not used" in m for m in after)
-    # The watch's Suite API client is built Local, both times (review B1).
-    assert [b["auth_source"] for b in built] == ["Local", "Local"]
+    # The /ui/ login gets the profile's source; no #318 "not used" warning.
+    assert ("ui", "corp-ldap") in events
+    assert [e for e in events if isinstance(e, tuple) and e[0] == "warn"] == []
+    assert "does not use it" not in captured.err
+    assert "LOCAL login" not in captured.err
+    # The login line names the source and where it came from.
+    assert (f"Authenticating to /ui/ on {_HOST_91} as 'u-devel_9_1' (auth source "
+            f"'corp-ldap' from VCFOPS_DEVEL_9_1_AUTH_SOURCE)") in captured.out
+    # The watch's Suite API client: the source NAME, both times.
+    assert [b["auth_source"] for b in built] == ["corp-ldap", "corp-ldap"]
     assert {b["host"] for b in built} == {_HOST_91}
     assert _SECRET_318 not in captured.out + captured.err
 
 
-def _auth_checking_suites(monkeypatch, clock, *, refuse_all=False):
+def _auth_checking_suites(monkeypatch, clock, *, accept="Local"):
     """Default factory, real read_accounts and restart_failed_accounts, and a
     client that authenticates lazily like VCFOpsClient: every request raises
-    the client's auth error unless the session's source is Local (or always,
-    with ``refuse_all``). The first session reads STARTED, the second FAILED
-    (the remote-collector race). Returns the list of sessions built."""
+    the client's auth error unless the session's source is *accept* (None:
+    refuse all). The first session reads STARTED, the second FAILED (the
+    remote-collector race). Returns the list of sessions built."""
     from vcfcf_common import client as common_client
     sessions = []
 
@@ -1089,7 +1094,7 @@ def _auth_checking_suites(monkeypatch, clock, *, refuse_all=False):
             sessions.append(self)
 
         def _request(self, method, path, **kw):
-            if refuse_all or self.auth_source != "Local":
+            if accept is None or self.auth_source != accept:
                 raise VCFOpsError("auth failed (401): bad credentials")
             return super()._request(method, path, **kw)
 
@@ -1102,19 +1107,73 @@ def _auth_checking_suites(monkeypatch, clock, *, refuse_all=False):
     return sessions
 
 
-def test_non_local_profile_with_local_user_watches_and_restarts(monkeypatch, tmp_path):
-    """Review B1 regression: the profile says corp-ad, the operator installs
-    with a local --user (the workaround the warning points at). The /ui/
-    login proves that user local, so the watch must authenticate Local, read
-    the accounts and start the one the install left FAILED."""
+def _real_login_session(http):
+    """The real _UISession.login() over the fake /ui/ HTTP layer, with the
+    install-side calls stubbed as _wire_install does."""
+    from vcfcf_common import client as common_client
+
+    class _S(_REAL_UISESSION):
+        def logout(self):
+            pass
+
+        def prepare_upload(self):
+            pass
+
+        def upload_pak(self, *a, **k):
+            return {"pakId": "X-1", "solutionName": "X", "solutionVersion": "0.0.0.102"}
+
+        def trigger_install(self, pak_id):
+            pass
+
+        def is_pak_installing(self, timeout=None):
+            return {"isPakInstalling": False, "isPakUninstallActive": False}
+
+    return _S, common_client
+
+
+def test_account_watch_runs_for_a_non_local_profile(monkeypatch, tmp_path, capsys):
+    """The #318 end-to-end: profile AUTH_SOURCE=ad, a directory user. The
+    real /ui/ login resolves 'ad' to this host's id and logs in; the watch
+    then authenticates with 'ad' (an 'ad' session is the only one the fake
+    accepts, as the same user with 'Local' gets 401), reads the accounts and
+    starts the one the install left FAILED."""
+    from ui_login_fakes import SOURCES_9_1, FakeUIHttp
     pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
-    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "corp-ad")
-    sessions = _auth_checking_suites(monkeypatch, _Clock())
-    rc = installer.install_pak(str(pak), profile="devel_9_1", user="admin",
-                               password="local-pw", materialization_check=False)
-    assert [s.auth_source for s in sessions] == ["Local", "Local"]
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_USER", "svc-ops@int.example.net")
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", _SECRET_318)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "ad")
+    http = FakeUIHttp({_HOST_91: SOURCES_9_1})
+    session_cls, common_client = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    sessions = _auth_checking_suites(monkeypatch, _Clock(), accept="ad")
+    rc = installer.install_pak(str(pak), profile="devel_9_1",
+                               materialization_check=False, content_check=False)
+    (login,) = http.logins()
+    assert login[1] == _HOST_91
+    assert login[3]["authSourceId"] == SOURCES_9_1[1]["id"]
+    assert [s.auth_source for s in sessions] == ["ad", "ad"]
     assert [a for a, _ in sessions[1].starts] == ["a1"]
     assert rc == 0
+    captured = capsys.readouterr()
+    assert "ACCOUNTS UNCHECKED" not in captured.err
+    assert _SECRET_318 not in captured.out + captured.err
+
+
+def test_unknown_source_stops_the_install_before_any_credential(monkeypatch, tmp_path,
+                                                                capsys):
+    from ui_login_fakes import SOURCES_9_1, FakeUIHttp
+    pak, _hosts, factory = _two_profiles(monkeypatch, tmp_path)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "corp-ad")
+    http = FakeUIHttp({_HOST_91: SOURCES_9_1})
+    session_cls, common_client = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    with pytest.raises(SystemExit):
+        installer.install_pak(str(pak), profile="devel_9_1",
+                              materialization_check=False, suite_factory=factory)
+    assert http.logins() == [] and _hosts == []
+    assert f"auth source 'corp-ad' not found on {_HOST_91}" in capsys.readouterr().err
 
 
 def test_unchecked_lines_name_the_source_the_session_used(monkeypatch, tmp_path, capsys):
@@ -1123,19 +1182,20 @@ def test_unchecked_lines_name_the_source_the_session_used(monkeypatch, tmp_path,
     built; the lines printed there name the source it used."""
     pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "corp-ad")
-    _auth_checking_suites(monkeypatch, _Clock(), refuse_all=True)
+    _auth_checking_suites(monkeypatch, _Clock(), accept=None)
     rc = installer.install_pak(str(pak), profile="devel_9_1",
                                materialization_check=False)
     err = capsys.readouterr().err
+    note = " (Suite API auth source 'corp-ad')"
     assert rc == 0
-    assert ("before the install" + installer.WATCH_NOTE + " (auth failed (401)") in err
+    assert ("before the install" + note + " (auth failed (401)") in err
     unchecked = [ln for ln in err.splitlines() if "ACCOUNTS UNCHECKED" in ln]
-    assert unchecked and all(installer.WATCH_NOTE in ln for ln in unchecked)
+    assert unchecked and all(note in ln for ln in unchecked)
 
 
 def test_local_profile_unchecked_lines_unchanged(monkeypatch, tmp_path, capsys):
     pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
-    _auth_checking_suites(monkeypatch, _Clock(), refuse_all=True)
+    _auth_checking_suites(monkeypatch, _Clock(), accept=None)
     installer.install_pak(str(pak), profile="devel_9_1", materialization_check=False)
     err = capsys.readouterr().err
     assert "ACCOUNTS UNCHECKED" in err
@@ -1153,22 +1213,24 @@ def test_construction_failure_line_names_the_source(monkeypatch, tmp_path, capsy
                           materialization_check=False, suite_factory=broken)
     err = capsys.readouterr().err
     assert ("ACCOUNTS UNCHECKED: could not open a Suite API session"
-            + installer.WATCH_NOTE + " (boom)") in err
+            " (Suite API auth source 'corp-ad') (boom)") in err
 
 
-def test_no_account_watch_means_no_watch_promise(monkeypatch, tmp_path, capsys):
+def test_post_install_checks_get_the_profile_source(monkeypatch, tmp_path):
+    from vcfcf_managementpacks import post_install, post_install_content
     pak, _hosts, factory = _two_profiles(monkeypatch, tmp_path)
-    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "corp-ldap")
-    installer.install_pak(str(pak), profile="devel_9_1", restart_failed=False,
-                          materialization_check=False, suite_factory=factory)
-    err = capsys.readouterr().err
-    assert "LOCAL login as 'u-devel_9_1'" in err
-    assert "account watch" not in err.lower()
-    assert "ACCOUNTS UNCHECKED" not in err
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", "ad")
+    seen = {}
+    monkeypatch.setattr(post_install, "report_pak_dashboards",
+                        lambda p, **kw: seen.setdefault("dash", kw["auth_source"]) and 0)
+    monkeypatch.setattr(post_install_content, "report_pak_content",
+                        lambda p, **kw: seen.setdefault("content", kw["auth_source"]) and 0)
+    installer.install_pak(str(pak), profile="devel_9_1", suite_factory=factory)
+    assert seen == {"dash": "ad", "content": "ad"}
 
 
-def test_uninstall_warns_before_its_ui_login(monkeypatch, capsys):
-    """Review W3: uninstall_pak has the same local-only /ui/ login."""
+def test_uninstall_logs_in_with_the_profiles_source(monkeypatch, capsys):
+    """Review W3 superseded: uninstall_pak's /ui/ login uses the source too."""
     import os
     from vcfcf_common import _env
     monkeypatch.setattr(_env, "_LOADED", True)  # never read the real .env
@@ -1182,31 +1244,28 @@ def test_uninstall_warns_before_its_ui_login(monkeypatch, capsys):
 
     class _Session:
         def __init__(self, **kw):
-            pass
+            seen.append(("ui", kw.get("auth_source")))
 
         def login(self):
             seen.append("login")
-            raise RuntimeError("UI login failed for user 'u-devel': 'invalid'")
+            raise RuntimeError("UI login refused")
 
     real_warn = installer._warn
-
-    def warn(m):
-        seen.append(("warn", m))
-        real_warn(m)
-
-    monkeypatch.setattr(installer, "_warn", warn)
+    monkeypatch.setattr(installer, "_warn", lambda m: seen.append(("warn", m)) or real_warn(m))
     monkeypatch.setattr(installer, "_UISession", _Session)
     with pytest.raises(SystemExit):
         installer.uninstall_pak("x", profile="devel")
-    err = capsys.readouterr().err
-    assert isinstance(seen[0], tuple) and seen[1] == "login"
-    w = seen[0][1]
-    assert "auth source 'corp-ad'" in w and "LOCAL login as 'u-devel'" in w
-    assert "nothing is removed" in w and "account watch" not in w
-    assert _SECRET_318 not in err
+    captured = capsys.readouterr()
+    assert seen == [("ui", "corp-ad"), "login"]
+    assert "(auth source 'corp-ad' from VCFOPS_DEVEL_AUTH_SOURCE)" in captured.out
+    assert _SECRET_318 not in captured.out + captured.err
 
 
-def test_default_suite_factory_is_always_local(monkeypatch):
+@pytest.mark.parametrize("source, wire", [
+    (None, "Local"), ("Local", "Local"), (" LOCAL ", "Local"), ("localItem", "Local"),
+    ("ad", "ad"), (" ad ", "ad"),
+])
+def test_default_suite_factory_passes_the_source_name(monkeypatch, source, wire):
     from vcfcf_common import client as common_client
     posts = []
 
@@ -1218,8 +1277,12 @@ def test_default_suite_factory_is_always_local(monkeypatch):
             return _Resp(200, {"token": "t"})
 
     monkeypatch.setattr(common_client, "new_session", lambda v: _Sess())
-    ar.default_suite_factory(_HOST_91, "u", "p", True).authenticate()
-    assert posts[0]["authSource"] == "Local"
+    if source is None:
+        c = ar.default_suite_factory(_HOST_91, "u", "p", True)
+    else:
+        c = ar.default_suite_factory(_HOST_91, "u", "p", True, auth_source=source)
+    c.authenticate()
+    assert posts[0]["authSource"] == wire
 
 
 def test_resolve_credentials_returns_the_profile_auth_source(monkeypatch):
@@ -1232,10 +1295,192 @@ def test_resolve_credentials_returns_the_profile_auth_source(monkeypatch):
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_USER", "u")
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", "p")
     *_, auth = installer._resolve_credentials(None, None, None, profile="devel_9_1")
-    assert auth == installer.ProfileAuth("Local", "devel_9_1") and auth.is_local
+    assert auth == installer.ProfileAuth("Local", "devel_9_1", "default", False)
+    assert auth.is_local
     monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", " corp-ad ")
     *_, auth = installer._resolve_credentials(None, None, None, profile="devel_9_1")
-    assert auth == installer.ProfileAuth("corp-ad", "devel_9_1") and not auth.is_local
+    assert auth == installer.ProfileAuth("corp-ad", "devel_9_1",
+                                         "VCFOPS_DEVEL_9_1_AUTH_SOURCE", False)
+    assert not auth.is_local
+    assert auth.suite_source == "corp-ad"
     # A profile that does not resolve (CLI flags only) is Local.
     *_, auth = installer._resolve_credentials("h", "u", "p", profile="nope")
-    assert auth.is_local and auth.source == "Local"
+    assert auth.is_local and auth.source == "Local" and auth.suite_source == "Local"
+
+
+# ---------------------------------------------------------------------------
+# Review 2026-12-14 B1: --auth-source, and which source a CLI override uses
+# ---------------------------------------------------------------------------
+
+def _ad_profile(monkeypatch):
+    """devel profile for ops-a with AUTH_SOURCE=ad; no .env read."""
+    import os
+    from vcfcf_common import _env
+    monkeypatch.setattr(_env, "_LOADED", True)
+    for key in [k for k in os.environ if k.startswith("VCFOPS_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("VCFOPS_DEVEL_HOST", "ops-a.example")
+    monkeypatch.setenv("VCFOPS_DEVEL_USER", "svc-ops@int.example.net")
+    monkeypatch.setenv("VCFOPS_DEVEL_PASSWORD", _SECRET_318)
+    monkeypatch.setenv("VCFOPS_DEVEL_AUTH_SOURCE", "ad")
+
+
+@pytest.mark.parametrize("kw, source, origin", [
+    # --user alone, same host: the profile's source.
+    ({"user": "other@int.example.net"}, "ad", "VCFOPS_DEVEL_AUTH_SOURCE"),
+    # --host naming the profile's own host (any case): still the profile's.
+    ({"host": "OPS-A.example", "user": "admin"}, "ad", "VCFOPS_DEVEL_AUTH_SOURCE"),
+    # --host naming another host: Local, and the line says why.
+    ({"host": "ops-b.example", "user": "admin"}, "Local", "--host differs"),
+    # --auth-source wins over everything.
+    ({"user": "admin", "auth_source": "Local"}, "Local", "--auth-source"),
+    ({"host": "ops-b.example", "auth_source": "ad"}, "ad", "--auth-source"),
+])
+def test_cli_override_auth_source_rule(monkeypatch, kw, source, origin):
+    _ad_profile(monkeypatch)
+    *_, auth = installer._resolve_credentials(
+        kw.get("host"), kw.get("user"), "pw", profile="devel",
+        auth_source=kw.get("auth_source"))
+    assert auth.source == source
+    assert origin in auth.origin
+    assert installer._source_label(auth).startswith(f" (auth source {source!r} from ")
+
+
+def _wired_login(monkeypatch, tmp_path, **install_kw):
+    """Install with the profile from _ad_profile through the REAL /ui/ login
+    over the fake HTTP layer (ops-a and ops-b both have an 'ad' source) and
+    the DEFAULT suite factory; returns (http, built, out)."""
+    from ui_login_fakes import SOURCES_9_0, SOURCES_9_1, FakeUIHttp
+    from vcfcf_common import client as common_client
+    _, pak = _wire_install(monkeypatch, tmp_path)
+    monkeypatch.setattr(installer, "_resolve_credentials", _REAL_RESOLVE)
+    _ad_profile(monkeypatch)
+    http = FakeUIHttp({"ops-a.example": SOURCES_9_0, "ops-b.example": SOURCES_9_1})
+    session_cls, _ = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(common_client, "VCFOpsClient", _Client)
+    installer.install_pak(str(pak), profile="devel", materialization_check=False,
+                          content_check=False, **install_kw)
+    return http, built
+
+
+def test_auth_source_local_flag_logs_in_locally(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, user="admin", password="local-pw",
+                               auth_source="Local")
+    assert http.lookups() == []
+    (login,) = http.logins()
+    assert login[3]["authSourceId"] == "localItem"
+    assert login[3]["authSourceName"] == "Local Account"
+    assert built == ["Local", "Local"]
+    assert "(auth source 'Local' from --auth-source)" in capsys.readouterr().out
+
+
+def test_other_host_falls_to_local(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, host="ops-b.example",
+                               user="admin", password="local-pw")
+    assert http.lookups() == []
+    (login,) = http.logins()
+    assert login[1] == "ops-b.example" and login[3]["authSourceId"] == "localItem"
+    assert built == ["Local", "Local"]
+    out = capsys.readouterr().out
+    assert "(auth source 'Local' from default: --host differs from the profile's host" in out
+    assert "VCFOPS_DEVEL_AUTH_SOURCE='ad' is not used" in out
+
+
+def test_user_alone_keeps_the_profile_source(monkeypatch, tmp_path, capsys):
+    http, built = _wired_login(monkeypatch, tmp_path, user="other@int.example.net",
+                               password="pw2")
+    (login,) = http.logins()
+    assert login[1] == "ops-a.example"
+    assert login[3]["authSourceId"] == next(e["id"] for e in
+                                            __import__("ui_login_fakes").SOURCES_9_0
+                                            if e["name"] == "ad")
+    assert built == ["ad", "ad"]
+    out = capsys.readouterr().out
+    assert "(auth source 'ad' from VCFOPS_DEVEL_AUTH_SOURCE)" in out
+    assert _SECRET_318 not in out
+
+
+@pytest.mark.parametrize("argv", [["install", "x.pak"], ["uninstall", "x"]])
+def test_cli_auth_source_flag_reaches_the_installer(monkeypatch, argv):
+    seen = {}
+    monkeypatch.setattr(installer, "install_pak", lambda **kw: seen.update(kw) or 0)
+    monkeypatch.setattr(installer, "uninstall_pak", lambda **kw: seen.update(kw))
+    assert cli.main(argv + ["--auth-source", "Local"]) == 0
+    assert seen["auth_source"] == "Local"
+    seen.clear()
+    assert cli.main(argv) == 0
+    assert seen["auth_source"] is None
+
+
+@pytest.mark.parametrize("cmd", ["install", "uninstall"])
+def test_help_states_the_auth_source_rule(capsys, cmd):
+    with pytest.raises(SystemExit):
+        cli.main([cmd, "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--auth-source NAME" in out
+    assert "logs in against the profile's AUTH_SOURCE unless --auth-source is given" in out
+    assert "a --host different from the profile's host uses Local" in out
+
+
+# ---------------------------------------------------------------------------
+# Codex P2 on PR #390: the watch and the post-install checks use the source
+# the /ui/ login authenticated as, not the profile string
+# ---------------------------------------------------------------------------
+
+_SOURCES_LOCALIZED = [
+    {"id": "localItem", "name": "Lokale Benutzer", "type": None},
+    {"id": "4d4d7264-0000-4000-8000-0000000000de", "name": "ad",
+     "type": "ACTIVE_DIRECTORY"},
+]
+
+
+@pytest.mark.parametrize("profile_source, user, want", [
+    # A localized local display name: legacy local form, watch "Local".
+    ("Lokale Benutzer", "admin", "Local"),
+    # A case-insensitive directory match: the instance's spelling.
+    ("AD", "svc-ops@int.example.net", "ad"),
+])
+def test_watch_and_post_install_use_the_login_result(monkeypatch, tmp_path, capsys,
+                                                     profile_source, user, want):
+    from ui_login_fakes import FakeUIHttp
+    from vcfcf_common import client as common_client
+    from vcfcf_managementpacks import post_install, post_install_content
+    pak, _hosts, _factory = _two_profiles(monkeypatch, tmp_path)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_USER", user)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_PASSWORD", _SECRET_318)
+    monkeypatch.setenv("VCFOPS_DEVEL_9_1_AUTH_SOURCE", profile_source)
+    http = FakeUIHttp({_HOST_91: _SOURCES_LOCALIZED})
+    session_cls, _ = _real_login_session(http)
+    monkeypatch.setattr(installer, "_UISession", session_cls)
+    monkeypatch.setattr(common_client, "new_session", lambda v: http)
+    built = []
+
+    class _Client:
+        def __init__(self, **kw):
+            built.append(kw["auth_source"])
+
+    monkeypatch.setattr(common_client, "VCFOpsClient", _Client)
+    seen = {}
+    monkeypatch.setattr(post_install, "report_pak_dashboards",
+                        lambda p, **kw: seen.setdefault("dash", kw["auth_source"]) and 0)
+    monkeypatch.setattr(post_install_content, "report_pak_content",
+                        lambda p, **kw: seen.setdefault("content", kw["auth_source"]) and 0)
+    installer.install_pak(str(pak), profile="devel_9_1")
+    (form,) = [c[3] for c in http.logins()]
+    if want == "Local":
+        assert form["authSourceId"] == "localItem"
+        assert form["authSourceName"] == "Local Account"
+    else:
+        assert form["authSourceId"] == _SOURCES_LOCALIZED[1]["id"]
+    # The watch, before and after the install, and both post-install checks.
+    assert built == [want, want]
+    assert seen == {"dash": want, "content": want}
+    assert _SECRET_318 not in capsys.readouterr().err

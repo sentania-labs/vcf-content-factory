@@ -65,33 +65,47 @@ _REPO_ROOT = Path(__file__).parent.parent.parent
 # Live clients
 # ---------------------------------------------------------------------------
 
-def _build_sm_client(host: str, user: str, password: str, verify_ssl: bool):
-    """Build an authenticated VCFOpsClient (suite-api) for super metric calls."""
+def _build_sm_client(host: str, user: str, password: str, verify_ssl: bool,
+                     auth_source: str = "Local"):
+    """Build an authenticated VCFOpsClient (suite-api) for super metric calls.
+
+    ``auth_source`` is the run's source name (issue #318). This client is
+    built before the UI login (and without one when --dashboard-id is
+    given), so it resolves the name with the same anonymous
+    ``getAuthSources`` lookup the login uses (Codex P2 on PR #390): ``Local``
+    for a local spelling or a name that resolves to the local entry, else
+    the source's name as the instance spells it. The lookup posts nothing.
+    """
+    from vcfcf_common.client import new_session
+    from vcfcf_common.ui_login import is_local_source, lookup_suite_source
     from vcfcf_supermetrics.client import VCFOpsClient
+    source = "Local"
+    if not is_local_source(auth_source):
+        source = lookup_suite_source(new_session(verify_ssl), host, auth_source)
     return VCFOpsClient(
-        host=host, username=user, password=password, verify_ssl=verify_ssl
+        host=host, username=user, password=password, verify_ssl=verify_ssl,
+        auth_source=source,
     )
 
 
-def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool):
+def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool,
+                     auth_source: str = "Local"):
     """Build an authenticated /ui/ Struts session for dashboard calls.
 
-    Uses the three-step /ui/ login pattern documented in
-    knowledge/context/api-surface/pak_ui_upload_investigation.md and implemented in
-    vcfcf_managementpacks/installer.py _UISession.login():
+    The shared three-step /ui/ login (``vcfcf_common.ui_login``, the one the
+    pak installer and the dashboard UI client use):
 
       Step 1: GET /ui/login.action?vcf=1      -- seed JSESSIONID
       Step 2: POST /ui/login.action (form)    -- authenticate
       Step 3: GET /ui/index.action (no redir) -- receive OPS_SESSION cookie;
                                                  decode to get csrfToken
 
-    IMPORTANT: Do NOT follow the 302 redirect from index.action.
-    Following it invalidates OPS_SESSION.
+    ``auth_source`` is the run's source name (the CLI passes the profile's
+    AUTH_SOURCE under the --host rule, issue #318); the default is the local
+    account. The Suite API client gets the same source.
 
     Returns (session, host, csrf_token).
     """
-    import base64
-    import json as _json
     import requests
     import urllib3
 
@@ -99,62 +113,19 @@ def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool):
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     from vcfcf_common.client import new_session
+    from vcfcf_common.ui_login import ui_login
 
     # new_session: an explicit verify_ssl=False must beat REQUESTS_CA_BUNDLE (#174).
     s = new_session(verify_ssl)
-
-    # Step 1: seed JSESSIONID
     try:
-        s.get(f"https://{host}/ui/login.action", params={"vcf": "1"})
+        csrf_token = ui_login(s, host, user, password, auth_source)
     except requests.exceptions.ConnectionError as e:
+        # Only the seed GET or the source lookup raise here (ui_login
+        # reports a failure from the POST on itself): nothing was sent.
         raise RuntimeError(
-            f"Cannot connect to https://{host}: {e}. "
+            f"Cannot connect to https://{host} (no credential was sent): {e}. "
             "Check VCFOPS_HOST and network connectivity."
         ) from e
-
-    # Step 2: authenticate with form fields (not JSON)
-    r = s.post(
-        f"https://{host}/ui/login.action",
-        data={
-            "mainAction": "login",
-            "userName": user,
-            "password": password,
-            "authSourceId": "localItem",
-            "authSourceName": "Local Account",
-            "authSourceType": "",
-            "forceLogin": "false",
-            "timezone": "0",
-            "languageCode": "us",
-        },
-    )
-    if r.text.strip() != "ok":
-        raise RuntimeError(
-            f"UI login failed for user '{user}': {r.text!r}. "
-            "Check VCFOPS_USER and VCFOPS_PASSWORD."
-        )
-
-    # Step 3: receive OPS_SESSION cookie (do NOT follow redirect)
-    r = s.get(
-        f"https://{host}/ui/index.action",
-        allow_redirects=False,
-    )
-    ops_cookie = r.cookies.get("OPS_SESSION") or s.cookies.get("OPS_SESSION")
-    if not ops_cookie:
-        raise RuntimeError(
-            "OPS_SESSION cookie not received from /ui/index.action. "
-            "Check credentials and that the account has UI access."
-        )
-    try:
-        ops_data = _json.loads(base64.b64decode(ops_cookie))
-    except Exception as e:
-        raise RuntimeError(f"Failed to decode OPS_SESSION cookie: {e}") from e
-
-    csrf_token = ops_data.get("csrfToken")
-    if not csrf_token:
-        raise RuntimeError(
-            f"csrfToken not found in OPS_SESSION payload. "
-            f"Keys present: {list(ops_data.keys())}"
-        )
 
     return s, host, csrf_token
 
@@ -610,11 +581,13 @@ def list_dashboards(
     password: str,
     verify_ssl: bool,
     folder_filter: str = "",
+    auth_source: str = "Local",
 ) -> int:
     """List dashboards on the live instance. Returns exit code."""
     print(f"Connecting to https://{host} ...")
     try:
-        session, host, csrf_token = _build_ui_client(host, user, password, verify_ssl)
+        session, host, csrf_token = _build_ui_client(host, user, password, verify_ssl,
+                                                     auth_source)
     except Exception as e:
         print(f"ERROR: could not connect: {e}", file=sys.stderr)
         return 1
@@ -680,6 +653,7 @@ def extract_dashboard(
     prefix: str = "",
     dry_run: bool = False,
     yes: bool = False,
+    auth_source: str = "Local",
 ) -> int:
     """Walk a dashboard's dependency graph and emit YAML + manifest.
 
@@ -693,7 +667,7 @@ def extract_dashboard(
 
     # Build clients
     try:
-        sm_client = _build_sm_client(host, user, password, verify_ssl)
+        sm_client = _build_sm_client(host, user, password, verify_ssl, auth_source)
         sm_client.authenticate()
     except Exception as e:
         print(f"ERROR: could not authenticate to suite-api: {e}", file=sys.stderr)
@@ -705,7 +679,8 @@ def extract_dashboard(
     csrf_token = None
     if not dashboard_id:
         try:
-            ui_session, _, csrf_token = _build_ui_client(host, user, password, verify_ssl)
+            ui_session, _, csrf_token = _build_ui_client(host, user, password, verify_ssl,
+                                                         auth_source)
         except Exception as e:
             print(f"ERROR: could not authenticate to UI: {e}", file=sys.stderr)
             return 1

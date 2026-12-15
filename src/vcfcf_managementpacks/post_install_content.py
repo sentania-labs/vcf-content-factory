@@ -321,8 +321,12 @@ def report_pak_content(
     suite_factory: Optional[Callable[..., object]] = None,
     sleep: Callable[[float], None] = time.sleep,
     wait_s: int = CONTENT_WAIT_S,
+    auth_source: str = "Local",
 ) -> int:
-    """Run the post-install content count for one pak and print it."""
+    """Run the post-install content count for one pak and print it.
+
+    ``auth_source`` is the profile's source name; the default factories log
+    in with it, as the installer's /ui/ login did (issue #318)."""
     try:
         inv = _pak_content.read_pak_content_inventory(pak_path)
     except (OSError, zipfile.BadZipFile) as exc:
@@ -336,23 +340,32 @@ def report_pak_content(
 
         def ui_factory(h, u, pw, v):
             return VCFOpsUIClient(host=h, username=u, password=pw,
-                                  auth_source="localItem", verify_ssl=v)
+                                  auth_source=auth_source, verify_ssl=v)
+    logged_in: dict = {}
     if suite_factory is None:
         from vcfcf_common.client import VCFOpsClient
+        from vcfcf_common.ui_login import suite_auth_source
 
         def suite_factory(h, u, pw, v):
-            # Local: the credentials the installer's local-only /ui/ login proved.
+            # The source the UI login below authenticated as, when there is
+            # one (Codex P2 on PR #390); else the installer's resolved name
+            # ("Local" for any local spelling).
+            source = (getattr(logged_in.get("ui"), "suite_source", None)
+                      or suite_auth_source(auth_source))
             return VCFOpsClient(host=h, username=u, password=pw,
-                                auth_source="Local", verify_ssl=v)
+                                auth_source=source, verify_ssl=v)
 
     def _err(msg: str) -> None:
         print(msg, file=sys.stderr)
 
     try:
-        suite = suite_factory(host, user, password, verify_ssl)
+        # The UI login first, so the Suite API client is built from what it
+        # authenticated as (it was built first before Codex P2).
         ui = ui_factory(host, user, password, verify_ssl) if inv.views else None
         if ui is not None:
             ui.login()
+            logged_in["ui"] = ui
+        suite = suite_factory(host, user, password, verify_ssl)
     except Exception as exc:  # noqa: BLE001  advisory when unreadable
         _err(f"WARNING: CONTENT UNCHECKED: could not open a session: {exc}")
         return 0

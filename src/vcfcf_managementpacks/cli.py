@@ -590,6 +590,7 @@ def cmd_install(args) -> int:
         restart_failed=getattr(args, "restart_failed", True),
         allow_stock_ids=getattr(args, "allow_stock_ids", False),
         content_check=not getattr(args, "skip_content_check", False),
+        auth_source=getattr(args, "auth_source", None),
     )
 
 
@@ -905,6 +906,7 @@ def cmd_uninstall(args) -> int:
         wait=args.wait,
         allow_builtin=args.allow_builtin,
         profile=getattr(args, "profile", None),
+        auth_source=getattr(args, "auth_source", None),
     )
     return 0
 
@@ -1331,13 +1333,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--user",
         default=None,
         dest="user",
-        help="admin-privileged username (overrides VCFOPS_USER env var)",
+        help=("admin-privileged username (overrides VCFOPS_USER env var). The user "
+              "logs in against the profile's AUTH_SOURCE unless --auth-source is "
+              "given (or --host names another host, which logs in as Local)"),
     )
     pi.add_argument(
         "--password",
         default=None,
         dest="password",
         help="password (overrides VCFOPS_PASSWORD env var)",
+    )
+    pi.add_argument(
+        "--auth-source",
+        default=None,
+        dest="auth_source",
+        metavar="NAME",
+        help=("auth source to log in against, by name as the instance lists it "
+              "(e.g. Local, ad); overrides VCFOPS_<PROFILE>_AUTH_SOURCE. Without "
+              "it: the profile's AUTH_SOURCE, except that a --host different from "
+              "the profile's host uses Local; --user/--password alone keep the "
+              "profile's source. The login line names the source and where it "
+              "came from (issue #318)"),
     )
     # Backward-compat aliases — kept so existing scripts don't break
     pi.add_argument(
@@ -1527,13 +1543,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--user",
         default=None,
         dest="user",
-        help="admin-privileged username (overrides VCFOPS_USER env var)",
+        help=("admin-privileged username (overrides VCFOPS_USER env var). The user "
+              "logs in against the profile's AUTH_SOURCE unless --auth-source is "
+              "given (or --host names another host, which logs in as Local)"),
     )
     pu.add_argument(
         "--password",
         default=None,
         dest="password",
         help="password (overrides VCFOPS_PASSWORD env var)",
+    )
+    pu.add_argument(
+        "--auth-source",
+        default=None,
+        dest="auth_source",
+        metavar="NAME",
+        help=("auth source to log in against, by name as the instance lists it "
+              "(e.g. Local, ad); overrides VCFOPS_<PROFILE>_AUTH_SOURCE. Without "
+              "it: the profile's AUTH_SOURCE, except that a --host different from "
+              "the profile's host uses Local; --user/--password alone keep the "
+              "profile's source. The login line names the source and where it "
+              "came from (issue #318)"),
     )
     # Backward-compat aliases
     pu.add_argument(

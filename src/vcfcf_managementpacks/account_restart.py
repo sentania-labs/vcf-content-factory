@@ -545,15 +545,17 @@ def pak_adapter_kinds(manifest: Dict[str, str]) -> List[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
-def default_suite_factory(host: str, user: str, password: str, verify_ssl: bool):
-    """Suite API client for the installer's local account.
+def default_suite_factory(host: str, user: str, password: str, verify_ssl: bool,
+                          auth_source: str = "Local"):
+    """Suite API client for the installer's account watch.
 
-    Always ``Local``: the watch runs only after the installer's local-only
-    /ui/ login has proved these credentials as a local account, so the
-    profile's VCFOPS_<P>_AUTH_SOURCE could only make it fail (issue #318).
-    Both move to the profile's source together once the /ui/ login can.
+    ``auth_source`` is the profile's source name (issue #318): the installer
+    passes it, so the watch authenticates against the same source as the
+    /ui/ login it follows. Any local spelling sends the literal ``Local``
+    (review W2); a directory source sends its name (``ad``), never the UI id.
     """
     from vcfcf_common.client import VCFOpsClient
+    from vcfcf_common.ui_login import suite_auth_source
     return VCFOpsClient(host=host, username=user, password=password,
-                        auth_source="Local", verify_ssl=verify_ssl,
-                        auth_timeout=REQUEST_TIMEOUT_S)
+                        auth_source=suite_auth_source(auth_source),
+                        verify_ssl=verify_ssl, auth_timeout=REQUEST_TIMEOUT_S)

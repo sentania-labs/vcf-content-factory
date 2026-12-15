@@ -40,7 +40,7 @@ BACKWARD COMPAT (old names still accepted, emit a deprecation warning):
 """
 from __future__ import annotations
 
-import base64
+import functools
 import json
 import os
 import sys
@@ -212,6 +212,7 @@ def _resolve_credentials(
     user: Optional[str],
     password: Optional[str],
     profile: Optional[str] = None,
+    auth_source: Optional[str] = None,
 ) -> Tuple[str, str, str, bool, "ProfileAuth"]:
     """Resolve host/user/password/verify_ssl from args then the active credential profile.
 
@@ -223,10 +224,14 @@ def _resolve_credentials(
     Returns (host, user, password, verify_ssl, auth).  Calls _abort() if any
     required value is missing after all sources are tried.
 
-    ``auth`` is the profile's VCFOPS_<PROFILE>_AUTH_SOURCE and the profile
-    name (:class:`ProfileAuth`), for the issue #318 warning only: the /ui/
-    login is local-only, so nothing this module sends uses it. Unset, or a
-    profile that does not resolve, gives ``Local``.
+    ``auth`` (:class:`ProfileAuth`) is the auth source the /ui/ login, the
+    account watch and the post-install checks all use (issue #318), chosen
+    by :func:`vcfcf_common.ui_login.choose_auth_source` (review B1):
+    ``auth_source`` (--auth-source) wins; a ``host`` (--host) that differs
+    from the profile's host does not inherit the profile's source and gets
+    ``Local``; otherwise the profile's VCFOPS_<PROFILE>_AUTH_SOURCE (also
+    when only --user/--password are given); else ``Local``. ``auth.origin``
+    says which, for the login line.
 
     verify_ssl reflects the profile's VCFOPS_<PROFILE>_VERIFY_SSL setting
     (parsed by resolve_profile_credentials — falsey values "false" / "0" /
@@ -238,20 +243,34 @@ def _resolve_credentials(
     from vcfcf_common._env import load_dotenv, resolve_profile_credentials
     load_dotenv()
 
+    from vcfcf_common.ui_login import choose_auth_source
+
     # Resolve profile credentials as the fallback layer.
     profile_verify_ssl = True  # safe default: verify unless told otherwise
-    auth = ProfileAuth("Local", (profile or "").strip().lower())
+    profile_name = (profile or "").strip().lower()
+    profile_source = ""
     try:
         creds = resolve_profile_credentials(profile, default="devel")
         profile_host = creds.host
         profile_user = creds.user
         profile_password = creds.password
         profile_verify_ssl = creds.verify_ssl
-        auth = ProfileAuth((creds.auth_source or "").strip() or "Local",
-                           creds.profile_name)
+        profile_name = creds.profile_name
+        # resolve_profile_credentials fills an unset AUTH_SOURCE with
+        # "Local"; only a set variable is "from the profile" on the login line.
+        if os.environ.get(f"VCFOPS_{profile_name.upper()}_AUTH_SOURCE", "").strip():
+            profile_source = (creds.auth_source or "").strip()
     except ValueError as e:
         _warn(f"Could not resolve profile credentials: {e}")
         profile_host = profile_user = profile_password = ""
+    source, origin = choose_auth_source(
+        profile_source=profile_source,
+        profile_var=(f"VCFOPS_{profile_name.upper()}_AUTH_SOURCE" if profile_name
+                     else "the profile's AUTH_SOURCE"),
+        profile_host=profile_host, host_flag=host, source_flag=auth_source)
+    auth = ProfileAuth(source, profile_name, origin,
+                       bool((host or "").strip() or (user or "").strip()
+                            or (auth_source or "").strip()))
 
     # CLI flags override profile values.
     host = (host or "").strip() or profile_host
@@ -276,49 +295,48 @@ def _resolve_credentials(
 
 
 class ProfileAuth(NamedTuple):
-    """The profile's auth source and the profile it came from (issue #318).
-    Carries no credential."""
+    """The auth source a run uses and the profile it came from (issue #318).
+    ``origin``: where the source came from (``--auth-source``, the profile
+    variable, or ``default``); ``overridden``: whether --host, --user or
+    --auth-source was given. Carries no credential."""
     source: str
     profile: str
+    origin: str = "default"
+    overridden: bool = False
 
     @property
     def is_local(self) -> bool:
-        return (self.source or "").strip().lower() in ("", "local")
+        from vcfcf_common.ui_login import is_local_source
+        return is_local_source(self.source)
+
+    @property
+    def suite_source(self) -> str:
+        """The Suite API ``authSource`` for this profile: ``Local`` for any
+        local spelling, else the source name (never the UI id)."""
+        from vcfcf_common.ui_login import suite_auth_source
+        return suite_auth_source(self.source)
 
 
-# Every session this module opens authenticates as a LOCAL account: the /ui/
-# login form sends authSourceId=localItem, and the account watch reuses the
-# credentials that login just proved, so it sends authSource "Local" too. The
-# two move to the profile's source together, once the /ui/ login payload for a
-# non-local source is known (issue #318;
-# knowledge/context/wire-formats/auth_source_wire_formats.md).
-WATCH_NOTE = (" (Suite API auth source 'Local', the local account the /ui/ "
-              "login used)")
+
+# Every session one install opens authenticates against the profile's auth
+# source (issue #318): the /ui/ login resolves the source name to its id on
+# the target (vcfcf_common.ui_login), and the account watch and the
+# post-install checks pass the same name to the Suite API, so the watch runs
+# exactly when the login it follows succeeded. A Local profile is unchanged.
+def _watch_note(suite_source: str) -> str:
+    """Added to the account watch's failure lines when the Suite API session
+    is not Local: the source it used. Empty for Local."""
+    return "" if suite_source == "Local" else f" (Suite API auth source {suite_source!r})"
 
 
-def _warn_ui_login_is_local(auth: ProfileAuth, user: str, *,
-                            account_watch: bool, outcome: str) -> None:
-    """Say, before the /ui/ login, that a non-Local profile's auth source is
-    not used by this command (issue #318).
-
-    ``account_watch``: whether this run will open the post-install account
-    watch. ``outcome``: what a failed login means ("nothing is installed or
-    changed"). Names no credential.
-    """
-    var = (f"VCFOPS_{auth.profile.upper()}_AUTH_SOURCE" if auth.profile
-           else "the profile's AUTH_SOURCE")
-    msg = (
-        f"Profile {auth.profile!r} sets auth source {auth.source!r} ({var}), "
-        f"and this command does not use it: its /ui/ login supports only a "
-        f"local account, so it will attempt a LOCAL login as {user!r}. If that "
-        f"is not a local account the login fails and {outcome} (issue #318)."
-    )
-    if account_watch:
-        msg += (
-            " After the install the account watch runs as that same local "
-            "account (Suite API auth source 'Local')."
-        )
-    _warn(msg)
+def _source_label(auth: ProfileAuth) -> str:
+    """`` (auth source 'ad' from VCFOPS_P_AUTH_SOURCE)`` on the login line:
+    the source and where it came from, for a non-Local source or whenever
+    --host, --user or --auth-source was given (review B1). A plain Local
+    profile run prints nothing new."""
+    if auth.is_local and not auth.overridden:
+        return ""
+    return f" (auth source {auth.source!r} from {auth.origin})"
 
 
 # ---------------------------------------------------------------------------
@@ -447,18 +465,25 @@ class _UISession:
     """
 
     def __init__(self, host: str, user: str, password: str,
-                 verify_ssl: bool = True):
+                 verify_ssl: bool = True, auth_source: str = "Local"):
         self._host = host
         self._user = user
         self._password = password
         self._verify_ssl = verify_ssl
+        # The profile's source NAME (issue #318); ui_login resolves it to the
+        # source's id on this host at each login.
+        self._auth_source = auth_source
         self._session: Optional[requests.Session] = None
         self._csrf: Optional[str] = None
+        #: The Suite API source the login authenticated as ("Local", or the
+        #: source's name as the instance spells it); None before login().
+        self.suite_source: Optional[str] = None
 
     def login(self) -> None:
         """Three-step /ui/ login: JSESSIONID seed → credentials → OPS_SESSION CSRF.
 
-        Step 1:  GET /ui/login.action?vcf=1 to seed JSESSIONID scoped to /ui.
+        Step 1:  GET /ui/login.action?vcf=1 to seed JSESSIONID scoped to /ui;
+                 for a non-local auth source, getAuthSources resolves its id.
         Step 2:  POST /ui/login.action with full credential form.
         Step 3:  GET /ui/index.action (no redirect) to receive OPS_SESSION cookie;
                  decode base64(OPS_SESSION) and extract csrfToken.
@@ -471,70 +496,27 @@ class _UISession:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         from vcfcf_common.client import new_session
+        from vcfcf_common.ui_login import login as ui_login
 
         # new_session: an explicit verify_ssl=False must beat REQUESTS_CA_BUNDLE (#174).
         s = new_session(self._verify_ssl)
-
-        # Step 1: seed JSESSIONID
+        # The shared /ui/ login (issue #318): a non-local source is resolved
+        # to its id on this host before any credential is posted. Its
+        # UILoginError is a RuntimeError, the type every caller handles.
         try:
-            s.get(f"https://{self._host}/ui/login.action", params={"vcf": "1"})
+            result = ui_login(s, self._host, self._user, self._password,
+                              self._auth_source)
         except requests.exceptions.ConnectionError as e:
+            # Only the seed GET or the source lookup raise here (ui_login
+            # reports a failure from the POST on itself): nothing was sent.
             raise RuntimeError(
-                f"Cannot connect to {self._host}: {e}. "
+                f"Cannot connect to {self._host} (no credential was sent): {e}. "
                 f"Check VCFOPS_HOST and network connectivity."
             ) from e
 
-        # Step 2: authenticate
-        r = s.post(
-            f"https://{self._host}/ui/login.action",
-            data={
-                "mainAction": "login",
-                "userName": self._user,
-                "password": self._password,
-                "authSourceId": "localItem",
-                "authSourceName": "Local Account",
-                "authSourceType": "",
-                "forceLogin": "false",
-                "timezone": "0",
-                "languageCode": "us",
-            },
-        )
-        if r.text.strip() != "ok":
-            raise RuntimeError(
-                f"UI login failed for user '{self._user}': {r.text!r}. "
-                f"Check VCFOPS_USER and VCFOPS_PASSWORD."
-            )
-
-        # Step 3: get OPS_SESSION cookie (do NOT follow redirect)
-        r = s.get(
-            f"https://{self._host}/ui/index.action",
-            allow_redirects=False,
-        )
-        ops_cookie = (
-            r.cookies.get("OPS_SESSION")
-            or s.cookies.get("OPS_SESSION")
-        )
-        if not ops_cookie:
-            raise RuntimeError(
-                "OPS_SESSION cookie not received from /ui/index.action. "
-                "Check credentials and that the account has UI access."
-            )
-        try:
-            ops_data = json.loads(base64.b64decode(ops_cookie))
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to decode OPS_SESSION cookie: {e}"
-            ) from e
-
-        csrf = ops_data.get("csrfToken")
-        if not csrf:
-            raise RuntimeError(
-                f"csrfToken not found in OPS_SESSION payload. "
-                f"Keys present: {list(ops_data.keys())}"
-            )
-
         self._session = s
-        self._csrf = csrf
+        self._csrf = result.csrf_token
+        self.suite_source = result.suite_source
 
     def logout(self) -> None:
         """Clean logout from /ui/ session."""
@@ -1192,6 +1174,7 @@ def install_pak(
     suite_factory=None,
     allow_stock_ids: bool = False,
     content_check: bool = True,
+    auth_source: Optional[str] = None,
 ) -> int:
     """Install a .pak file onto a VCF Ops instance via the /ui/ SPA Struts layer.
 
@@ -1270,12 +1253,15 @@ def install_pak(
     _preflight_stock_ids(p, allow_stock_ids)
 
     host, user, password, profile_verify_ssl, auth = _resolve_credentials(
-        host, user, password, profile=profile
+        host, user, password, profile=profile, auth_source=auth_source
     )
-    # Issue #318: the profile's auth source is not used (see WATCH_NOTE); a
-    # non-Local one is warned before the /ui/ login and named on the watch's
-    # failure lines. A Local profile prints nothing new.
-    watch_note = "" if auth.is_local else WATCH_NOTE
+    # Issue #318: the /ui/ login, the account watch and the post-install
+    # checks all use the profile's auth source; a non-Local one is named on
+    # the login line and on the watch's failure lines. A Local profile prints
+    # nothing new.
+    # The Suite API source is the one the /ui/ login authenticated as
+    # (Codex P2 on PR #390): set after the login below.
+    default_suite = suite_factory is default_suite_factory
     # CLI --skip-ssl-verify forces skip; profile VERIFY_SSL=false also forces skip.
     # An explicit CLI flag takes precedence but the profile fills in when no flag
     # was passed.  Default (no flag, no profile setting) is to verify SSL.
@@ -1296,22 +1282,28 @@ def install_pak(
     adapter_kinds = pak_adapter_kinds(manifest)
 
     # UI session login
-    if not auth.is_local:
-        _warn_ui_login_is_local(
-            auth, user,
-            account_watch=bool(wait and restart_failed and adapter_kinds),
-            outcome="nothing is installed or changed")
-    _info(f"[2/6] Authenticating to /ui/ on {host} as {user!r} ...")
+    _info(f"[2/6] Authenticating to /ui/ on {host} as {user!r}"
+          f"{_source_label(auth)} ...")
     ui = _UISession(
         host=host,
         user=user,
         password=password,
         verify_ssl=effective_verify_ssl,
+        auth_source=auth.source,
     )
     try:
         ui.login()
     except RuntimeError as e:
         _abort(str(e))
+    # Every Suite API session and post-install check from here on uses the
+    # source the login authenticated as: "Local" when the name resolved to
+    # the local entry (a localized display name included), else the
+    # instance's spelling of the source (Codex P2 on PR #390).
+    suite_source = getattr(ui, "suite_source", None) or auth.suite_source
+    watch_note = _watch_note(suite_source)
+    if default_suite:
+        suite_factory = functools.partial(default_suite_factory,
+                                          auth_source=suite_source)
 
     try:
         # Unsigned-pak preflight (issue #216): stop before uploading when the
@@ -1487,11 +1479,6 @@ def install_pak(
               "collector or Cloud Proxy, check each account's state and start "
               "any the install left FAILED.")
     elif adapter_kinds:
-        if not auth.is_local:
-            _warn(f"Account watch: runs as {user!r}, the local account the /ui/ "
-                  f"login used (Suite API auth source 'Local'); profile "
-                  f"{auth.profile!r}'s auth source {auth.source!r} is not used "
-                  f"(issue #318).")
         try:
             suite = suite_factory(host, user, password, effective_verify_ssl)
         except Exception as e:  # noqa: BLE001  reported, install not in doubt
@@ -1511,7 +1498,7 @@ def install_pak(
         dashboards_rc = report_pak_dashboards(
             p, host=host, user=user, password=password,
             verify_ssl=effective_verify_ssl, wait_s=materialization_wait,
-            summary_rebind=summary_rebind,
+            summary_rebind=summary_rebind, auth_source=suite_source,
         )
     content_rc = 0
     if content_check:
@@ -1522,7 +1509,7 @@ def install_pak(
 
         content_rc = report_pak_content(
             p, host=host, user=user, password=password,
-            verify_ssl=effective_verify_ssl,
+            verify_ssl=effective_verify_ssl, auth_source=suite_source,
         )
     return content_rc or dashboards_rc or accounts_rc
 
@@ -1542,6 +1529,7 @@ def uninstall_pak(
     poll_interval: int = POLL_INTERVAL,
     poll_timeout: int = POLL_TIMEOUT,
     profile: Optional[str] = None,
+    auth_source: Optional[str] = None,
 ) -> None:
     """Uninstall a management pack from a VCF Ops instance.
 
@@ -1567,23 +1555,22 @@ def uninstall_pak(
     Credentials resolve order: CLI flags > active credential profile env vars.
     """
     host, user, password, profile_verify_ssl, auth = _resolve_credentials(
-        host, user, password, profile=profile
+        host, user, password, profile=profile, auth_source=auth_source
     )
     # CLI --skip-ssl-verify forces skip; profile VERIFY_SSL=false also forces skip.
     # An explicit CLI flag takes precedence but the profile fills in when no flag
     # was passed.  Default (no flag, no profile setting) is to verify SSL.
     effective_verify_ssl = not (skip_ssl_verify or not profile_verify_ssl)
 
-    # Step 1: UI session login (local-only; issue #318)
-    if not auth.is_local:
-        _warn_ui_login_is_local(auth, user, account_watch=False,
-                                outcome="nothing is removed")
-    _info(f"[1/5] Authenticating to /ui/ on {host} as {user!r} ...")
+    # Step 1: UI session login (the profile's auth source; issue #318)
+    _info(f"[1/5] Authenticating to /ui/ on {host} as {user!r}"
+          f"{_source_label(auth)} ...")
     ui = _UISession(
         host=host,
         user=user,
         password=password,
         verify_ssl=effective_verify_ssl,
+        auth_source=auth.source,
     )
     try:
         ui.login()

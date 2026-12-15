@@ -22,6 +22,7 @@ it aborts with a clear error naming the missing variable.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 
@@ -64,11 +65,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     conn.add_argument(
         "--user", metavar="USER",
-        help="VCF Ops username (overrides profile VCFOPS_<P>_USER)",
+        help=("VCF Ops username (overrides profile VCFOPS_<P>_USER). The user logs "
+              "in against the profile's AUTH_SOURCE unless --auth-source is given "
+              "(or --host names another host, which logs in as Local)"),
     )
     conn.add_argument(
         "--password", metavar="PASSWORD",
         help="VCF Ops password (overrides profile VCFOPS_<P>_PASSWORD)",
+    )
+    conn.add_argument(
+        "--auth-source", metavar="NAME", dest="auth_source", default=None,
+        help=("auth source to log in against, by name as the instance lists it "
+              "(e.g. Local, ad); overrides VCFOPS_<P>_AUTH_SOURCE. Without it: the "
+              "profile's AUTH_SOURCE, except that a --host different from the "
+              "profile's host uses Local; --user/--password alone keep the "
+              "profile's source (issue #318)"),
     )
     conn.add_argument(
         "--no-verify-ssl", action="store_true",
@@ -345,16 +356,20 @@ def _add_dashboard_flags(p: argparse.ArgumentParser) -> None:
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
-def _resolve_credentials(args) -> tuple[str, str, str, bool]:
+def _resolve_credentials(args) -> tuple[str, str, str, bool, str]:
     """Resolve host/user/password from flags then the active credential profile.
 
-    Returns (host, user, password, verify_ssl).
+    Returns (host, user, password, verify_ssl, auth_source). The auth source
+    follows :func:`vcfcf_common.ui_login.choose_auth_source` (issue #318):
+    --auth-source, else Local when --host differs from the profile's host,
+    else the profile's AUTH_SOURCE, else Local.
     Aborts with a clear error if any required value is missing.
 
     CLI flags (--host / --user / --password) take priority over profile values.
     Profile is resolved from --profile flag > VCFOPS_PROFILE env var > "devel".
     """
     from vcfcf_common._env import load_dotenv, resolve_profile_credentials
+    from vcfcf_common.ui_login import choose_auth_source, is_local_source
     load_dotenv()
 
     profile = getattr(args, "profile", None)
@@ -364,6 +379,10 @@ def _resolve_credentials(args) -> tuple[str, str, str, bool]:
         profile_user = creds.user
         profile_password = creds.password
         profile_verify_ssl = creds.verify_ssl
+        profile_var = f"VCFOPS_{creds.profile_name.upper()}_AUTH_SOURCE"
+        # An unset variable resolves to "Local"; only a set one is the profile's.
+        profile_source = ((creds.auth_source or "").strip()
+                          if os.environ.get(profile_var, "").strip() else "")
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
@@ -392,7 +411,14 @@ def _resolve_credentials(args) -> tuple[str, str, str, bool]:
             file=sys.stderr,
         )
         sys.exit(1)
-    return host, user, password, verify_ssl
+    flag_source = getattr(args, "auth_source", None)
+    auth_source, origin = choose_auth_source(
+        profile_source=profile_source, profile_var=profile_var,
+        profile_host=profile_host, host_flag=args.host, source_flag=flag_source)
+    if (not is_local_source(auth_source) or (args.host or "").strip()
+            or (args.user or "").strip() or (flag_source or "").strip()):
+        print(f"Auth source: {auth_source!r} from {origin}")
+    return host, user, password, verify_ssl, auth_source
 
 
 def cmd_extract_dashboard(args) -> int:
@@ -419,13 +445,14 @@ def cmd_extract_dashboard(args) -> int:
         )
         return 1
 
-    host, user, password, verify_ssl = _resolve_credentials(args)
+    host, user, password, verify_ssl, auth_source = _resolve_credentials(args)
 
     return extract_dashboard(
         host=host,
         user=user,
         password=password,
         verify_ssl=verify_ssl,
+        auth_source=auth_source,
         dashboard_id=args.dashboard_id or None,
         dashboard_name=args.dashboard_name or None,
         bundle_slug=args.bundle_slug,
@@ -473,12 +500,13 @@ def cmd_list_dashboards(args) -> int:
     """Handler for: python -m vcfcf_extractor list-dashboards ..."""
     from .extractor import list_dashboards
 
-    host, user, password, verify_ssl = _resolve_credentials(args)
+    host, user, password, verify_ssl, auth_source = _resolve_credentials(args)
     return list_dashboards(
         host=host,
         user=user,
         password=password,
         verify_ssl=verify_ssl,
+        auth_source=auth_source,
         folder_filter=getattr(args, "folder", None) or "",
     )
 

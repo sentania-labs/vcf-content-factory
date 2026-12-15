@@ -1117,12 +1117,24 @@ def _resolve_view_ids(
     return resolved
 
 
-def _session_user(profile, default) -> str | None:
+def _session_user(profile, default, suite_source: str | None = None) -> str | None:
     """The ``/api/auth/currentuser`` account of the profile, the one identity
     a listed dashboard ``owner`` is compared with (``cleanup-legacy-prefix``
-    uses the same call). None when it cannot be read."""
+    uses the same call). None when it cannot be read.
+
+    ``suite_source``: the source the UI login authenticated as
+    (``VCFOpsUIClient.suite_source``); used in place of the profile's
+    AUTH_SOURCE string, so a name the login resolved to the local entry
+    reaches the Suite API as ``Local`` (Codex P2 on PR #390)."""
     try:
-        client = VCFOpsClient.from_env(profile=profile, default_profile=default)
+        if suite_source:
+            from vcfcf_common._env import resolve_profile_credentials
+            creds = resolve_profile_credentials(profile, default=default)
+            client = VCFOpsClient(host=creds.host, username=creds.user,
+                                  password=creds.password, auth_source=suite_source,
+                                  verify_ssl=creds.verify_ssl)
+        else:
+            client = VCFOpsClient.from_env(profile=profile, default_profile=default)
         name = current_user_name(get_current_user(client), default="")
         return name or None
     except Exception:  # noqa: BLE001 - reported by the caller as unknown
@@ -1196,7 +1208,8 @@ def cmd_delete_dashboard(args) -> int:
         if not targets:
             print("nothing to delete", file=sys.stderr)
             return 1
-        session_user = _session_user(profile, default)
+        session_user = _session_user(profile, default,
+                                     getattr(ui, "suite_source", None))
         who = (repr(session_user) if session_user else
                f"{ui.username!r} (session user unreadable from /api/auth/currentuser; "
                f"listed owners are not compared)")
