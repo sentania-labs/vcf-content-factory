@@ -150,7 +150,7 @@ def cmd_sync(args) -> int:
         return 1
     # Counters short of total: objects the importer dropped without a word.
     print_import_count_warnings(result)
-    shortfall = import_shortfall_errors(result)
+    shortfall = import_shortfall_errors(result, None, True, {"REPORT_DEFINITIONS": len(defs)})
     for msg in shortfall:
         print(f"ERROR: IMPORT SHORTFALL: {msg}", file=sys.stderr)
     return 1 if shortfall else 0

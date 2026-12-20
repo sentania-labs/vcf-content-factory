@@ -108,7 +108,7 @@ class FakeUI:
         ids = {t[0] for t in targets}
         self.dashboards = [d for d in self.dashboards
                            if not (d["id"] in ids and d["id"] in self.deletable)]
-        return {}
+        return 200  # install.py's UIClient.delete_dashboards returns the status
 
     def login(self):
         pass
@@ -151,9 +151,9 @@ def test_non_owner_survivor_is_a_failure_not_deleted(install_mod, capsys):
     assert len(warnings) == 1
     w = warnings[0]
     assert w.startswith(f"Dashboard NOT DELETED: '[VCF CF] A' ({U1}, owner=other-admin) "
-                        "still listed after the delete (the server answered 200); likely cause: ")
-    assert ("listed owner 'other-admin' differs from session user 'admin'; on 9.1.1 only "
-            "the owner's delete deletes (8.18.7 and 9.0.2 not measured)") in w
+                        "still listed after the delete (the delete answered HTTP 200); likely cause: ")
+    assert ("listed owner 'other-admin' differs from session user 'admin'; only "
+            "the owner's delete deletes (measured on 8.18.7, 9.0.2 and 9.1.1)") in w
     assert ("Delete it in the VCF Operations UI (Manage Dashboards) signed in as "
             "'other-admin', then run the uninstall again") in w
     assert "Run the uninstall signed in as" not in w  # the uninstall refuses non-admin
@@ -173,7 +173,61 @@ def test_survivor_owned_by_session_user_says_cause_unknown(install_mod):
     ui = FakeUI([_d(U1, "[VCF CF] A", owner="admin")], deletable=[])
     (w,) = _run(install_mod, ui, ["[VCF CF] A"])
     assert ("cause unknown: the listed owner is the session user 'admin', whose delete "
-            "deletes on 9.1.1") in w
+            "deletes on 9.0.2 and 9.1.1") in w
+
+
+class _HtmlSession:
+    """deleteTab answers 200 text/html (an owner's delete that worked on
+    9.0.2, 2026-12-14 non-owner note section 4); *deletes* says whether it
+    really removed the dashboard."""
+
+    def __init__(self, ui, deletes):
+        self.ui, self.deletes = ui, deletes
+
+    def post(self, url, data=None, **kw):
+        assert data["mainAction"] == "deleteTab"
+        ids = [t["tabId"] for t in json.loads(data["tabIds"])]
+        if self.deletes:
+            self.ui.dashboards = [d for d in self.ui.dashboards if d["id"] not in ids]
+
+        def _no_json():
+            raise ValueError("Expecting value: line 1 column 1 (char 0)")
+        return SimpleNamespace(status_code=200, headers={"Content-Type": "text/html;charset=UTF-8"},
+                               text="<html><body>ok</body></html>", json=_no_json,
+                               raise_for_status=lambda: None)
+
+
+@pytest.mark.parametrize("deletes", [True, False], ids=["gone", "still-listed"])
+def test_an_html_200_answer_is_judged_by_the_relist(install_mod, capsys, deletes):
+    """The delete's verdict comes from the re-list, never from the answer's
+    content type: the shipped UIClient.delete_dashboards with an HTML 200."""
+    listing = FakeUI([_d(U1, "[VCF CF] A", owner="admin")], deletable=[])
+    ui = install_mod.UIClient("ops.example.test", "admin", "placeholder")
+    ui._session = _HtmlSession(listing, deletes)
+    ui._csrf_token = "csrf"
+    ui.list_dashboards = listing.list_dashboards
+    warnings = _run(install_mod, ui, ["[VCF CF] A"])
+    out = capsys.readouterr().out
+    if deletes:
+        assert warnings == []
+        assert "  OK  Deleted (gone from the listing): [VCF CF] A" in out
+    else:
+        assert len(warnings) == 1
+        assert warnings[0].startswith(f"Dashboard NOT DELETED: '[VCF CF] A' ({U1}, owner=admin) "
+                                      "still listed after the delete (the delete answered HTTP 200)")
+    assert "batch delete failed" not in out
+
+
+def test_factory_delete_accepts_an_html_200(monkeypatch):
+    """The factory client too: an HTML 200 is not a failed delete."""
+    listing = FakeUI([_d(U1, "[VCF CF] A")], deletable=[])
+    ui = VCFOpsUIClient.__new__(VCFOpsUIClient)
+    ui._host = "ops.example.test"
+    session = _HtmlSession(listing, True)
+    monkeypatch.setattr(ui, "_require_auth", lambda: (session, "csrf"), raising=False)
+    monkeypatch.setattr(ui, "list_dashboards_strict", listing.list_dashboards, raising=False)
+    res = ui.delete_dashboards_verified([(U1, "[VCF CF] A")], before=[_d(U1, "[VCF CF] A")])
+    assert res.deleted == [(U1, "[VCF CF] A")] and res.remaining == []
 
 
 def test_survivor_with_unreadable_session_user(install_mod):
@@ -393,6 +447,11 @@ PS_CASES = [
     # W1: two copies, two owners.
     {"dashboards": [_d(U1, "[VCF CF] A"), _d(U2, "[VCF CF] A", owner="ops-team")],
      "deletable": [U1, U2], "names": ["[VCF CF] A"], "session_user": "admin"},
+    # 2026-12-14 review W6: an HTML 200 answer, deleted and not deleted.
+    {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [U1],
+     "names": ["[VCF CF] A"], "session_user": "admin", "delete_answer": "html"},
+    {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [],
+     "names": ["[VCF CF] A"], "session_user": "admin", "delete_answer": "html"},
 ] + [
     # W2: a 'dashboards' value that is not a list, before and after the delete.
     {"dashboards": [_d(U1, "[VCF CF] A")], "deletable": [U1], "names": ["[VCF CF] A"],

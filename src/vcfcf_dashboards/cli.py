@@ -601,7 +601,7 @@ def cmd_sync(args) -> int:
     # and 9.0.2 when a dashboard carries an unknown widget type). An error.
     # Error severity only for DASHBOARDS (the measured type); the rest warn.
     shortfalls = import_shortfalls(result)
-    short_errors = import_shortfall_errors(result)
+    short_errors = import_shortfall_errors(result, None, True, {"VIEW_DEFINITIONS": len(views)})
     short_rc = 1 if short_errors else 0
     for msg in short_errors:
         print(f"ERROR: IMPORT SHORTFALL: {msg}", file=sys.stderr)

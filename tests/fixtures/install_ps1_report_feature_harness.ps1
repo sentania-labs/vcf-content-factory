@@ -47,7 +47,12 @@ $want = @(
     "Get-RfFloorSentence", "Test-RfRefusedOn", "Get-RfFirstThree", "Remove-RfElement", "Get-ReportFeaturePlan",
     "Test-ReportsHaveFeatures", "Invoke-ReportFeaturePreflight", "Install-Reports",
     "Add-ImportShortfalls", "Get-ImportCountFindings", "ConvertTo-WholeCount",
-    "Get-ImportShortfallMessage", "Get-ImportUninterpretableMessage")
+    "Get-ImportShortfallMessage", "Get-ImportUninterpretableMessage",
+    "Get-StateWord", "Get-ImportStateMessage", "Get-ImportNotImportedMessage", "Get-ImportTypeVerdict", "Add-ImportUnconfirmed", "Get-ViewDefCount",
+    # 2026-12-14 review: one shape table, judged against the count sent
+    "Get-EntryCounts", "Get-StateKey", "Test-ShapeCounter", "Get-StrictImportShape", "Get-TailText",
+    "Get-StrictCounts", "Get-StrictImportVerdict", "Get-CtxLicenseHint", "Add-ImportVerdict",
+    "Get-ViewsNotImportedMessage", "Get-LostImportReason", "Get-AttentionHeading", "Get-AttentionDoneLine")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -66,7 +71,8 @@ $assignments = $ast.FindAll({
 }, $true)
 foreach ($a in $assignments) {
     $left = $a.Left.Extent.Text
-    if ($left -eq '$script:FeatureOmittedPrefix' -or $left -like '$script:Shortfall*') {
+    if ($left -eq '$script:FeatureOmittedPrefix' -or $left -like '$script:Shortfall*' -or
+        $left -eq '$script:UnconfirmedPrefix') {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }
@@ -95,7 +101,12 @@ function New-ReportsZip {
 }
 function Import-ContentZip {
     param($ZipBytes, $Label)
-    return [pscustomobject]@{ state = "FINISHED"; summaries = @() }
+    # A healthy import of every report sent (the measured shape; install.py's
+    # stub answers the same).
+    $n = ([regex]::Matches([string]$script:SentXml, "<ReportDef ")).Count
+    return [pscustomobject]@{ state = "FINISHED"; operationSummaries = @(
+        [pscustomobject]@{ contentType = "REPORT_DEFINITIONS"; total = $n; imported = $n
+            skipped = 0; failed = 0; state = "FINISHED" }) }
 }
 
 function Get-InfoLines([scriptblock]$Block) {
