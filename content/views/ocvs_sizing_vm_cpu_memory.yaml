@@ -10,7 +10,7 @@ description: >
   the latest value. An empty value renders as -. The first CSV column is always Name. Intended
   for CSV export. The Cluster and Host columns are empty for VMs outside a cluster or not
   placed on a host. Powered-off VMs and templates stay in the list with empty performance
-  cells. Join to the VM Config and Capacity and VM Storage Performance views on Name.
+  cells. Join the three VM views on vCenter plus VM MOID: VM names are not unique, the MOID is unique within one vCenter.
 
 subject:
   adapter_kind: VMWARE
@@ -23,6 +23,18 @@ time_window:
   count: 30
 
 columns:
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|MOID
+    display_name: "VM MOID"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
   - attribute: summary|parentCluster
     display_name: "Cluster"
     unit: ""

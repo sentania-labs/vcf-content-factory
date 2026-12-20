@@ -23,3 +23,5 @@ A report template a customer runs against one compute cluster to get the OCVS si
 - Output formats: csv only. A real run measured that with csv + pdf every run ended COMPLETED_PARTIALLY and the PDF was 0 bytes on 9.0.2 and 9.1.1; the CSV is the deliverable.
 - Must import on 8.18 and 9.x: use only template features at or below the measured 8.18 floor.
 - The description tells the customer to run on the target cluster and choose CSV, and states the measured CSV shape: one file, the nine sections one after another in the order above, each with its own header row and a blank line between them, no section titles, first column `Name`, an empty value is `-`, numbers carry thousands separators and no unit (the unit is in the header), statistics cover the 5-minute samples that exist in the last 30 days.
+
+- The three VM sections (4, 5, 6) join on vCenter plus VM MOID (their first two columns), not on Name: VM names are not unique. Each carries `summary|parentVcenter` and `summary|MOID`; the MOID is unique within one vCenter.

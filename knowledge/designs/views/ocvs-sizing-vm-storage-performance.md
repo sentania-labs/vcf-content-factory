@@ -2,7 +2,7 @@
 
 - **Type:** view
 - **Slug:** ocvs-sizing-vm-storage-performance
-- **Authored YAML:** views/ocvs_sizing_vm_storage_performance.yaml (42 columns)
+- **Authored YAML:** views/ocvs_sizing_vm_storage_performance.yaml (44 columns)
 - **Date:** 2026-12-15
 - **Status:** drafted
 
@@ -18,7 +18,9 @@
 
 Revised 2026-12-15 after a measured report run: a list view returns only its first 50 declared columns, so no view may declare more than 50 and the wide extracts are split in two. Statistics are computed over the raw 5-minute samples that exist in the last 30 days (fewer days of 5-minute data means the statistic covers only those days); empty values render as `-`; the first CSV column is always `Name`.
 
-Subject: `VMWARE` / `VirtualMachine`. Per-VM disk throughput, IOPS and latency for block volume sizing. First columns after Name: cluster, host, power state.
+Subject: `VMWARE` / `VirtualMachine`. Per-VM disk throughput, IOPS and latency for block volume sizing. Join key (added 2026-12-20, PR #397 review): the first two declared columns, before Cluster, are `summary|parentVcenter` ("vCenter") and `summary|MOID` ("VM MOID"), both string properties, populated on every VM on 8.18.7, 9.0.2 and 9.1.1 including templates and powered-off VMs. VM names are not unique (recon found 4 duplicated names on each of two lab instances), so the three VM views join on vCenter plus VM MOID (unique within one vCenter), not on Name.
+
+First columns after Name: cluster, host, power state.
 
 The per-VM IOPS and latency key that carries data differs by environment, and the customer's Operations version is unknown (probably 8.18, unmeasured), so the view carries every stock candidate and the consumer uses the populated family. Headers name the source. Do not add families together.
 
