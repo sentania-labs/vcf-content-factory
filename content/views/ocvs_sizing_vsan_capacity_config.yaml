@@ -3,15 +3,16 @@ name: "[VCF CF] OCVS Sizing - vSAN Capacity and Config 30 Day"
 description: >
   OCVS host-reduction sizing extract, one row per vSAN cluster: disk space, dedup and
   compression, data protection snapshots, effective capacity, reserves, vSAN configuration and
-  the default storage policy. Statistics are computed over the raw 5-minute samples that exist
-  in the last 30 days; if Operations holds fewer days of 5-minute data the statistic covers
-  only those days. Avg, P95 and Max columns are computed over that window and Current columns
-  are the latest value. An empty value renders as -. The first CSV column is always Name.
-  Intended for CSV export. The Compute Cluster column is empty before VCF Operations 9.1,
-  where the vSAN cluster object is named vSAN Cluster() and has no cluster name property. Some
-  vSAN keys are not defined on older versions and are then empty. The effective capacity
-  columns are not defined on older versions and are then empty. Performance is in the vSAN
-  Performance view.
+  the default storage policy. Statistics are computed over the raw 5-minute samples in the
+  last 30 days; if Operations holds fewer days the statistic covers only those days. Avg, P95
+  and Max columns use that window and Current columns are the latest value. An empty value
+  renders as -. The first CSV column is always Name. For CSV export. Join the two
+  vSAN views on vCenter plus vSAN Datastore MOID (unique per vCenter, present on 8.18,
+  9.0 and 9.1). The compute cluster is in the Name column on 8.18 and 9.1 and in the Compute
+  Cluster column on 9.1. On 9.0.2 the object is named vSAN Cluster() and no property names its
+  compute cluster, so there run the report one cluster at a time. Some vSAN keys, including
+  the effective capacity columns, are not defined on older versions and are then empty.
+  Performance is in the vSAN Performance view.
 
 subject:
   adapter_kind: VirtualAndPhysicalSANAdapter
@@ -24,6 +25,24 @@ time_window:
   count: 30
 
 columns:
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: summary|parentDatacenter
+    display_name: "Datacenter"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
+  - attribute: configuration|vSAN|localDatastore
+    display_name: "vSAN Datastore MOID"
+    unit: ""
+    is_property: true
+    is_string_attribute: true
+
   - attribute: summary|clusterName
     display_name: "Compute Cluster"
     unit: ""

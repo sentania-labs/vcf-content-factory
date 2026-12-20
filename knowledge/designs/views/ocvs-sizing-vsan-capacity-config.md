@@ -20,7 +20,7 @@ Revised 2026-12-15 after a measured report run: a list view returns only its fir
 
 Subject: `VirtualAndPhysicalSANAdapter` / `VirtualSANDCCluster`.
 
-First columns: vSAN cluster object name, compute cluster name (`summary|clusterName`; present on 9.1.1, absent on 9.0.2 where the cell will be empty and the object name is `vSAN Cluster()`; the report is run per compute cluster, which identifies it).
+First columns: vCenter (`summary|parentVcenter`), Datacenter (`summary|parentDatacenter`), vSAN Datastore MOID (`configuration|vSAN|localDatastore`), then compute cluster name (`summary|clusterName`; 9.1 only). The two vSAN views join on vCenter plus vSAN Datastore MOID (unique within a vCenter; present on 8.18, 9.0, 9.1). The object Name is `vSAN Cluster(<compute cluster>)` on 8.18 and 9.1; only on 9.0.2 is it `vSAN Cluster()` with no property naming the cluster, so there run one cluster at a time (the Datastore view has no MOID column, so it cannot be used for the match).
 
 Current + 30-day AVG + MAX: `vsan|diskSpace|totalDiskSpace`, `vsan|diskSpace|usedDiskSpace`, `vsan|diskSpace|diskSpaceUsed`, `vsan|diskSpace|usableCapacity`, `vsan|dedupCompressOverview|usedBefore`, `vsan|dedupCompressOverview|usedAfter`, `vsan|dedupCompressOverview|ratio`, `vsan|dpSnapshotUsageOverview|dpSnapshotUsage`.
 

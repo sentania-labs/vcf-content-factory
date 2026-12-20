@@ -162,9 +162,10 @@ about 19 days.
 
 - VM `datastore|numberReadAveraged_average`: ~52 samples in 30 days, all 0,
   on both instances. Not a usable VM IOPS source here.
-- 9.0.2 vSAN cluster object is named `vSAN Cluster()` with no
-  `summary|clusterName` (CSV `-`); 9.1.1 has
-  `vSAN Cluster(vcf-lab-mgmt-cl01)` with the property set.
+- Only 9.0.2 names the vSAN cluster object `vSAN Cluster()` and it has no
+  `summary|clusterName` (CSV `-`); 8.18.7 and 9.1.1 name it
+  `vSAN Cluster(<compute cluster>)` (9.1.1 also sets the property). Join
+  key on all three: vCenter plus `configuration|vSAN|localDatastore`.
 - Many VMs and hosts report power state `Unknown`; the CSV matches the
   property API.
 
