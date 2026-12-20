@@ -59,6 +59,23 @@ class SuperMetricsHandler(ContentHandler):
         if not bundle:
             return result
 
+        # An instance whose every license has expired (8.18.7) drops super
+        # metrics from an import while reporting it finished: refuse before
+        # sending, unless VCFOPS_IGNORE_EXPIRED_LICENSE=1. Any unclear answer
+        # (9.x 404) skips this; the import result check below is what
+        # guarantees an honest status.
+        import sys
+        from vcfcf_dashboards.client import license_preflight
+        lic = license_preflight(session)
+        refusal = lic.refusal("super metrics")
+        if refusal:
+            for entry in bundle:
+                result.items.append(
+                    ItemResult(name=entry["name"], status="failed", message=refusal))
+            return result
+        if lic.warning("super metrics"):
+            print(f"WARNING: {lic.warning('super metrics')}", file=sys.stderr)
+
         try:
             api_result = session.import_supermetrics_bundle(bundle)
         except VCFOpsError as exc:
@@ -78,15 +95,31 @@ class SuperMetricsHandler(ContentHandler):
             for msg in (s.get("errorMessages") or [])
         ]
 
-        from vcfcf_dashboards.client import import_shortfall_errors, print_import_count_warnings
+        from vcfcf_dashboards.client import (
+            import_shortfall_errors,
+            import_type_verdict,
+            print_import_count_warnings,
+        )
         print_import_count_warnings(api_result)
-        shortfall = " ".join(import_shortfall_errors(api_result))
+        shortfall = " ".join(import_shortfall_errors(
+            api_result, None, lic.could_be_8x, {"SUPER_METRICS": len(bundle)}))
+        # "ok" only when the result says every super metric sent was imported
+        # (imported equals the count sent, nothing skipped or failed, after
+        # the client's ghost-state retry), never from the count sent alone.
+        verdict, _n, verdict_msg = import_type_verdict(
+            api_result, "SUPER_METRICS", len(bundle), lic.could_be_8x)
         for entry in bundle:
             if shortfall:
                 result.items.append(
                     ItemResult(name=entry["name"], status="failed",
                                message=f"IMPORT SHORTFALL: {shortfall}")
                 )
+            elif verdict == "error":
+                result.items.append(
+                    ItemResult(name=entry["name"], status="failed", message=verdict_msg))
+            elif verdict == "unconfirmed":
+                result.items.append(
+                    ItemResult(name=entry["name"], status="warn", message=verdict_msg))
             elif failed > 0 and errors:
                 result.items.append(
                     ItemResult(

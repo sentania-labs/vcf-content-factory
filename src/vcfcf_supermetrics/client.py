@@ -630,16 +630,19 @@ class _SMExtendedClient(VCFOpsClient):
         # is queryable by GET /{id} but absent from the list API and invisible
         # to the assign endpoint, so enable returns 404.  A second import of
         # the same bundle re-registers the SM fully and the importer then
-        # reports it as "imported".  Detect the all-skipped signal and retry
-        # once automatically.
+        # reports it as "imported".  Any SM skipped can be one in ghost state
+        # (a five-SM bundle with two of them reports imported=3 skipped=2), so
+        # retry once on any skip; the caller judges the retry's result.
         summaries = result.get("operationSummaries") or []
-        sm_summaries = [s for s in summaries if s.get("contentType") == "SUPER_METRICS"]
+        sm_summaries = [s for s in summaries
+                        if isinstance(s, dict) and s.get("contentType") == "SUPER_METRICS"]
         if sm_summaries:
-            total_imported = sum(int(s.get("imported") or 0) for s in sm_summaries)
-            total_skipped = sum(int(s.get("skipped") or 0) for s in sm_summaries)
-            if total_imported == 0 and total_skipped > 0:
-                # All entries were skipped — likely ghost-state SMs.  Re-import
-                # once to force catalog re-registration.
+            try:
+                total_skipped = sum(int(s.get("skipped") or 0) for s in sm_summaries)
+            except (TypeError, ValueError):
+                total_skipped = 0
+            if total_skipped > 0:
+                # Re-import once to force catalog re-registration.
                 result = import_content_zip(self, zip_bytes)
 
         return result

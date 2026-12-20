@@ -75,6 +75,15 @@ def _sm_resolver_or_fail(views, items, result: SyncResult):
     return None
 
 
+def views_not_imported_message(view_names) -> str:
+    """A dashboard imported while the views it shows, shipped in the same
+    import, were not. Same text in the installer templates."""
+    return ("imported, but the views it shows, shipped in the same import, "
+            "were not imported: " + ", ".join(view_names) + " (see "
+            "VIEW_DEFINITIONS above). Those widgets stay empty until the "
+            "views exist.")
+
+
 def _all_skipped_message(api_result: dict, content_type: str) -> str:
     """WARN text when THIS content type imported nothing, else "".
 
@@ -178,6 +187,21 @@ class ViewsHandler(ContentHandler):
         if sm_resolver is None:
             return result
 
+        # Every license expired (8.18.7): the import would drop the views
+        # while reporting it finished. Refuse before sending, unless
+        # VCFOPS_IGNORE_EXPIRED_LICENSE=1; an unclear answer (9.x 404) skips
+        # this.
+        from .client import license_preflight
+        lic = license_preflight(session)
+        license_refusal = lic.refusal("views")
+        if license_refusal:
+            for v in views:
+                result.items.append(
+                    ItemResult(name=v.name, status="failed", message=license_refusal))
+            return result
+        if lic.warning("views"):
+            print(f"WARNING: {lic.warning('views')}", file=sys.stderr)
+
         try:
             user = get_current_user(session)
             marker = discover_marker_filename(session)
@@ -197,10 +221,18 @@ class ViewsHandler(ContentHandler):
                 )
             return result
 
+        from .client import import_type_verdict
         state = api_result.get("state", "")
         all_skipped = _all_skipped_message(api_result, "VIEW_DEFINITIONS")
-        shortfall = " ".join(import_shortfall_errors(api_result, ("VIEW_DEFINITIONS",)))
+        shortfall = " ".join(import_shortfall_errors(
+            api_result, ("VIEW_DEFINITIONS",), lic.could_be_8x,
+            {"VIEW_DEFINITIONS": len(views)}))
         print_import_count_warnings(api_result, ("VIEW_DEFINITIONS",))
+        # "ok" only when the result says every view sent was imported
+        # (imported equals the count sent, nothing skipped or failed); a task
+        # state other than FINISHED is a failure.
+        verdict, _n, verdict_msg = import_type_verdict(
+            api_result, "VIEW_DEFINITIONS", len(views), lic.could_be_8x)
         for v in views:
             if shortfall:
                 result.items.append(
@@ -211,12 +243,13 @@ class ViewsHandler(ContentHandler):
                 result.items.append(
                     ItemResult(name=v.name, status="warn", message=all_skipped)
                 )
-            elif state == "FINISHED":
+            elif verdict == "ok":
                 result.items.append(ItemResult(name=v.name, status="ok"))
             else:
                 result.items.append(
-                    ItemResult(name=v.name, status="warn",
-                               message=f"import state={state}")
+                    ItemResult(name=v.name,
+                               status="failed" if verdict == "error" else "warn",
+                               message=verdict_msg)
                 )
         return result
 
@@ -432,8 +465,9 @@ class DashboardsHandler(ContentHandler):
         # handler only when they fell short (the views handler reports the
         # rest of their outcome).
         print_import_count_warnings(api_result)
-        view_shortfall = " ".join(
-            import_shortfall_errors(api_result, ("VIEW_DEFINITIONS",)))
+        view_shortfall = " ".join(import_shortfall_errors(
+            api_result, ("VIEW_DEFINITIONS",), True,
+            {"VIEW_DEFINITIONS": len(views_by_name)}))
         if view_shortfall:
             for name in sorted(views_by_name):
                 result.items.append(ItemResult(
@@ -464,11 +498,18 @@ class DashboardsHandler(ContentHandler):
                     ),
                 ))
             elif state == "FINISHED":
-                result.items.append(
-                    _materialization_item(
-                        d, materialization.get(str(getattr(d, "id", "") or "").lower())
-                    )
-                )
+                item = _materialization_item(
+                    d, materialization.get(str(getattr(d, "id", "") or "").lower()))
+                # The views this dashboard shows were re-imported with it and
+                # were not imported: imported, but not a clean success.
+                lost_views = sorted({
+                    w.view_name for w in getattr(d, "widgets", []) or []
+                    if getattr(w, "type", None) == "View" and w.view_name in views_by_name
+                }) if view_shortfall else []
+                if lost_views and item.status == "ok":
+                    item = ItemResult(name=d.name, status="warn",
+                                      message=views_not_imported_message(lost_views))
+                result.items.append(item)
             else:
                 result.items.append(
                     ItemResult(name=d.name, status="warn",

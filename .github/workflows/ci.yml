@@ -210,6 +210,10 @@ jobs:
           tests/test_install_alert_subtype.py
           tests/test_install_dashboard_delete_verify.py
           tests/test_install_report_feature_floors.py
+          tests/test_install_import_honesty.py
+          tests/test_install_bundle_path.py
+          tests/test_install_ui_login_auth_source.py
+          tests/test_import_shortfall_and_widget_floor.py
 
   sdk-compat:
     # Compile matrix (issues #211, #252, RULE-019: every Tier 2 pak works on
