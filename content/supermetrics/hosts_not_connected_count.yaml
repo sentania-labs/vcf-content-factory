@@ -1,0 +1,19 @@
+id: fc10c8bc-9a14-40e2-8674-2d1bdbfe79cd
+name: "[VCF CF] Hosts Not Connected (Count)"
+resource_kinds:
+  - resource_kind_key: vSphere World
+    adapter_kind_key: VMWARE
+description: >
+  Count of VMWARE HostSystem descendants whose connection state
+  (property runtime|connectionState) is anything other than connected,
+  assigned to vSphere World so it computes once for the whole vSphere
+  hierarchy. The property itself is counted because a disconnected host
+  may stop reporting numeric metrics. The filter is a single !equals
+  string condition; a contains test on "connected" would also match
+  "disconnected". depth=5 matches the other World-scope count super
+  metrics and reaches HostSystem through vCenter, Datacenter and
+  cluster. Feeds tile 2 of the Morning Coffee dashboard.
+formula: |
+  count(${adaptertype=VMWARE, objecttype=HostSystem,
+         metric=runtime|connectionState, depth=5,
+         where="runtime|connectionState !equals connected"})

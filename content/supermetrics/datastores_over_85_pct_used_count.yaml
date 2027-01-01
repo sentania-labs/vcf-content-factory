@@ -1,0 +1,17 @@
+id: 0bfe8afb-5050-46d5-a657-32e5a3c8ee93
+name: "[VCF CF] Datastores Over 85% Used (Count)"
+resource_kinds:
+  - resource_kind_key: vSphere World
+    adapter_kind_key: VMWARE
+description: >
+  Count of VMWARE Datastore descendants whose used space (metric
+  capacity|usedSpacePct, percent) is above 85, assigned to vSphere World so
+  it computes once for the whole vSphere hierarchy. Datastores that report no
+  used space value are not counted. depth=5 matches the other World-scope
+  count super metrics; it covers the vCenter and Datacenter path to a
+  datastore as well as longer paths through datastore clusters, clusters and
+  hosts. Feeds tile 6 of the Morning Coffee dashboard.
+formula: |
+  count(${adaptertype=VMWARE, objecttype=Datastore,
+         metric=capacity|usedSpacePct, depth=5,
+         where="capacity|usedSpacePct > 85"})

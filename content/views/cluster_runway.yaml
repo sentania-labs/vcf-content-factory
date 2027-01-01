@@ -1,0 +1,50 @@
+id: 17b1f574-db8f-470a-808d-1f1f0696a27c
+name: "[VCF CF] Cluster Runway"
+description: >
+  All clusters, least time remaining first, with the CPU, memory and disk day
+  counts that show which resource is short.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: ClusterComputeResource
+
+summary: false
+
+columns:
+  - attribute: OnlineCapacityAnalytics|timeRemaining
+    display_name: "Days Left"
+    unit: "day"
+    transformation: CURRENT
+    yellow_bound: 90.0
+    red_bound: 30.0
+    ascending_range: true
+    sort: asc
+
+  - attribute: OnlineCapacityAnalytics|cpu|demand|timeRemaining
+    display_name: "CPU Days"
+    unit: "day"
+    transformation: CURRENT
+
+  - attribute: OnlineCapacityAnalytics|mem|demand|timeRemaining
+    display_name: "Mem Days"
+    unit: "day"
+    transformation: CURRENT
+
+  - attribute: OnlineCapacityAnalytics|diskspace|demand|timeRemaining
+    display_name: "Disk Days"
+    unit: "day"
+    transformation: CURRENT
+
+  - attribute: OnlineCapacityAnalytics|capacityRemainingPercentage
+    display_name: "Capacity Left %"
+    unit: "percent"
+    transformation: CURRENT
+
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

@@ -408,3 +408,31 @@ widget and dashboard JavaScript on 9.1.1 against 9.1.2. If what Scott saw is
 none of these, the likeliest remaining places are a browser-only rendering
 difference on an installed dashboard, or the import and materialization of a
 pin on 9.1.2, neither of which could be reached read-only.
+
+## Result of the Morning Coffee rebuild (2027-01-01)
+
+The dashboard was rebuilt from the 12-18 brainstorm mock and installed on
+9.1.2, 9.1.1, 9.0.2 and 8.18.7 to give the pin a real test case.
+
+Observed:
+
+- A Scoreboard with `self_provider: true` and an empty `resource` list
+  (the renderer default) and the same Scoreboard with the World written
+  explicitly (`pin_resource: true`) rendered identical tiles and values on
+  9.1.2, 9.1.1 and 9.0.2. The empty list falls back to the single World on
+  9.1.2 as it does on earlier versions.
+- View, AlertVolume and AlertList pins resolved to each instance's own World
+  id and rendered on 9.1.2, 9.1.1 and 9.0.2. On 8.18.7 the stored pins were
+  the same; nothing was seen rendered there because the UI sat on the
+  first-run wizard.
+- No pin behaviour differed by version in this build.
+
+Not reproduced: the 9.1.2 difference reported around 12-20. The brainstorm
+had two things this build dropped, lists fed by a click on the heatmap and
+alerts on objects outside vSphere World; those remain the untested suspects.
+
+Found instead: the pinned AlertList rendered a resource shape that broke the
+product's dashboard export for the owner once the dashboard was built. That
+is written up in `2027-01-01-alertlist-breaks-dashboard-export.md` and fixed
+in the renderer (core 0.1.1). With the fix, the dashboard is installed on all
+four instances and each instance's export holds it after two build cycles.

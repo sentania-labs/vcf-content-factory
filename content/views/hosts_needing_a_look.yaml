@@ -1,0 +1,56 @@
+id: 3df8adde-574f-4d1e-a9a2-aff44c1d5ef9
+name: "[VCF CF] Hosts Needing a Look"
+description: >
+  Hosts that are not in a normal state: connection state other than connected, or
+  maintenance state other than notInMaintenance, or up for less than one day.
+  An empty list is the good answer.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: HostSystem
+  # Three OR groups, one condition each. sys|uptime_latest is in seconds.
+  filter:
+    - - filter_type: properties
+        metric_key: "runtime|connectionState"
+        condition: NOT_EQUALS
+        value: "connected"
+        transform: CURRENT
+    - - filter_type: properties
+        metric_key: "runtime|maintenanceState"
+        condition: NOT_EQUALS
+        value: "notInMaintenance"
+        transform: CURRENT
+    - - filter_type: metrics
+        metric_key: "sys|uptime_latest"
+        condition: LESS_THAN
+        value: 86400
+        transform: CURRENT
+
+summary: false
+
+columns:
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: runtime|connectionState
+    display_name: "Connection"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: runtime|maintenanceState
+    display_name: "Maintenance"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: sys|uptime_latest
+    display_name: "Uptime (days)"
+    unit: "day"
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

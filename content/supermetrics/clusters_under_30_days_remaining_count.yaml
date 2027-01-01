@@ -1,0 +1,17 @@
+id: 165cfdc9-455e-4fa1-8a05-7b1e56942a6d
+name: "[VCF CF] Clusters Under 30 Days Remaining (Count)"
+resource_kinds:
+  - resource_kind_key: vSphere World
+    adapter_kind_key: VMWARE
+description: >
+  Count of VMWARE ClusterComputeResource descendants whose capacity time
+  remaining (metric OnlineCapacityAnalytics|timeRemaining, days, capped at
+  366) is below 30, assigned to vSphere World so it computes once for the
+  whole vSphere hierarchy. Clusters that report no time remaining value are
+  not counted. depth=5 matches the other World-scope count super metrics
+  and reaches ClusterComputeResource through vCenter and Datacenter. Feeds
+  tile 5 of the Morning Coffee dashboard.
+formula: |
+  count(${adaptertype=VMWARE, objecttype=ClusterComputeResource,
+         metric=OnlineCapacityAnalytics|timeRemaining, depth=5,
+         where="OnlineCapacityAnalytics|timeRemaining < 30"})

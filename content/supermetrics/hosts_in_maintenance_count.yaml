@@ -1,0 +1,19 @@
+id: bf297f61-626a-4a45-be69-97e4478cb906
+name: "[VCF CF] Hosts in Maintenance (Count)"
+resource_kinds:
+  - resource_kind_key: vSphere World
+    adapter_kind_key: VMWARE
+description: >
+  Count of VMWARE HostSystem descendants whose maintenance state
+  (property runtime|maintenanceState) is anything other than
+  notInMaintenance, assigned to vSphere World so it computes once for the
+  whole vSphere hierarchy. The filter is a single !equals string
+  condition; a contains test on "inMaintenance" would depend on case
+  handling to avoid also matching "notInMaintenance". depth=5 matches the
+  other World-scope count super metrics and reaches HostSystem through
+  vCenter, Datacenter and cluster. Feeds tile 3 of the Morning Coffee
+  dashboard.
+formula: |
+  count(${adaptertype=VMWARE, objecttype=HostSystem,
+         metric=runtime|maintenanceState, depth=5,
+         where="runtime|maintenanceState !equals notInMaintenance"})

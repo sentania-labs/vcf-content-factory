@@ -1,0 +1,42 @@
+id: 47a98cca-3c4f-433e-baab-c66a74c7f7de
+name: "[VCF CF] Morning Coffee - Host Pressure"
+description: >
+  Top 10 hosts by CPU demand. CPU demand, memory used and dropped network
+  packets (a percent, not a count) are the maximum over the last 24 hours.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: HostSystem
+
+summary: false
+top_n: 10
+
+time_window:
+  unit: HOURS
+  count: 24
+
+columns:
+  - attribute: cpu|demandPct
+    display_name: "CPU Demand % (24h max)"
+    unit: "percent"
+    transformation: MAX
+    sort: desc
+
+  - attribute: mem|usage_average
+    display_name: "Mem Used % (24h max)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: "net:Aggregate of all instances|droppedPct"
+    display_name: "Dropped % (24h max)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

@@ -5216,3 +5216,32 @@ Findings:
 7. History: 9.0.2 at least 120 days (window cap) for cluster/host/VM/datastore, vSAN 22 days; 9.1.1 37 days for all five (5-minute data for the whole span).
 
 Side effects: none on instances. Scratch scripts in the session scratchpad only.
+
+## 2026-12-31: "[VCF CF] Morning Coffee" dashboard rebuild recon (read-only, ops-recon)
+
+Input: `knowledge/designs/dashboards/morning-coffee.html`. Times America/Chicago, about 15:00-15:20. Instances: prod 9.1.2.0, devel 9.0.2.0, devel_9_1 9.1.1.0, devel_8_18 8.18.7. Suite API GETs, `/internal/viewdefinitions`, and unauthenticated GETs of console JS on devel_9_1. No writes, no UI login.
+
+Validation blocker (measured): devel, devel_9_1 and devel_8_18 have had no vSphere samples since about 2026-12-21 10:20 (vCenter adapters not collecting; 8.18 mgmt adapter says "Unable to connect to VC"). Only prod is fresh. World built-in `summary|total_number_hosts` reads 0 on all three stale labs.
+
+Inventory (measured) prod / 9.0.2 / 9.1.1 / 8.18.7: HostSystem 50/10/106/10; Cluster 8/3/9/3; Datastore 59/12/116/12; VM (not NOT_EXISTING) 871/106/2375/106; vSAN cluster 6/0/6/1; vSphere World 1 each (plus a separate `vSphere Private World` kind, 1 each).
+
+Row 1 (vSphere World):
+- `System Attributes|alert_count_critical` exists and is default-collected on all four. Scope is the vSphere hierarchy, not the fleet: 8.18 reads 7 = the 7 active critical alerts on vSphere objects (of 20 total). prod reads 7 while only 2 of 4 active criticals are on VMWARE objects (unexplained). devel_9_1 reads 0 with 436 active.
+- `summary|total_number_unavailable_hosts` ("Unresponsive Hosts") is a built-in on all four; whether it counts `disconnected` as well as notResponding is unproven.
+- No built-in for maintenance count, rebooted count, clusters under 30 days, datastores over 85 %. `TimeRemainingCapIQ|*|totalCount` spans many kinds; not a cluster count.
+- SM sources: HostSystem properties `runtime|connectionState` (observed only `connected`), `runtime|maintenanceState` (`notInMaintenance`, `inMaintenance`); `sys|uptime_latest` (seconds; absent on simulator hosts); ClusterComputeResource `OnlineCapacityAnalytics|timeRemaining` (days, capped 366); Datastore `capacity|usedSpacePct`. Same keys on all four.
+
+Lists:
+- Data lives on instanced aggregate keys for real objects: `virtualDisk:Aggregate of all instances|totalReadLatency_average` / `...|totalWriteLatency_average`, `net:Aggregate of all instances|droppedPct`.
+- Simulator VMs (prod 830 of 871, 9.1.1 most) have `cpu|readyPct` and `mem|swapped_average` but no costop, mem contention or aggregate latency.
+- Cluster `OnlineCapacityAnalytics|{cpu,mem}|demand|capacityRemainingPercentage` is described but never has data. `...|capacityRemaining` (MHz / KB) and `{cpu,mem}|demand|usableCapacity` do, on all four.
+- No built-in cluster "constraint" key and no datastore growth key.
+- Cluster worst VM CPU ready is built in: `cpu|max_cpu_ready` (%, "Maximum CPU Ready among all the VMs"), all four. No super metric needed.
+- vSAN `vsan|performance|*` latency: data on prod and 8.18 only. `summary|clusterName` is 9.1.x only.
+
+Widgets (loader/renderer read):
+- AlertList, AlertVolume, Heatmap are all supported now. AlertList: criticality [3,4], status [0], alert_definitions, pin_to_world, depth 1-10. It has no `period_length` key; the product widget reads `config.periodLength` (AlertList.js 9.1.1) and also a `permDateFilter_` + `permAlertListDateRangePicked_` state pair, which YAML `ui.states` can carry (untested). Alert grid is grouped by definition by default (AlertViewPanel viewMode DEFINITION).
+- A vSphere World pin will not show alerts on NSX, VC_APP, cloud proxy and similar objects.
+- Scoreboard needs `pin_resource: true` to put the World pin on the wire (see 2026-12-31-world-pin-9-1-2-vs-earlier.md).
+
+Installed (measured, views and SMs): prod has no factory views or SMs. 8.18 has only the OCVS Sizing views. `[VCF CF] VM Snapshot Inventory` view on 9.0.2 and 9.1.1; vSAN Health and vSAN Performance views on 9.0.2 only. Snapshot SMs compute on 9.0.2 and 9.1.1. Dashboards themselves not listable by GET (not verified).

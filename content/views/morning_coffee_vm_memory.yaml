@@ -1,0 +1,43 @@
+id: 01aaecf9-a179-4d2e-bcf5-fd98de08a457
+name: "[VCF CF] Morning Coffee - VM Memory"
+description: >
+  Top 10 virtual machines by memory contention. Contention and swapped memory
+  are the maximum over the last 24 hours.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: VirtualMachine
+
+summary: false
+top_n: 10
+
+time_window:
+  unit: HOURS
+  count: 24
+
+columns:
+  - attribute: mem|host_contentionPct
+    display_name: "Contention % (24h max)"
+    unit: "percent"
+    transformation: MAX
+    sort: desc
+
+  - attribute: mem|swapped_average
+    display_name: "Swapped MB (24h max)"
+    unit: "mb"
+    transformation: MAX
+
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

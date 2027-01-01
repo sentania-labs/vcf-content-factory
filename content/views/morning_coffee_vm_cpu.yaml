@@ -1,0 +1,47 @@
+id: 1b7d207e-8091-40a1-9b86-7edcd19163ed
+name: "[VCF CF] Morning Coffee - VM CPU"
+description: >
+  Top 10 virtual machines by CPU ready. Ready and co-stop are the maximum over
+  the last 24 hours.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: VirtualMachine
+
+summary: false
+top_n: 10
+
+time_window:
+  unit: HOURS
+  count: 24
+
+columns:
+  - attribute: cpu|readyPct
+    display_name: "Ready % (24h max)"
+    unit: "percent"
+    transformation: MAX
+    yellow_bound: 2.5
+    orange_bound: 5.0
+    red_bound: 10.0
+    ascending_range: false
+    sort: desc
+
+  - attribute: cpu|costopPct
+    display_name: "Co-stop % (24h max)"
+    unit: "percent"
+    transformation: MAX
+
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"
