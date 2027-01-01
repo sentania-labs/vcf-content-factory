@@ -1,0 +1,51 @@
+id: 673615e2-6b9b-4756-8a56-b6428d7fbe3a
+name: "[VCF CF] Morning Coffee - VM Disk Latency"
+description: >
+  Top 10 virtual machines by virtual disk write latency. Read and write latency
+  are the maximum over the last 24 hours.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: VirtualMachine
+
+summary: false
+top_n: 10
+
+time_window:
+  unit: HOURS
+  count: 24
+
+columns:
+  - attribute: "virtualDisk:Aggregate of all instances|totalReadLatency_average"
+    display_name: "Read ms (24h max)"
+    unit: "msec"
+    transformation: MAX
+    yellow_bound: 15.0
+    orange_bound: 30.0
+    red_bound: 50.0
+    ascending_range: false
+
+  - attribute: "virtualDisk:Aggregate of all instances|totalWriteLatency_average"
+    display_name: "Write ms (24h max)"
+    unit: "msec"
+    transformation: MAX
+    yellow_bound: 15.0
+    orange_bound: 30.0
+    red_bound: 50.0
+    ascending_range: false
+    sort: desc
+
+  - attribute: summary|parentCluster
+    display_name: "Cluster"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+  - attribute: summary|parentVcenter
+    display_name: "vCenter"
+    is_property: true
+    is_string_attribute: true
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

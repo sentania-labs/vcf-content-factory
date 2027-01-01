@@ -1,0 +1,211 @@
+id: 3e6bc8bb-6c54-412b-ba81-e48958e9c139
+name: "[VCF CF] Morning Coffee"
+description: "One-minute morning triage across the whole fleet, read top to bottom: fleet totals, active Critical and Immediate alerts, who is hurting over the last 24 hours, what is filling up, and what is untidy. In every list an empty widget is the good answer."
+
+released: false
+version: "1.0.0"
+
+widgets:
+
+  - id: fleet_right_now
+    type: Scoreboard
+    title: "Fleet Right Now"
+    coords: {x: 1, y: 2, w: 12, h: 3}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    box_columns: 6
+    metrics:
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "System Attributes|alert_count_critical"
+        metric_name: "vSphere critical alerts"
+        label: "vSphere critical alerts"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1
+        red_bound: 1
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "Super Metric|sm_fc10c8bc-9a14-40e2-8674-2d1bdbfe79cd"
+        metric_name: "Hosts Not Connected (Count)"
+        label: "Hosts not connected"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1
+        red_bound: 1000000
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "Super Metric|sm_bf297f61-626a-4a45-be69-97e4478cb906"
+        metric_name: "Hosts in Maintenance (Count)"
+        label: "Hosts in maintenance"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1000000
+        red_bound: 1000000
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "Super Metric|sm_acd1efad-865d-444d-9ea5-449c10563866"
+        metric_name: "Hosts Rebooted in 24h (Count)"
+        label: "Hosts rebooted in 24 h"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1000000
+        red_bound: 1000000
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "Super Metric|sm_165cfdc9-455e-4fa1-8a05-7b1e56942a6d"
+        metric_name: "Clusters Under 30 Days Remaining (Count)"
+        label: "Clusters under 30 days left"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1
+        red_bound: 1000000
+      - adapter_kind: VMWARE
+        resource_kind: vSphere World
+        metric_key: "Super Metric|sm_0bfe8afb-5050-46d5-a657-32e5a3c8ee93"
+        metric_name: "Datastores Over 85% Used (Count)"
+        label: "Datastores over 85% used"
+        color_method: 0
+        yellow_bound: 1
+        orange_bound: 1000000
+        red_bound: 1000000
+
+  - id: active_alerts
+    type: AlertList
+    title: "Active Critical and Immediate Alerts"
+    coords: {x: 1, y: 6, w: 7, h: 10}
+    pin_to_world: true
+    criticality: [3, 4]
+    status: [0]
+    depth: 10
+    relationship_mode: [children, self]
+
+  - id: alert_volume
+    type: AlertVolume
+    title: "Alert Volume, 7 Days"
+    coords: {x: 8, y: 6, w: 5, h: 6}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+
+  - id: hosts_needing_a_look
+    type: View
+    title: "Hosts Needing a Look"
+    coords: {x: 8, y: 12, w: 5, h: 4}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Hosts Needing a Look"
+
+  - id: cluster_ready_heatmap
+    type: Heatmap
+    title: "Clusters: VM Count and Worst VM CPU Ready"
+    coords: {x: 1, y: 17, w: 12, h: 4}
+    self_provider: true
+    mode: all
+    depth: 10
+    configs:
+      - name: "Worst VM CPU Ready"
+        adapter_kind: VMWARE
+        resource_kind: ClusterComputeResource
+        size_by:
+          metric_key: summary|total_number_vms
+          label: "VM Count"
+        color_by:
+          metric_key: cpu|max_cpu_ready
+          label: "Worst VM CPU Ready (%)"
+        group_by: {}
+        color:
+          min_value: 0
+          max_value: 5
+          thresholds:
+            values: [0, 2.5, 5, 10]
+            colors: ["#74B43B", "#ECC33E", "#F5A623", "#DE3F30"]
+        solid_coloring: false
+        focus_on_groups: false
+
+  - id: vm_cpu
+    type: View
+    title: "VM CPU"
+    coords: {x: 1, y: 21, w: 3, h: 7}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Morning Coffee - VM CPU"
+
+  - id: vm_memory
+    type: View
+    title: "VM Memory"
+    coords: {x: 4, y: 21, w: 3, h: 7}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Morning Coffee - VM Memory"
+
+  - id: vm_disk_latency
+    type: View
+    title: "VM Disk Latency"
+    coords: {x: 7, y: 21, w: 3, h: 7}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Morning Coffee - VM Disk Latency"
+
+  - id: host_pressure
+    type: View
+    title: "Host Pressure"
+    coords: {x: 10, y: 21, w: 3, h: 7}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Morning Coffee - Host Pressure"
+
+  - id: cluster_runway
+    type: View
+    title: "Cluster Runway"
+    coords: {x: 1, y: 29, w: 4, h: 6}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Cluster Runway"
+
+  - id: datastores_filling
+    type: View
+    title: "Datastores Filling"
+    coords: {x: 5, y: 29, w: 4, h: 6}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] Datastores Filling"
+
+  - id: vsan_clusters
+    type: View
+    title: "vSAN Clusters"
+    coords: {x: 9, y: 29, w: 4, h: 6}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] vSAN Cluster Health & Resync"
+
+  - id: vm_snapshots
+    type: View
+    title: "VM Snapshots"
+    coords: {x: 1, y: 36, w: 12, h: 6}
+    self_provider: true
+    pin:
+      adapter_kind: VMWARE
+      resource_kind: vSphere World
+    view: "[VCF CF] VM Snapshot Inventory"
+
+interactions: []

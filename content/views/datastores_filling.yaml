@@ -1,0 +1,40 @@
+id: 86e33ec9-dba7-46a5-8de4-aa97dd8e9695
+name: "[VCF CF] Datastores Filling"
+description: >
+  Datastores more than 75 percent used, most used first.
+
+subject:
+  adapter_kind: VMWARE
+  resource_kind: Datastore
+  filter:
+    - - filter_type: metrics
+        metric_key: "capacity|usedSpacePct"
+        condition: GREATER_THAN
+        value: 75
+        transform: CURRENT
+
+summary: false
+
+columns:
+  - attribute: capacity|usedSpacePct
+    display_name: "Used %"
+    unit: "percent"
+    transformation: CURRENT
+    yellow_bound: 75.0
+    orange_bound: 85.0
+    red_bound: 90.0
+    ascending_range: false
+    sort: desc
+
+  - attribute: capacity|available_space
+    display_name: "Free (GB)"
+    unit: "gb"
+    transformation: CURRENT
+
+  - attribute: OnlineCapacityAnalytics|timeRemaining
+    display_name: "Days Left"
+    unit: "day"
+    transformation: CURRENT
+
+released: false
+version: "1.0.0"

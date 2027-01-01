@@ -1,0 +1,17 @@
+id: acd1efad-865d-444d-9ea5-449c10563866
+name: "[VCF CF] Hosts Rebooted in 24h (Count)"
+resource_kinds:
+  - resource_kind_key: vSphere World
+    adapter_kind_key: VMWARE
+description: >
+  Count of VMWARE HostSystem descendants whose uptime (metric
+  sys|uptime_latest, seconds since system startup) is below 86400, that is
+  24 hours, assigned to vSphere World so it computes once for the whole
+  vSphere hierarchy. Hosts that report no uptime, such as simulator hosts,
+  are not counted. depth=5 matches the other World-scope count super
+  metrics and reaches HostSystem through vCenter, Datacenter and cluster.
+  Feeds tile 4 of the Morning Coffee dashboard.
+formula: |
+  count(${adaptertype=VMWARE, objecttype=HostSystem,
+         metric=sys|uptime_latest, depth=5,
+         where="sys|uptime_latest < 86400"})
