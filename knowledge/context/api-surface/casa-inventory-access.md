@@ -3,7 +3,8 @@
 How a VCF Ops adapter running on a **Cloud Proxy** (CP) reads
 cluster-wide VMWARE inventory (Datastores / Hosts / VMs) with **no
 operator credentials**. Reverse-engineered from the live prod CP
-(`vcf-lab-operations-collector.int.sentania.net`) and Broadcom
+(`vcf-lab-operations-collector.int.sentania.net`, since rebuilt as
+`vcf-lab-operations-collector01`) and Broadcom
 first-party bytecode. This corrects and supersedes the "authenticates
 via the node certificate, bypassing the user-credential stack"
 framing in `knowledge/context/investigations/recon_log.md`
