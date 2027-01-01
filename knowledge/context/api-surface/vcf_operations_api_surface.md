@@ -158,6 +158,10 @@ csrf = data["csrfToken"]
 #     opsTrackerId, inactivityTimeout, csrfToken,
 #     allowChangePassword, opsUISessionId }
 # csrfToken goes as a `secureToken` form field on every *.action POST.
+# 9.1.2: OPS_SESSION no longer decodes to JSON (opaque bytes). Read the token
+# from GET /ui/commonJS.action?mainAction=getApplicationGlobalData
+# (`secureToken`) after index.action instead; see
+# wire-formats/auth_source_wire_formats.md, "OPS_SESSION on 9.1.2".
 ```
 
 **Logout:** `GET /ui/login.action?mainAction=logout` (returns 302).

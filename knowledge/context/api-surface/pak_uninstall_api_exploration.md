@@ -434,10 +434,14 @@ as part of `vcfcf_managementpacks`):
   `(session, csrfToken)` is all that's needed.
 - Credentials from `VCFOPS_ADMIN` / `VCFOPS_ADMINPASSWORD` (same envs
   install already uses).
-- CSRF token lives in base64-decoded `OPS_SESSION` cookie after
-  `GET /ui/index.action` — NOT
-  `GET /ui/commonJS.action?mainAction=getApplicationGlobalData` (that's
-  `/admin/` only).
+- CSRF token: through 9.1.1 it is in the base64-decoded `OPS_SESSION`
+  cookie after `GET /ui/index.action`. On 9.1.2 that cookie is opaque and
+  the token is the `secureToken` of
+  `GET /ui/commonJS.action?mainAction=getApplicationGlobalData`, asked
+  after `index.action`; the same request answers the same token on 9.1.1.
+  (Corrected 2027-01-01: this note used to say that request was `/admin/`
+  only. `/ui/commonJS.action` answers it for a `/ui/` session. See
+  `wire-formats/auth_source_wire_formats.md`, "OPS_SESSION on 9.1.2".)
 
 ### Error-handling nuances
 

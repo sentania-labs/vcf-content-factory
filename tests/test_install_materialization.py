@@ -123,7 +123,43 @@ PARITY_CASES = [
     # One missing adapter kind: the singular "is" sentence.
     ([{"id": ID_LICENSE, "importComplete": False,
        "entryKeys": {"resourceKind": [_rk("rubrik_vm", "mpb_rubrik", 0)]}}], INSTALLED, 0),
+    # One pending adapter kind and one resource: "the adapter kind VMWARE and
+    # the resource 'vSphere World'", and "the named resource exists".
+    ([{"id": ID_LICENSE, "importComplete": False,
+       "entryKeys": {"resource": [_res("vSphere World", "VMWARE", 0, "vSphere World")]}}],
+     INSTALLED, 180),
+    # Stalled with one resource: "It also binds the resource ...".
+    ([{"id": ID_LICENSE, "importComplete": False,
+       "entryKeys": {"resource": [_res("vSphere World", "VMWARE", 0, "vSphere World")]}}],
+     set(), 0),
+    # One adapter kind, several resources.
+    ([{"id": ID_LICENSE, "importComplete": False,
+       "entryKeys": {"resource": [_res("vSphere World", "VMWARE", 0, "vSphere World"),
+                                  _res("vSphere World", "VMWARE", 1, "Other World")]}}],
+     INSTALLED, 180),
+    # The same, stalled: "It also binds the resources ...".
+    ([{"id": ID_LICENSE, "importComplete": False,
+       "entryKeys": {"resource": [_res("vSphere World", "VMWARE", 0, "vSphere World"),
+                                  _res("vSphere World", "VMWARE", 1, "Other World")]}}],
+     set(), 0),
 ]
+
+
+def test_parity_cases_cover_the_singular_sentences():
+    """The cases above reach each number form, so the parity tests (this
+    file's and install.ps1's) compare them across all three copies."""
+    text = " ".join(
+        mat.describe_status(st)
+        for exported, kinds, after in PARITY_CASES
+        for st in mat.finalize_statuses(mat.classify_dashboards(exported, WANTED, kinds), after))
+    for needle in ("the adapter kind VMWARE and the resource 'vSphere World'.",
+                   "the adapter kind VMWARE and the resources 'vSphere World', 'Other World'.",
+                   "and the resource 'vSphere World'.",
+                   "It also binds the resource 'vSphere World'.",
+                   "It also binds the resources ",
+                   "the named resource exists on", "the named resources exist on",
+                   "It waits on the adapter kinds "):
+        assert needle in text, needle
 
 
 @pytest.mark.parametrize("exported,kinds,after", PARITY_CASES)

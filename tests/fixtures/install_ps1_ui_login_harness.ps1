@@ -5,7 +5,15 @@
 # follows a redirect; the server's answer never reaches a message (kind and
 # size only).
 #
-# Two modes, chosen by the scenario's "mode":
+# The CSRF token (2027-01-01): from the OPS_SESSION cookie when it is base64
+# JSON (through 9.1.1), else from getApplicationGlobalData (9.1.2, where the
+# cookie is opaque); a failure after the server answered ok logs the session
+# out.  Every cookie in a scenario is synthetic.
+#
+# Modes, chosen by the scenario's "mode":
+#   "token":    the token functions alone, on the scenario's "cookies",
+#               "global" answers and "messages", for the parity test with
+#               install.py and vcfcf_common.ui_login.
 #   "scripted": Invoke-UiHttp is replaced by a stub answering from the
 #               scenario; Start-UISession runs as shipped.  Also writes the
 #               login constants, for the parity test with install.py.
@@ -69,7 +77,9 @@ $want = @(
     "Resolve-AuthSource", "Get-PyStr", "Get-UiSourceNames", "Get-UiAuthSourceEntry",
     "Get-UiLoginBody", "Get-UiAnswerKind", "Get-UiRefusalMessage", "Close-UiHttp",
     "Start-UISession", "Invoke-UiHttp", "Invoke-UiSeed", "Get-UiUserAgent",
-    "Authenticate", "ConvertTo-OneLine")
+    "Authenticate", "ConvertTo-OneLine", "ConvertFrom-UiJsonString", "Get-UiJsonObjectToken",
+    "Get-UiCsrfFromCookie",
+    "Get-UiGlobalDataToken", "Get-UiNoTokenMessage", "Get-UiCloseNote")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -91,12 +101,14 @@ foreach ($a in $assignments) {
     # By name: the functions also assign $script:UiHttp, and replaying those
     # would run a function body out of context.
     if (@('$script:LocalSpellings', '$script:UiRedirectSourceTypes', '$script:UiPageMarkers',
-          '$script:UiBodyMeanings', '$script:UiSeedMaxRedirects') -ccontains $left) {
+          '$script:UiBodyMeanings', '$script:UiSeedMaxRedirects', '$script:UiGlobalData',
+          '$script:UiSessionClosed', '$script:UiSessionLeftOpen',
+          '$script:UiJsonTokenRegex', '$script:UiJsonMaxDepth') -ccontains $left) {
         Invoke-Expression $a.Extent.Text
         $replayed++
     }
 }
-if ($replayed -ne 5) { throw "expected 5 replayed constants, found $replayed" }
+if ($replayed -ne 10) { throw "expected 10 replayed constants, found $replayed" }
 $script:UiHttp = $null
 
 $SkipSslVerify = $false
@@ -120,6 +132,26 @@ if ($mode -eq "auth") {
         $results.Add([ordered]@{ kind = "auth"; result = $script:Failed; token = $script:Token })
         $script:Token = $null
     }
+} elseif ($mode -eq "token") {
+    # The token functions alone.  $null stays $null through the JSON scenario.
+    $cookieTokens = New-Object System.Collections.Generic.List[object]
+    foreach ($c in @($scenario.cookies)) { $cookieTokens.Add((Get-UiCsrfFromCookie $c)) }
+    $globalTokens = New-Object System.Collections.Generic.List[object]
+    foreach ($g in @($scenario.global)) {
+        $globalTokens.Add((Get-UiGlobalDataToken -Status $g.status -Text $g.text))
+    }
+    $messages = New-Object System.Collections.Generic.List[object]
+    foreach ($m in @($scenario.messages)) {
+        $messages.Add((Get-UiNoTokenMessage -OpsHost ([string]$m.host) `
+            -HadCookie ([bool]$m.had_cookie) -GlobalStatus $m.status))
+    }
+    $results.Add([ordered]@{ kind = "token"; result = [ordered]@{
+        cookies = $cookieTokens.ToArray(); global = $globalTokens.ToArray()
+        messages = $messages.ToArray()
+        global_data = $script:UiGlobalData
+        json_max_depth = $script:UiJsonMaxDepth
+        session_closed = $script:UiSessionClosed
+        session_left_open = $script:UiSessionLeftOpen } })
 } elseif ($mode -eq "real") {
     $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $webSession.Cookies = New-Object System.Net.CookieContainer
@@ -162,6 +194,8 @@ if ($mode -eq "auth") {
             param([string]$Method, [string]$Uri, [string]$Body = $null)
             if ($Uri.Contains("?vcf=1")) { $step = "seed" }
             elseif ($Uri.Contains("mainAction=getAuthSources")) { $step = "lookup" }
+            elseif ($Uri.Contains("mainAction=logout")) { $step = "logout" }
+            elseif ($Uri.EndsWith("/ui/commonJS.action?mainAction=getApplicationGlobalData")) { $step = "global" }
             elseif ($Uri.EndsWith("/ui/index.action")) { $step = "index" }
             elseif ($Method -eq "POST" -and $Uri.EndsWith("/ui/login.action")) { $step = "post" }
             else { throw "unexpected $Method $Uri" }

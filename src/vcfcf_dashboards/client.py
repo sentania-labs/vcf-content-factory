@@ -1204,6 +1204,7 @@ def verify_dashboard_export(
     confirm_pending = False
     late_confirm_done = False
     first = True
+    reads = 0
     while True:
         # The first read always runs; later ones get only the time left,
         # rounded up so a real clock does not shave the floor to 29 s.
@@ -1214,6 +1215,7 @@ def verify_dashboard_export(
         capped = not first and budget < 180
         first = False
         read_start = _clock()
+        reads += 1
         try:
             fresh = _read(budget)
         except VCFOpsError as e:
@@ -1267,6 +1269,7 @@ def verify_dashboard_export(
         raise last_error
     end = _clock()
     result.waited_s = int(end - start)
+    result.reads = reads
     if unfinished:
         result.reading_age_s = max(1, int(end - result_at))
         if export_error is not None:

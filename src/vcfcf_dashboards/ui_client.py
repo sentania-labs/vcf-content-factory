@@ -10,8 +10,10 @@ AUTH FLOW
 1. GET /ui/login.action?vcf=1  →  initial JSESSIONID cookie (for a non-local
    auth source, getAuthSources then resolves its id; issue #318)
 2. POST /ui/login.action (form-encoded creds)  →  updated JSESSIONID, body "ok"
-3. GET /ui/index.action (do NOT follow 302)  →  OPS_SESSION cookie (base64 JSON)
-   Extract csrfToken (== secureToken) from the decoded JSON.
+3. GET /ui/index.action (do NOT follow 302)  →  OPS_SESSION cookie
+   Through 9.1.1 it is base64 JSON carrying csrfToken (== secureToken). On
+   9.1.2 it is opaque, and the token is read from
+   GET /ui/commonJS.action?mainAction=getApplicationGlobalData (secureToken).
 
 SUPPORTABILITY CAVEAT
 ---------------------
@@ -277,11 +279,16 @@ class VCFOpsUIClient:
         1. GET /ui/login.action?vcf=1, seeds JSESSIONID (a non-local auth
            source is then resolved to its id with getAuthSources)
         2. POST /ui/login.action (form creds), validates credentials
-        3. GET /ui/index.action (no redirect), OPS_SESSION cookie with csrfToken
+        3. GET /ui/index.action (no redirect), OPS_SESSION cookie
+        4. The CSRF token: the cookie's csrfToken where the cookie is
+           base64 JSON (through 9.1.1), else secureToken from
+           commonJS.action getApplicationGlobalData (9.1.2, where the
+           cookie is opaque)
 
-        The OPS_SESSION cookie is base64-encoded JSON. It is set on the 302
-        response from step 3 but CLEARED if the redirect is followed, so we
-        must capture it without following the redirect.
+        The OPS_SESSION cookie is set on the 302 response from step 3 but
+        CLEARED if the redirect is followed, so we must not follow it. A
+        login the server accepted that yields no token is logged out before
+        the error is raised (vcfcf_common.ui_login).
         """
         from vcfcf_common.ui_login import UILoginError
         from vcfcf_common.ui_login import login as ui_login

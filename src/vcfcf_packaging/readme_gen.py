@@ -45,7 +45,10 @@ Usage (programmatic)::
 """
 from __future__ import annotations
 
+import datetime
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -596,7 +599,9 @@ def _render_sdk_mp_table(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _render_release_catalog(dist_repo: Path, releases: list) -> str:
+def _render_release_catalog(
+    dist_repo: Path, releases: list, existing_retired_dates: Optional[dict] = None,
+) -> str:
     """Render the full release-catalog AUTO section body.
 
     Produces factory-native per-subdir H2 sections, a Third-Party Content
@@ -605,6 +610,10 @@ def _render_release_catalog(dist_repo: Path, releases: list) -> str:
     Args:
         dist_repo: Root of the distribution repo (for mtime lookups and retired/ scan).
         releases:  List of ReleaseDef objects (already loaded, selftest skipped).
+        existing_retired_dates: ``{"<subdir>/<zip name>": "YYYY-MM-DD"}`` from
+                   the README being regenerated (``_existing_retired_dates``);
+                   the second source of a Retired date, after git
+                   (``_collect_retired_rows``).
 
     Returns:
         The markdown body to insert between the AUTO markers (without the markers).
@@ -736,7 +745,7 @@ def _render_release_catalog(dist_repo: Path, releases: list) -> str:
             break  # one entry per release (first headline wins for catalog row)
 
     # Build the retired section.
-    retired_rows = _collect_retired_rows(dist_repo, releases)
+    retired_rows = _collect_retired_rows(dist_repo, releases, existing_retired_dates)
 
     # Render factory-native sections.
     parts: list[str] = []
@@ -804,12 +813,243 @@ def _render_release_catalog(dist_repo: Path, releases: list) -> str:
     return "\n" + "".join(parts)
 
 
-def _collect_retired_rows(dist_repo: Path, releases: list) -> list[dict]:
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# A table cell boundary: a pipe the renderer did not escape.
+_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+def _today_utc() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _existing_retired_dates(readme_text: str) -> dict:
+    """Dates already recorded in a README's Retired table.
+
+    Reads the ``## Retired`` table of the ``release-catalog`` AUTO section as
+    ``_render_release_catalog`` writes it (``| Name | Subdir | Retired |
+    Reason | Download |``) and returns ``{"<subdir>/<zip name>": date}`` for
+    every row whose date is a ``YYYY-MM-DD``. A README without the section
+    or the table gives ``{}``.
+    """
+    dates: dict = {}
+    for m in _MARKER_RE.finditer(readme_text or ""):
+        if m.group(2) != "release-catalog":
+            continue
+        in_retired = False
+        for line in m.group(3).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                in_retired = stripped == "## Retired"
+                continue
+            if not in_retired or not stripped.startswith("|"):
+                continue
+            cells = [c.strip().replace("\\|", "|") for c in _CELL_SPLIT_RE.split(stripped)]
+            # A leading and a trailing pipe give an empty first and last cell.
+            if len(cells) < 5:
+                continue
+            name, subdir, date = cells[1], cells[2], cells[3]
+            if name and subdir and _ISO_DATE_RE.fullmatch(date):
+                dates[f"{subdir}/{name}"] = date
+    return dates
+
+
+class _RetiredGit:
+    """What git knows about the files under ``retired/`` of one dist repo.
+
+    ``committed``: keys (``"<subdir>/<zip name>"``) that are in ``HEAD``.
+    ``added``: for those, ``(date, commit)`` of the newest commit that added
+    the path under ``retired/``; the date is the committer date in UTC.
+    ``shallow``: the clone is shallow, and ``boundary`` holds its boundary
+    commits: what such a commit "adds" is only where the history was cut.
+    """
+
+    def __init__(self, committed: set, added: dict, shallow: bool, boundary: set):
+        self.committed = committed
+        self.added = added
+        self.shallow = shallow
+        self.boundary = boundary
+
+
+_GIT_C_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                  "v": "\v", '"': '"', "\\": "\\"}
+
+
+def _git_unquote(name: str) -> str:
+    r"""A path as ``git log --name-only`` prints it, back to the path.
+
+    With ``core.quotePath=false`` git still wraps a name holding a double
+    quote, a backslash or a control character in double quotes with C
+    escapes (``\"``, ``\\``, ``\t``, ``\NNN`` octal bytes). Any other name
+    comes back unchanged, edge spaces included.
+    """
+    if len(name) < 2 or not (name.startswith('"') and name.endswith('"')):
+        return name
+    out = bytearray()
+    body = name[1:-1]
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\" or i + 1 >= len(body):
+            out += ch.encode("utf-8", "surrogateescape")
+            i += 1
+            continue
+        nxt = body[i + 1]
+        if nxt in "01234567":
+            j = i + 1
+            while j < len(body) and j < i + 4 and body[j] in "01234567":
+                j += 1
+            out.append(int(body[i + 1:j], 8) & 0xFF)
+            i = j
+        else:
+            out += _GIT_C_ESCAPES.get(nxt, nxt).encode("utf-8", "surrogateescape")
+            i += 2
+    return out.decode("utf-8", "surrogateescape")
+
+
+def _git_retired(dist_repo: Path) -> Optional[_RetiredGit]:
+    """Ask git about ``retired/`` in *dist_repo*; None when git cannot answer.
+
+    Git cannot answer when there is no ``git`` executable, when *dist_repo*
+    is not the top level of a git work tree (a plain directory that merely
+    sits inside some other repository is not that repository's business),
+    or when a git command fails or times out. A repository with no commits
+    answers with nothing committed.
+
+    A move into ``retired/`` counts as an add (rename detection is off), and
+    of several adds of one path the newest counts. Only a path that is in
+    ``HEAD`` is "committed": a file moved back under ``retired/`` by the
+    publish in progress, after an older commit removed it, is not, whatever
+    the log says about its past.
+    """
+    env = dict(os.environ, TZ="UTC", LC_ALL="C")
+    base = ["git", "-c", "core.quotePath=false", "-c", "log.showSignature=false"]
+
+    def _run(args: list):
+        try:
+            return subprocess.run(
+                base + args, cwd=str(dist_repo), env=env, capture_output=True,
+                text=True, encoding="utf-8", errors="surrogateescape", timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    top = _run(["rev-parse", "--show-toplevel"])
+    if top is None or top.returncode != 0:
+        return None
+    try:
+        # One trailing newline is git's; the path itself may end in a space.
+        top_path = top.stdout[:-1] if top.stdout.endswith("\n") else top.stdout
+        if Path(top_path).resolve() != Path(dist_repo).resolve():
+            return None
+    except (OSError, ValueError):
+        return None
+
+    shallow_out = _run(["rev-parse", "--is-shallow-repository"])
+    if shallow_out is None or shallow_out.returncode != 0:
+        return None
+    shallow = shallow_out.stdout.strip() == "true"
+    boundary: set = set()
+    if shallow:
+        where = _run(["rev-parse", "--git-path", "shallow"])
+        if where is None or where.returncode != 0:
+            return None
+        try:
+            shallow_file = Path(dist_repo) / where.stdout.rstrip("\n")
+            boundary = {ln.strip() for ln in shallow_file.read_text().splitlines() if ln.strip()}
+        except OSError:
+            return None
+
+    committed: set = set()
+    tree = _run(["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "retired"])
+    if tree is None:
+        return None
+    if tree.returncode == 0:  # non-zero: no commits yet, so nothing is committed
+        for path in tree.stdout.split("\x00"):
+            if path.startswith("retired/"):
+                committed.add(path[len("retired/"):])
+
+    added: dict = {}
+    if committed:
+        log = _run([
+            "log", "--no-renames", "--diff-filter=A", "--name-only",
+            "--format=%x00%H %cd", "--date=format-local:%Y-%m-%d", "--", "retired",
+        ])
+        if log is None or log.returncode != 0:
+            return None
+        # Newest commit first: the first date seen for a path is its last add.
+        for block in log.stdout.split("\x00")[1:]:
+            lines = block.split("\n")
+            head = lines[0].split(" ")
+            if len(head) != 2 or not _ISO_DATE_RE.fullmatch(head[1]):
+                continue
+            for line in lines[1:]:
+                if not line:
+                    continue
+                path = _git_unquote(line)
+                if path.startswith("retired/"):
+                    key = path[len("retired/"):]
+                    if key in committed:
+                        added.setdefault(key, (head[1], head[0]))
+    return _RetiredGit(committed, added, shallow, boundary)
+
+
+def _retired_date(key: str, zip_path: Path, existing_dates: dict,
+                  git: Optional[_RetiredGit]) -> str:
+    """The Retired date of one file under ``retired/``; see
+    ``_collect_retired_rows`` for the order and why."""
+    row = existing_dates.get(key)
+
+    def _mtime() -> str:
+        return (datetime.datetime
+                .fromtimestamp(zip_path.stat().st_mtime, datetime.timezone.utc)
+                .strftime("%Y-%m-%d"))
+
+    if git is None:
+        return row or _mtime()
+    add = git.added.get(key) if key in git.committed else None
+    if add and not git.shallow:
+        return add[0]
+    if row:
+        return row
+    if add and add[1] not in git.boundary:
+        return add[0]  # shallow, but this add is inside the history we have
+    if key not in git.committed:
+        return _today_utc()
+    # Committed, and the commit that added it cannot be seen (cut off by a
+    # shallow clone): nothing better than the file itself is left.
+    return _mtime()
+
+
+def _collect_retired_rows(
+    dist_repo: Path, releases: list, existing_dates: Optional[dict] = None,
+) -> list[dict]:
     """Collect rows for the Retired section.
 
     Scans retired/<subdir>/ directories.  For each zip, checks whether a
     release manifest's deprecates: list references it (to produce a reason);
     otherwise marks it as "stale: no source release manifest".
+
+    The retired date does not come from the working tree's mtimes when
+    anything better is known (a fresh clone stamps every file with the clone
+    time, and a publish from one wrote that date into the README: review W2,
+    2027-01-01). In order:
+
+    1. the date of the git commit that added the file under ``retired/``,
+       when git can answer for *dist_repo*, the file is in ``HEAD`` and the
+       clone is not shallow. This is first, ahead of the README, so a date
+       an earlier publish derived from an mtime is corrected, not kept;
+    2. the date the README already records for that file
+       (``existing_dates``, keyed ``"<subdir>/<zip name>"``). First in a
+       shallow clone and where there is no git: there it is the only record;
+    3. in a shallow clone, the git add date when that commit is inside the
+       history the clone has (not its boundary commit, which "adds"
+       everything);
+    4. today (UTC), when *dist_repo* is a git work tree and the file is not
+       in ``HEAD``: it is being retired by the publish in progress, and
+       that is the date its commit will carry. A file an old commit once
+       held under ``retired/`` and later removed is not in ``HEAD`` either;
+    5. the file's mtime (UTC), when git cannot answer, or the add is cut
+       off by a shallow clone and no README row exists.
     """
     from .release_builder import _artifact_dest_subdir, _zip_filename
     from .releases import load_release
@@ -839,6 +1079,10 @@ def _collect_retired_rows(dist_repo: Path, releases: list) -> list[dict]:
     if not retired_dir.exists():
         return []
 
+    existing_dates = existing_dates or {}
+    git: Optional[_RetiredGit] = None
+    git_asked = False
+
     rows = []
     all_subdirs = list(_SUBDIR_ORDER) + list(_THIRD_PARTY_SUBDIR_ORDER)
     for subdir in all_subdirs:
@@ -847,16 +1091,10 @@ def _collect_retired_rows(dist_repo: Path, releases: list) -> list[dict]:
             continue
         for zip_path in sorted(sub_retired.glob("*.zip")):
             key = f"{subdir}/{zip_path.name}"
-            if zip_path.exists():
-                mtime = zip_path.stat().st_mtime
-                retired_date = (
-                    __import__("datetime")
-                    .datetime
-                    .utcfromtimestamp(mtime)
-                    .strftime("%Y-%m-%d")
-                )
-            else:
-                retired_date = "-"
+            if not git_asked:
+                git = _git_retired(dist_repo)  # once, and only when a row needs it
+                git_asked = True
+            retired_date = _retired_date(key, zip_path, existing_dates, git)
             reason = (
                 f"deprecated by {deprecated_by[key]!r}"
                 if key in deprecated_by
@@ -881,7 +1119,8 @@ def update_readme_release(
     Unlike ``update_readme()`` (which reads from factory repo content flags),
     this function builds the catalog from a pre-loaded list of ReleaseDef
     objects (from the publish orchestrator) and looks up zip mtime from
-    the dist repo.
+    the dist repo. A Retired row's date comes from git where git can say,
+    else from the date this README already records (``_collect_retired_rows``).
 
     The README must contain:
 
@@ -917,7 +1156,9 @@ def update_readme_release(
             f"Add the marker pair to enable auto-generation."
         )
 
-    catalog_body = _render_release_catalog(dist_repo, releases)
+    catalog_body = _render_release_catalog(
+        dist_repo, releases, existing_retired_dates=_existing_retired_dates(content),
+    )
 
     def _replace(m: re.Match) -> str:
         section_name = m.group(2)

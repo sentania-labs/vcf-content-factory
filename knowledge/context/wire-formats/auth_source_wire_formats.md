@@ -615,6 +615,116 @@ the protocol is identical regardless of authSourceType; the
 hardcoded Local triplet is the only source-specific bit and
 becomes a configurable input per `knowledge/designs/auth-source-support-v1.md`.
 
+**That decode holds through 9.1.1 only.** See the next section.
+
+### OPS_SESSION on 9.1.2 (measured 2027-01-01)
+
+One login each on 9.1.1 (`devel_9_1`) and 9.1.2 (`prod`), local `admin`,
+structure only (no cookie or token value was recorded):
+
+| | 9.1.1 | 9.1.2 |
+|---|---|---|
+| `Set-Cookie` attributes | `Path`, `Max-Age`, `HttpOnly`, `Secure`, `SameSite` | same |
+| Cookie path in the jar | `/vcf-operations` | same |
+| Value length | 804 characters | 840 characters |
+| Alphabet | letters, digits, `=` | letters, digits, `+`, `/`, `=` (standard base64, padded, not URL-encoded, not quoted, no `.` segments) |
+| Decoded | 602 bytes, all printable, a JSON object | 628 bytes, 237 distinct byte values, 7.69 bits/byte, 35% printable; not UTF-8 from byte 1; not gzip, zlib or raw deflate |
+| `csrfToken` readable | yes (36 characters, UUID form) | no |
+
+The 9.1.1 JSON keys: `isDark`, `timePreference`, `ipfOptIn`,
+`authSourceGroup`, `opsPlatformSessionId`, `hostTimezoneOffset`,
+`isSuperAdmin`, `isAdmin`, `userName`, `locale`, `authSourceName`, `userId`,
+`opsTrackerId`, `inactivityTimeout`, `isAnonymous`, `csrfToken`,
+`allowChangePassword`, `authSourceType`, `opsUISessionId`.
+
+So on 9.1.2 the cookie is opaque to a client. The byte statistics are those
+of ciphertext, and 628 bytes is 26 more than the 9.1.1 payload, about the
+overhead of a nonce and an authentication tag; that it is encrypted is an
+inference from those numbers, not something observed. The cookie is
+`HttpOnly` on both versions, so the console's own JavaScript never read it.
+
+**Where the token is on every version:**
+
+```
+GET /ui/commonJS.action?mainAction=getApplicationGlobalData   (no redirect-follow)
+-> 200 application/json  { "secureToken": "<36-char UUID>", "alertTypes": {...}, ... }
+```
+
+- Asked **after** `index.action` in a logged-in session. Asked after the
+  login POST but before `index.action` it answers 302 with an empty body
+  (9.1.1 and 9.1.2), so `index.action` is still a required step.
+- On 9.1.1 its `secureToken` equals the cookie's `csrfToken`.
+- On 9.1.2 `getDashboardList` with that token answered 200 with the list;
+  with an empty or a wrong token it answered 400 with an empty body (same
+  on 9.1.1).
+- Once `commonJS.action` had been asked before it, `index.action` answered
+  200 with the page (about 9 KB) instead of 302, and still set the cookie.
+- Not measured on 8.18.7 or 9.0.2, where the cookie still decodes and the
+  factory does not ask.
+
+- The answer is about 200 KB (197,530 bytes on 9.1.1) and nests one object
+  of 1,091 keys (the UI's message bundle) **one of which is the empty
+  string**. Python's `json` reads it. PowerShell 7's `ConvertFrom-Json`
+  refuses the whole document ("The provided JSON includes a property whose
+  name is an empty string, this is only supported using the -AsHashTable
+  switch", pwsh 7.7.1); `-AsHashtable` reads it but does not exist in
+  Windows PowerShell 5.1, whose behaviour on this answer is not measured.
+  `secureToken` is the first member.
+
+An older note (`api-surface/pak_uninstall_api_exploration.md`) said this
+request is "`/admin/` only". It is not, and that note is corrected:
+`/ui/commonJS.action` answers it for a `/ui/` session.
+
+**What the factory's logins do (all three copies, one rule):**
+`vcfcf_common.ui_login.login()` (used by `VCFOpsUIClient`, the pak
+installer's `_UISession` and the extractor) and the bundle installers'
+own copies (`src/vcfcf_packaging/templates/install.py` `UIClient.login`,
+`install.ps1` `Start-UISession`, from template `2027-01-01-2`) read
+`csrfToken` from the cookie when it is a readable cookie, else ask the
+request above.
+
+- A readable cookie is standard padded base64 (length a multiple of four,
+  nothing outside `A-Za-z0-9+/=`, no whitespace or quoting) of UTF-8 text
+  that is a JSON object whose `csrfToken` is a non-empty string. Anything
+  else is "not that cookie", never half-read. The cookies of 8.18.7, 9.0.2
+  and 9.1.1 all pass (checked live 2027-01-01).
+- A usable global-data answer is HTTP 200 whose body is a JSON object with
+  a non-empty string `secureToken` at the top level. Keys match exactly,
+  case included; of a repeated key the last counts.
+- A JSON text that opens more than 64 objects and arrays at once (its own
+  object included) is not read, in all three. The cap is fixed because the
+  copies would otherwise stop at different depths: Python's parser at its
+  recursion limit, the PowerShell scanner never. The measured answer nests
+  5 deep.
+- `install.ps1` reads both with a small scanner of its own
+  (`Get-UiJsonObjectToken`) because of the empty key above. It checks the
+  whole text is well-formed JSON and returns only the one string.
+- `tests/test_ui_login_token_parity.py` pins the three copies to one
+  another on the same synthetic cookies and answers, PowerShell included.
+- Bundles built before template `2027-01-01-2` still decode the cookie
+  only: their uninstall of dashboards, views or reports fails at the UI
+  login on 9.1.2 and leaves that session open. Rebuilt bundles do not.
+
+**A login that fails after `ok` must log out.** Before this fix the decode
+error was raised with the session still open; the account's next logins
+answered `concurrentSessionDetected` for over half an hour
+(`investigations/2026-12-31-world-pin-9-1-2-vs-earlier.md` section 8 item
+4). All three logins now log the session out on a failure after the POST
+answered `ok`:
+
+- No token, or a dropped connection: logged out, and the error line says
+  whether the logout answered 302.
+- Any other exception in the two Python copies (`ui_login.py`,
+  `install.py`), Ctrl-C included, and a cookie jar that holds `OPS_SESSION`
+  twice (`CookieConflictError`, which is not a `RequestException`): logged
+  out, then the exception goes on unchanged.
+- `install.ps1` catches every error the same way. It cannot catch Ctrl-C
+  (PowerShell stops the pipeline without running `catch`), so an
+  interrupted PowerShell login can still leave its session open.
+- The cleanup logout is given 10 s in the Python copies (HttpClient's
+  100 s default in `install.ps1`); one that times out is reported as "could
+  not be logged out".
+
 ## Server-side surprises worth flagging
 
 1. **VC password grant works without SAML pre-mint.** The Ops

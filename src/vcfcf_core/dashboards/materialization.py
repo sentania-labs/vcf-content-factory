@@ -209,10 +209,16 @@ def _quoted(names: Iterable[str]) -> str:
     return ", ".join(f"'{n}'" for n in names)
 
 
+def _the_resources(names: List[str]) -> str:
+    """``the resource 'A'`` or ``the resources 'A', 'B'``."""
+    noun = "resource" if len(names) == 1 else "resources"
+    return f"the {noun} {_quoted(names)}"
+
+
 def describe_status(status: MaterializationStatus) -> str:
     """One operator-facing sentence for a non-complete status ("" if complete)."""
     resources = (
-        f" It also binds the resources {_quoted(status.pending_resources)}."
+        f" It also binds {_the_resources(status.pending_resources)}."
         if status.pending_resources else ""
     )
     if status.state == STALLED:
@@ -227,9 +233,17 @@ def describe_status(status: MaterializationStatus) -> str:
         )
     if status.state in (INCOMPLETE, SETTLING):
         kinds = ", ".join(status.pending_adapter_kinds) or "(none named)"
+        kind_noun = (
+            "adapter kind" if len(status.pending_adapter_kinds) == 1 else "adapter kinds"
+        )
         res = (
-            f" and the resources {_quoted(status.pending_resources)}"
+            f" and {_the_resources(status.pending_resources)}"
             if status.pending_resources else ""
+        )
+        named = (
+            "the named resource exists"
+            if len(status.pending_resources) == 1 else
+            "the named resources exist"
         )
         installed = (
             "Every adapter kind is installed, so it may still finish"
@@ -240,11 +254,11 @@ def describe_status(status: MaterializationStatus) -> str:
         return (
             f"dashboard '{status.name}' had not finished building "
             f"{status.checked_after_s} s after the import. It waits on the "
-            f"adapter kinds {kinds}{res}. {installed} (the background pass "
+            f"{kind_noun} {kinds}{res}. {installed} (the background pass "
             f"can take about 20 minutes; opening it once in the UI is "
             f"faster), but it does not always: a factory dashboard stayed "
             f"incomplete for 19 days with every adapter installed. If it is "
-            f"still incomplete later, check that the named resources exist "
+            f"still incomplete later, check that {named} "
             f"on this instance."
         )
     if status.state == UNCHECKED:
@@ -296,7 +310,9 @@ class ExportVerifyResult:
     missing: List[tuple] = field(default_factory=list)
     #: ``(id, name)`` of synced dashboards in the entry but still building.
     building: List[tuple] = field(default_factory=list)
-    #: Seconds waited for the dashboards to build before this verdict.
+    #: Seconds from the start of the verification to its end: the export
+    #: reads themselves plus any sleeps between them. With one read it is
+    #: only how long that read took, not a wait for the build.
     waited_s: int = 0
     #: True when an earlier read in the same run held the owner's entry (a
     #: verification read, or the materialization check's reads right after
@@ -314,6 +330,11 @@ class ExportVerifyResult:
     #: verification, when a later read did not finish (failed, or was still
     #: running at the deadline); 0 when the verdict is from the last read.
     reading_age_s: int = 0
+    #: Export reads the verification started, failed ones included; 0 when
+    #: not recorded (a result that did not come from
+    #: ``verify_dashboard_export``). 1 means nothing was waited for: the
+    #: verdict is what the first read found.
+    reads: int = 0
 
     @property
     def ok(self) -> bool:
@@ -365,7 +386,14 @@ def judge_dashboard_export(
 def describe_export_verify(result: ExportVerifyResult) -> str:
     """One operator-facing paragraph for an export verification verdict."""
     where = f"dashboards/{result.owner_user_id}"
-    waited = f" after waiting {result.waited_s} s for the build" if result.waited_s else ""
+    if result.reads == 1:
+        # One read, no sleep: whatever it found was already so when the
+        # verification started. waited_s is then only that read's duration.
+        waited = " at the first read, with no wait for the build"
+    elif result.waited_s:
+        waited = f" after waiting {result.waited_s} s for the build"
+    else:
+        waited = ""
     stale = (
         f" The export could not be read after that, so this is the last "
         f"reading, not the current one: {result.read_error}"

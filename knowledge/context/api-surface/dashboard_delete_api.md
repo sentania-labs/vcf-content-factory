@@ -199,6 +199,11 @@ This cookie is **base64-encoded JSON** containing:
 Decode `OPS_SESSION` and extract `csrfToken`. This is the
 `secureToken` that all subsequent UI action calls require.
 
+**9.1.2:** the cookie no longer decodes (opaque bytes). Take the token from
+`GET /ui/commonJS.action?mainAction=getApplicationGlobalData` (`secureToken`)
+after this step instead; it is the same token on 9.1.1. Details:
+`wire-formats/auth_source_wire_formats.md`, "OPS_SESSION on 9.1.2".
+
 **Do not follow the 302 redirect.** Following it invalidates the
 `OPS_SESSION` cookie (the response to the redirected URL sets
 `OPS_SESSION=x` with an expiry in the past).

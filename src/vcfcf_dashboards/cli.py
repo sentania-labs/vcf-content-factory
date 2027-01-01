@@ -675,6 +675,9 @@ def cmd_sync(args) -> int:
     # Owner-entry presence at each export read the check makes, oldest first:
     # the run's earliest post-import observation, handed to --verify-export.
     owner_reads: list = []
+    # Names the check warned about as MATERIALIZATION INCOMPLETE, so a later
+    # EXPORT VERIFY OK can say that warning no longer holds.
+    incomplete_names: list = []
     if getattr(args, "skip_materialization_check", False):
         pass
     elif "DASHBOARDS" in flagged and "DASHBOARDS" not in shortfalls:
@@ -686,6 +689,7 @@ def cmd_sync(args) -> int:
             recheck_wait_s=getattr(args, "materialization_wait", None),
             owner_user_id=user.get("id"),
             owner_reads=owner_reads,
+            incomplete_names=incomplete_names,
         )
 
     # --- Dependency walker: check SM enablement + OOTB metric collection state ---
@@ -707,13 +711,14 @@ def cmd_sync(args) -> int:
             client, dashboards, user.get("id"),
             timeout_s=getattr(args, "verify_export_timeout", EXPORT_VERIFY_TIMEOUT_DEFAULT_S),
             owner_reads_before=owner_reads,
+            incomplete_before=incomplete_names,
         )
     return dep_rc or mat_rc or short_rc or verify_rc
 
 
 def _report_export_verify(
     client, dashboards: list, owner_user_id, timeout_s=EXPORT_VERIFY_TIMEOUT_DEFAULT_S,
-    owner_reads_before=None,
+    owner_reads_before=None, incomplete_before=None,
 ) -> int:
     """Wait for the synced dashboards to build, then check the owner's
     DASHBOARDS export still holds them all (``sync --verify-export``).
@@ -725,7 +730,9 @@ def _report_export_verify(
       with its own wording) the owner's entry missing from the export, or
       the read just made failed; polling.
     - ``EXPORT VERIFY OK:`` (stdout) every synced dashboard is in the zip's
-      ``dashboards/<owner>`` entry, built.
+      ``dashboards/<owner>`` entry, built. When this run printed
+      ``MATERIALIZATION INCOMPLETE`` for any of them (``incomplete_before``,
+      their names), the line ends by saying that warning is resolved.
     - ``EXPORT VERIFY FAILED:`` (stderr, ERROR, rc 1) the zip has no entry
       for the owner (the owner's export is broken) or lacks a synced id.
     - ``EXPORT VERIFY UNVERIFIED:`` (stderr, ERROR, rc 1) still building at
@@ -796,15 +803,35 @@ def _report_export_verify(
         return 1
     text = describe_export_verify(result)
     if result.ok:
-        print(f"EXPORT VERIFY OK: {text}")
+        print(f"EXPORT VERIFY OK: {text}{_resolved_incomplete_note(incomplete_before)}")
         return 0
     label = "UNVERIFIED" if result.state == EXPORT_BUILDING else "FAILED"
     print(f"ERROR: EXPORT VERIFY {label}: {text}", file=sys.stderr)
     return 1
 
 
+def _resolved_incomplete_note(names) -> str:
+    """The tail of an ``EXPORT VERIFY OK`` line when this run warned
+    ``MATERIALIZATION INCOMPLETE`` for *names* earlier: OK means every synced
+    dashboard is built, so that warning no longer holds. "" for no names."""
+    names = list(names or [])
+    if not names:
+        return ""
+    quoted = ", ".join(f"'{n}'" for n in names)
+    if len(names) == 1:
+        return (
+            f". This resolves the MATERIALIZATION INCOMPLETE warning above for "
+            f"{quoted}: it has finished building since"
+        )
+    return (
+        f". This resolves the {len(names)} MATERIALIZATION INCOMPLETE warnings "
+        f"above, for {quoted}: they have finished building since"
+    )
+
+
 def _report_materialization(
     client, dashboards: list, recheck_wait_s=None, owner_user_id=None, owner_reads=None,
+    incomplete_names=None,
 ) -> int:
     """Report whether the imported dashboards finished building (#167).
 
@@ -828,6 +855,8 @@ def _report_materialization(
 
     ``owner_reads``, when a list, collects the owner-entry presence at each
     export read (see ``check_dashboard_materialization``).
+    ``incomplete_names``, when a list, collects the name of each dashboard
+    reported ``MATERIALIZATION INCOMPLETE``.
     """
     if not dashboards:
         return 0
@@ -851,6 +880,10 @@ def _report_materialization(
             file=sys.stderr,
         )
         return 0
+    if incomplete_names is not None:
+        from vcfcf_core.dashboards.materialization import INCOMPLETE
+
+        incomplete_names.extend(st.name for st in statuses if st.state == INCOMPLETE)
     return report_materialization_statuses(statuses)
 
 

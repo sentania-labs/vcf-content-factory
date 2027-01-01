@@ -37,6 +37,25 @@ SOURCES_9_1 = [
 ]
 
 DUMMY_CSRF = "csrf-dummy"
+
+
+def json_ops_session(payload=None) -> str:
+    """An ``OPS_SESSION`` value of the form through 9.1.1: standard base64 of
+    a JSON object carrying ``csrfToken`` (measured on 9.1.1: 804 characters,
+    letters, digits and ``=`` padding, decoding to 602 bytes of JSON)."""
+    payload = {"csrfToken": DUMMY_CSRF} if payload is None else payload
+    return base64.b64encode(json.dumps(payload).encode()).decode()
+
+
+def opaque_ops_session(size: int = 628) -> str:
+    """An ``OPS_SESSION`` value shaped like 9.1.2's (measured 2027-01-01, see
+    auth_source_wire_formats.md §"OPS_SESSION on 9.1.2"): standard base64,
+    padded, of *size* bytes that are not text (not UTF-8 from the second
+    byte on, nearly every byte value present). Synthetic: a fixed arithmetic
+    sequence, never a recorded cookie."""
+    raw = bytearray((i * 167 + 13) % 256 for i in range(size))
+    raw[1] = 0xFF  # where the measured cookie stops being UTF-8
+    return base64.b64encode(bytes(raw)).decode()
 _NETBIOS = re.compile(r"^[A-Za-z0-9_-]+\\")  # INT\user, not int.example.net\user
 
 
@@ -71,15 +90,33 @@ class FakeUIHttp:
     malformed source list). Both requests honour ``allow_redirects`` the
     way ``requests`` does: a 3xx with a ``Location`` is followed when it is
     True, and a 307/308 re-sends the POST body, recorded as a second call.
+
+    ``ops_session``: the cookie ``index.action`` sets (default: the base64
+    JSON of builds through 9.1.1; :func:`opaque_ops_session` for 9.1.2;
+    None for no cookie). ``global_data(host) -> FakeResp`` replaces the
+    answer of ``commonJS.action?mainAction=getApplicationGlobalData``, which
+    by default is what was measured on 9.1.1 and 9.1.2: 302 until
+    ``index.action`` has been requested in a logged-in session, then JSON
+    carrying ``secureToken``. ``logout_answer() -> FakeResp`` replaces the
+    302 that logout answers. After a logout the session is gone.
     """
 
+    _DEFAULT = object()
+
     def __init__(self, sources, *, local_users=("admin",), refuse_all=False,
-                 post_answer=None, lookup_answer=None):
+                 post_answer=None, lookup_answer=None, ops_session=_DEFAULT,
+                 global_data=None, logout_answer=None):
         self.sources = sources
         self.local_users = set(local_users)
         self.refuse_all = refuse_all
         self.post_answer = post_answer
         self.lookup_answer = lookup_answer
+        self.ops_session = (json_ops_session() if ops_session is self._DEFAULT
+                            else ops_session)
+        self.global_data = global_data
+        self.logout_answer = logout_answer
+        self.logged_in = False   # the login POST answered ok
+        self.indexed = False     # index.action was requested while logged in
         self.calls = []
         self.cookies = _Cookies()
         self.headers = {}
@@ -106,11 +143,24 @@ class FakeUIHttp:
             if src is None:
                 return FakeResp(200, "<html>login</html>")
             return FakeResp(200, body=src)
+        if path == "/ui/login.action" and params.get("mainAction") == "logout":
+            if self.logout_answer is not None:
+                return self.logout_answer()
+            self.logged_in = self.indexed = False
+            return FakeResp(302, "", headers={"Location": "login.action?skipSSO=true"})
         if path == "/ui/login.action":
             return FakeResp(200, "<html>login page</html>")
         if path == "/ui/index.action":
-            payload = base64.b64encode(json.dumps({"csrfToken": DUMMY_CSRF}).encode())
-            return FakeResp(302, "", cookies={"OPS_SESSION": payload.decode()})
+            self.indexed = self.logged_in
+            cookies = {"OPS_SESSION": self.ops_session} if self.ops_session else {}
+            return FakeResp(302, "", cookies=cookies)
+        if (path == "/ui/commonJS.action"
+                and params.get("mainAction") == "getApplicationGlobalData"):
+            if self.global_data is not None:
+                return self.global_data(host)
+            if not (self.logged_in and self.indexed):
+                return FakeResp(302, "")
+            return FakeResp(200, body={"secureToken": DUMMY_CSRF, "alertTypes": {}})
         return FakeResp(404, "")
 
     def post(self, url, data=None, allow_redirects=True, **kw):
@@ -124,11 +174,14 @@ class FakeUIHttp:
                 # requests keeps the method and the body on 307/308.
                 self.calls.append(("POST", self._split(r.headers["Location"])[0],
                                    self._split(r.headers["Location"])[1], form))
+                self.logged_in = True
                 return FakeResp(200, "ok")
+            self.logged_in = r.status_code == 200 and (r.text or "").strip() == "ok"
             return r
         if path != "/ui/login.action":
             return FakeResp(404, "")
-        return FakeResp(200, "ok" if self._accepts(host, form) else "?")
+        self.logged_in = self._accepts(host, form)
+        return FakeResp(200, "ok" if self.logged_in else "?")
 
     def _accepts(self, host, form):
         if self.refuse_all:
@@ -143,6 +196,13 @@ class FakeUIHttp:
     # helpers for assertions
     def logins(self):
         return [c for c in self.calls if c[0] == "POST" and c[2] == "/ui/login.action"]
+
+    def logouts(self):
+        return [c for c in self.calls
+                if c[0] == "GET" and c[3].get("mainAction") == "logout"]
+
+    def global_data_calls(self):
+        return [c for c in self.calls if c[2] == "/ui/commonJS.action"]
 
     def posts(self):
         return [c for c in self.calls if c[0] == "POST"]

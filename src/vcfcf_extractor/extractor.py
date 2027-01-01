@@ -98,7 +98,9 @@ def _build_ui_client(host: str, user: str, password: str, verify_ssl: bool,
       Step 1: GET /ui/login.action?vcf=1      -- seed JSESSIONID
       Step 2: POST /ui/login.action (form)    -- authenticate
       Step 3: GET /ui/index.action (no redir) -- receive OPS_SESSION cookie;
-                                                 decode to get csrfToken
+                                                 csrfToken from it, or from
+                                                 commonJS getApplicationGlobalData
+                                                 on 9.1.2 (vcfcf_common.ui_login)
 
     ``auth_source`` is the run's source name (the CLI passes the profile's
     AUTH_SOURCE under the --host rule, issue #318); the default is the local

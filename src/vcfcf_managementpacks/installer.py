@@ -417,8 +417,11 @@ class _UISession:
 
     AUTH PATTERN
     The /ui/ context is the main VCF Ops ExtJS SPA.  It uses a JSESSIONID scoped
-    to /ui/ (separate from the /admin/ context).  CSRF token comes from the
-    base64-decoded OPS_SESSION cookie obtained from GET /ui/index.action.
+    to /ui/ (separate from the /admin/ context).  The CSRF token comes from
+    the shared login (vcfcf_common.ui_login): the OPS_SESSION cookie's
+    csrfToken after GET /ui/index.action where that cookie is base64 JSON
+    (through 9.1.1), else the secureToken of /ui/commonJS.action
+    getApplicationGlobalData (9.1.2, where the cookie is opaque).
 
     CSRF is injected by the SPA's commonJS.action Ext.Ajax requestbefore hook
     as both a form field (secureToken=<csrf>) and a header (secureToken: <csrf>).
@@ -486,7 +489,10 @@ class _UISession:
                  for a non-local auth source, getAuthSources resolves its id.
         Step 2:  POST /ui/login.action with full credential form.
         Step 3:  GET /ui/index.action (no redirect) to receive OPS_SESSION cookie;
-                 decode base64(OPS_SESSION) and extract csrfToken.
+                 the CSRF token is its csrfToken where the cookie is base64
+                 JSON (through 9.1.1), else the secureToken of commonJS
+                 getApplicationGlobalData (9.1.2). All of it is
+                 vcfcf_common.ui_login.login(); nothing is decoded here.
 
         IMPORTANT: do NOT follow the 302 redirect from index.action.
         Following it invalidates OPS_SESSION (the redirect target sets

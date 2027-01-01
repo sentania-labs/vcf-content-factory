@@ -1207,16 +1207,137 @@ def _ui_refusal_message(host: str, user: str, entry, local: bool, raw: str) -> s
             f"could echo the login form.")
 
 
+# --- the /ui/ session's CSRF token ------------------------------------------
+# Same rules and sentences as vcfcf_common.ui_login (_csrf_from_cookie,
+# _global_data_token, _no_token_message, _close_note) and install.ps1
+# (Get-UiCsrfFromCookie, Get-UiGlobalDataToken, Get-UiNoTokenMessage,
+# Get-UiCloseNote); tests/test_ui_login_token_parity.py pins the three.
+#
+# Through VCF Operations 9.1.1 the OPS_SESSION cookie is base64 JSON carrying
+# csrfToken. On 9.1.2 it is opaque (base64 of bytes that are not text), and
+# the token is the secureToken of
+# GET /ui/commonJS.action?mainAction=getApplicationGlobalData, asked after
+# index.action (before it the answer is 302).
+_UI_GLOBAL_DATA = "commonJS.action?mainAction=getApplicationGlobalData"
+_UI_SESSION_CLOSED = " The session this login opened was logged out."
+_UI_SESSION_LEFT_OPEN = (
+    " The session this login opened could not be logged out; it holds the "
+    "account's slot until the console times it out, and a login before "
+    "then may answer concurrentSessionDetected.")
+# Standard base64, padded; no other alphabet, no whitespace, no quoting.
+_UI_BASE64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+# Seconds the cleanup logout may take: the failed login's error must not
+# wait minutes on a dead connection.
+_UI_LOGOUT_TIMEOUT_S = 10
+# Deepest nesting (objects and arrays open at once, the document's own
+# object included) a JSON text may have and still be read; all three copies
+# refuse past it, since Python's parser and install.ps1's scanner would
+# otherwise give up at different depths. The measured answer nests 5 deep.
+_UI_JSON_MAX_DEPTH = 64
+# A whole JSON string, or one bracket: what the depth count steps over.
+_UI_JSON_DEPTH_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]')
+
+
+def _ui_json_too_deep(text: str) -> bool:
+    """True when *text* opens more than _UI_JSON_MAX_DEPTH containers at
+    once, counted on the text (brackets inside strings skipped)."""
+    depth = 0
+    for m in _UI_JSON_DEPTH_RE.finditer(text):
+        ch = m.group()
+        if ch in "[{":
+            depth += 1
+            if depth > _UI_JSON_MAX_DEPTH:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _ui_json_object_token(text, key: str) -> Optional[str]:
+    """The non-empty string at *key* of the JSON object *text*, else None
+    (nested deeper than _UI_JSON_MAX_DEPTH included). The key matches
+    exactly, case included."""
+    if not isinstance(text, str) or not text.strip().startswith("{"):
+        return None
+    if _ui_json_too_deep(text):
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # not JSON, or nested past reading
+        return None
+    token = data.get(key) if isinstance(data, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _ui_csrf_from_cookie(cookie) -> Optional[str]:
+    """csrfToken from an OPS_SESSION cookie that is standard padded base64
+    of UTF-8 JSON (through 9.1.1), else None (9.1.2: the decoded bytes are
+    not text). Nothing of the cookie leaves this function but the token."""
+    if not isinstance(cookie, str) or not cookie or len(cookie) % 4:
+        return None
+    if not _UI_BASE64_RE.fullmatch(cookie):
+        return None
+    try:
+        text = base64.b64decode(cookie).decode("utf-8")
+    except ValueError:  # binascii.Error, UnicodeDecodeError
+        return None
+    return _ui_json_object_token(text, "csrfToken")
+
+
+def _ui_global_data_token(status, text) -> Optional[str]:
+    """secureToken from a getApplicationGlobalData answer: HTTP 200 whose
+    body is a JSON object carrying it, else None."""
+    if status != 200:
+        return None
+    return _ui_json_object_token(text, "secureToken")
+
+
+def _ui_no_token_message(host: str, had_cookie: bool, global_status) -> str:
+    """The failure when a login the server accepted yields no token. Names
+    what was asked and the status; never a cookie or an answer's text."""
+    if not had_cookie:
+        return (f"OPS_SESSION cookie not received from /ui/index.action on {host}, "
+                f"and {_UI_GLOBAL_DATA} answered HTTP {global_status} without a "
+                f"secureToken; check the credentials, the auth source and that "
+                f"the account has UI access.")
+    return (f"no CSRF token for the /ui/ session on {host}: the OPS_SESSION cookie "
+            f"is not base64 JSON carrying csrfToken (the form through 9.1.1), and "
+            f"{_UI_GLOBAL_DATA} (the source on 9.1.2) answered HTTP {global_status} "
+            f"without a secureToken.")
+
+
+def _ui_close_note(session, host: str) -> str:
+    """Log out the session a failed login opened (a session left open holds
+    the account's slot: the next login answers concurrentSessionDetected),
+    and say whether that worked. Logout answers 302. Bounded by
+    _UI_LOGOUT_TIMEOUT_S; a logout that times out is "not logged out"."""
+    try:
+        r = session.get(f"https://{host}/ui/login.action",
+                        params={"mainAction": "logout"}, allow_redirects=False,
+                        timeout=_UI_LOGOUT_TIMEOUT_S)
+        done = r.status_code == 302
+    except Exception:  # best effort; the login failure is the news
+        done = False
+    return _UI_SESSION_CLOSED if done else _UI_SESSION_LEFT_OPEN
+
+
 # ---------------------------------------------------------------------------
 # UI session client (dashboards + views delete)
 # ---------------------------------------------------------------------------
 class UIClient:
     """Minimal UI-session client for dashboard and view delete.
 
-    Authentication flow (three steps):
+    Authentication flow:
       1. GET /ui/login.action?vcf=1  -- seeds JSESSIONID
       2. POST /ui/login.action (form creds) -- validates credentials
-      3. GET /ui/index.action (no redirect) -- OPS_SESSION with csrfToken
+      3. GET /ui/index.action (no redirect) -- completes the session, sets
+         OPS_SESSION
+      4. the CSRF token: OPS_SESSION's csrfToken where the cookie is base64
+         JSON (through 9.1.1), else secureToken from
+         GET /ui/commonJS.action?mainAction=getApplicationGlobalData (9.1.2)
+
+    A login the server accepted that then fails, for any reason (Ctrl-C
+    included), is logged out before the error goes on.
 
     See knowledge/context/api-surface/dashboard_delete_api.md for full protocol documentation.
     """
@@ -1246,7 +1367,10 @@ class UIClient:
         password to the Location. The seed GET does follow one (it carries
         no credential, and the installers have always followed it there);
         install.ps1 does the same. No answer text that could echo the form
-        reaches a message."""
+        reaches a message. The token comes from the OPS_SESSION cookie when
+        it is base64 JSON, else from getApplicationGlobalData; a failure
+        after the server answered ok logs the session out and says whether
+        the logout answered 302."""
         s = _new_session(self._verify_ssl)
         host = self._host
         url = f"https://{host}/ui/login.action"
@@ -1277,6 +1401,7 @@ class UIClient:
             _die(f"UI login: cannot connect to {host}. No credential was sent.")
 
         # Step 2: the form; never follow a redirect.
+        accepted = False
         try:
             resp = s.post(url, data=_ui_login_form(self._user, self._password, entry),
                           allow_redirects=False)
@@ -1288,6 +1413,7 @@ class UIClient:
             raw = (resp.text or "").strip()
             if raw != "ok":
                 _die(_ui_refusal_message(host, self._user, entry, local, raw))
+            accepted = True
             # Step 3: hit index.action WITHOUT following the 302 redirect.
             # OPS_SESSION cookie is set on the 302 response and cleared if
             # the redirect is followed. A GET with no body: cookies only.
@@ -1295,20 +1421,34 @@ class UIClient:
                 f"https://{self._host}/ui/index.action",
                 allow_redirects=False,
             )
+            ops_cookie = resp.cookies.get("OPS_SESSION") or s.cookies.get("OPS_SESSION")
+            # Step 4: the token, from the cookie where it is readable
+            # (through 9.1.1), else from the session's global data (9.1.2).
+            csrf_token = _ui_csrf_from_cookie(ops_cookie)
+            global_status = None
+            if not csrf_token:
+                resp = s.get(f"https://{self._host}/ui/commonJS.action",
+                             params={"mainAction": "getApplicationGlobalData"},
+                             allow_redirects=False)
+                global_status = resp.status_code
+                csrf_token = _ui_global_data_token(global_status, resp.text)
         except requests.exceptions.RequestException:
+            closed = _ui_close_note(s, host) if accepted else ""
             _die(f"UI login: the connection to {host} failed after the login form "
                  f"was sent or while sending it; the server may have received the "
-                 f"credential. Check the host and the network, then retry.")
-        ops_cookie = resp.cookies.get("OPS_SESSION") or s.cookies.get("OPS_SESSION")
-        if not ops_cookie:
-            _die("OPS_SESSION cookie not received -- check credentials and auth source")
-        try:
-            ops_data = json.loads(base64.b64decode(ops_cookie))
-        except Exception as exc:
-            _die(f"Failed to decode OPS_SESSION cookie: {exc}")
-        csrf_token = ops_data.get("csrfToken")
+                 f"credential. Check the host and the network, then retry.{closed}")
+        except BaseException:
+            # Anything else once the server answered ok (a cookie jar
+            # holding OPS_SESSION twice, Ctrl-C on a stalled answer): the
+            # session is open and nothing will use it, so close it, then
+            # let the exception go on unchanged. A refusal's exit gets here
+            # too, with nothing accepted and so nothing to close.
+            if accepted:
+                _ui_close_note(s, host)
+            raise
         if not csrf_token:
-            _die("csrfToken not found in OPS_SESSION payload")
+            closed = _ui_close_note(s, host)
+            _die(_ui_no_token_message(host, bool(ops_cookie), global_status) + closed)
 
         self._session = s
         self._csrf_token = csrf_token
@@ -2949,12 +3089,18 @@ _MAT_EXPORT_BROKEN_CAUSE = (
 )
 
 
+def _mat_the_resources(names) -> str:
+    """``the resource 'A'`` or ``the resources 'A', 'B'``."""
+    noun = "resource" if len(names) == 1 else "resources"
+    return f"the {noun} {_mat_quoted(names)}"
+
+
 def _mat_describe(st: dict) -> str:
     """Same sentences as vcfcf_core.dashboards.materialization.describe_status,
     state for state, the unchecked (export returned nothing for the owner)
     one included; tests/test_install_materialization.py pins it."""
     resources = (
-        f" It also binds the resources {_mat_quoted(st['resources'])}."
+        f" It also binds {_mat_the_resources(st['resources'])}."
         if st["resources"] else ""
     )
     if st["state"] == _MAT_STALLED:
@@ -2969,9 +3115,15 @@ def _mat_describe(st: dict) -> str:
         )
     if st["state"] in (_MAT_INCOMPLETE, _MAT_SETTLING):
         kinds = ", ".join(st["pending"]) or "(none named)"
+        kind_noun = "adapter kind" if len(st["pending"]) == 1 else "adapter kinds"
         res = (
-            f" and the resources {_mat_quoted(st['resources'])}"
+            f" and {_mat_the_resources(st['resources'])}"
             if st["resources"] else ""
+        )
+        named = (
+            "the named resource exists"
+            if len(st["resources"]) == 1 else
+            "the named resources exist"
         )
         installed = (
             "Every adapter kind is installed, so it may still finish"
@@ -2982,11 +3134,11 @@ def _mat_describe(st: dict) -> str:
         return (
             f"dashboard '{st['name']}' had not finished building "
             f"{st['after']} s after the import. It waits on the "
-            f"adapter kinds {kinds}{res}. {installed} (the background pass "
+            f"{kind_noun} {kinds}{res}. {installed} (the background pass "
             f"can take about 20 minutes; opening it once in the UI is "
             f"faster), but it does not always: a factory dashboard stayed "
             f"incomplete for 19 days with every adapter installed. If it is "
-            f"still incomplete later, check that the named resources exist "
+            f"still incomplete later, check that {named} "
             f"on this instance."
         )
     if st["state"] == _MAT_UNCHECKED:

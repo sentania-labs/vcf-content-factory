@@ -3573,6 +3573,14 @@ $script:MatExportBrokenCause = ("A broken export drops every dashboard of one ow
     "user <id>. Error: JSONObject[`"id`"] not found'). Deleting the " +
     "offending dashboard makes the next export whole again.")
 
+function Get-MatTheResources {
+    param($Names)
+    # "the resource 'A'" or "the resources 'A', 'B'".
+    $noun = "resources"
+    if (@($Names).Count -eq 1) { $noun = "resource" }
+    return "the $noun $(Get-MatQuoted $Names)"
+}
+
 function Get-MatDescription {
     param($Status)
     # Same sentences as vcfcf_core.dashboards.materialization.describe_status,
@@ -3580,7 +3588,7 @@ function Get-MatDescription {
     # one included.
     $resources = ""
     if (@($Status.Resources).Count -gt 0) {
-        $resources = " It also binds the resources $(Get-MatQuoted $Status.Resources)."
+        $resources = " It also binds $(Get-MatTheResources $Status.Resources)."
     }
     if ($Status.State -eq $script:MatStalled) {
         $kinds = @($Status.Missing) -join ", "
@@ -3597,8 +3605,12 @@ function Get-MatDescription {
         if (-not $kinds) { $kinds = "(none named)" }
         $res = ""
         if (@($Status.Resources).Count -gt 0) {
-            $res = " and the resources $(Get-MatQuoted $Status.Resources)"
+            $res = " and $(Get-MatTheResources $Status.Resources)"
         }
+        $kindNoun = "adapter kinds"
+        if (@($Status.Pending).Count -eq 1) { $kindNoun = "adapter kind" }
+        $named = "the named resources exist"
+        if (@($Status.Resources).Count -eq 1) { $named = "the named resource exists" }
         if ($Status.KindsKnown) {
             $installedText = "Every adapter kind is installed, so it may still finish"
         } else {
@@ -3607,11 +3619,11 @@ function Get-MatDescription {
         }
         return ("dashboard '$($Status.Name)' had not finished building " +
             "$($Status.After) s after the import. It waits on the " +
-            "adapter kinds $kinds$res. $installedText (the background pass " +
+            "$kindNoun $kinds$res. $installedText (the background pass " +
             "can take about 20 minutes; opening it once in the UI is " +
             "faster), but it does not always: a factory dashboard stayed " +
             "incomplete for 19 days with every adapter installed. If it is " +
-            "still incomplete later, check that the named resources exist " +
+            "still incomplete later, check that $named " +
             "on this instance.")
     }
     if ($Status.State -eq $script:MatUnchecked) {
@@ -4185,6 +4197,213 @@ function Close-UiHttp {
     }
 }
 
+# --- the /ui/ session's CSRF token ------------------------------------------
+# Same rules and sentences as install.py (_ui_csrf_from_cookie,
+# _ui_global_data_token, _ui_no_token_message, _ui_close_note) and
+# vcfcf_common.ui_login; tests/test_ui_login_token_parity.py pins the three.
+#
+# Through VCF Operations 9.1.1 the OPS_SESSION cookie is base64 JSON carrying
+# csrfToken.  On 9.1.2 it is opaque (base64 of bytes that are not text), and
+# the token is the secureToken of
+# GET /ui/commonJS.action?mainAction=getApplicationGlobalData, asked after
+# index.action (before it the answer is 302).
+$script:UiGlobalData = "commonJS.action?mainAction=getApplicationGlobalData"
+$script:UiSessionClosed = " The session this login opened was logged out."
+$script:UiSessionLeftOpen = (" The session this login opened could not be logged out; it holds the " +
+    "account's slot until the console times it out, and a login before " +
+    "then may answer concurrentSessionDetected.")
+
+# One JSON token at the current position: a string, a structural character,
+# or a scalar.  JSON whitespace only (space, tab, CR, LF); a string holds no
+# raw control character; the scalars are json.loads' (NaN and the infinities
+# included), so the reading below agrees with Python's on what is JSON.
+$script:UiJsonTokenRegex = New-Object System.Text.RegularExpressions.Regex(
+    ('\G[ \t\n\r]*(?:(?<s>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")' +
+     '|(?<p>[{}\[\]:,])' +
+     '|(?<l>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![0-9A-Za-z.+])|true|false|null|NaN|-?Infinity))'),
+    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+# Deepest nesting (objects and arrays open at once, the document's own
+# object included) a JSON text may have and still be read.  install.py's
+# parser gives up at Python's recursion limit and this scanner has none, so
+# both refuse at this fixed depth instead.  The measured answer nests 5 deep.
+$script:UiJsonMaxDepth = 64
+
+function ConvertFrom-UiJsonString {
+    param([string]$Quoted)
+    # The value of one JSON string token (its quotes included).
+    $inner = $Quoted.Substring(1, $Quoted.Length - 2)
+    if ($inner.IndexOf([char]92) -lt 0) { return $inner }
+    return [regex]::Replace($inner, '\\(u[0-9a-fA-F]{4}|.)', {
+        param($m)
+        $e = $m.Groups[1].Value
+        switch -CaseSensitive ([string]$e[0]) {
+            'u' { return [string][char][Convert]::ToInt32($e.Substring(1), 16) }
+            'b' { return [string][char]8 }
+            'f' { return [string][char]12 }
+            'n' { return [string][char]10 }
+            'r' { return [string][char]13 }
+            't' { return [string][char]9 }
+            default { return $e }
+        }
+    })
+}
+
+function Get-UiJsonObjectToken {
+    param($Text, [string]$Key)
+    # The non-empty string at $Key of the JSON object $Text, else $null (not
+    # an object, not JSON, nested deeper than $script:UiJsonMaxDepth, no such
+    # key, or a value that is not a non-empty string).  The key matches
+    # exactly, case included; of a repeated key the last one counts.  Same answers as install.py _ui_json_object_token
+    # (json.loads).
+    #
+    # Read by a small scanner, not ConvertFrom-Json.  The answer of
+    # getApplicationGlobalData (about 200 KB) nests an object with an empty
+    # key, which ConvertFrom-Json refuses outright, as it does keys that
+    # differ only in case; -AsHashtable is not in Windows PowerShell 5.1.
+    # The scanner checks the whole text is one well-formed JSON value and
+    # builds nothing but the one string asked for.
+    if (-not ($Text -is [string])) { return $null }
+    if (-not $Text.Trim().StartsWith("{")) { return $null }
+    $rx = $script:UiJsonTokenRegex
+    $pos = 0
+    $stack = New-Object System.Collections.Generic.Stack[string]   # "o" / "a" per open container
+    # What may come next: v(alue), k(ey), K (key or "}"), V (value or "]"),
+    # c(olon), n (comma or the container's end), e(nd of text).
+    $expect = "v"
+    $pendingKey = $null     # the key just read at the top level, when it is $Key
+    $found = $false
+    $token = $null
+    while ($true) {
+        $m = $rx.Match($Text, $pos)
+        if (-not $m.Success) { break }
+        $pos = $m.Index + $m.Length
+        $isValueStart = $false
+        if ($m.Groups["s"].Success) {
+            if ($expect -ceq "k" -or $expect -ceq "K") {
+                $pendingKey = $false
+                if ($stack.Count -eq 1) {
+                    $pendingKey = ((ConvertFrom-UiJsonString $m.Groups["s"].Value) -ceq $Key)
+                }
+                $expect = "c"
+                continue
+            }
+            if ($expect -cne "v" -and $expect -cne "V") { return $null }
+            if ($stack.Count -eq 1 -and $pendingKey) {
+                $found = $true
+                $token = ConvertFrom-UiJsonString $m.Groups["s"].Value
+            }
+            $isValueStart = $true
+        } elseif ($m.Groups["l"].Success) {
+            if ($expect -cne "v" -and $expect -cne "V") { return $null }
+            if ($stack.Count -eq 1 -and $pendingKey) { $found = $true; $token = $null }
+            $isValueStart = $true
+        } else {
+            $ch = $m.Groups["p"].Value
+            if ($ch -ceq "{" -or $ch -ceq "[") {
+                if ($expect -cne "v" -and $expect -cne "V") { return $null }
+                if ($stack.Count -eq 1 -and $pendingKey) { $found = $true; $token = $null }
+                if ($stack.Count -ge $script:UiJsonMaxDepth) { return $null }
+                if ($ch -ceq "{") { $stack.Push("o"); $expect = "K" } else { $stack.Push("a"); $expect = "V" }
+                $pendingKey = $false
+                continue
+            }
+            if ($ch -ceq ":") {
+                if ($expect -cne "c") { return $null }
+                $expect = "v"
+                continue
+            }
+            if ($ch -ceq ",") {
+                if ($expect -cne "n" -or $stack.Count -eq 0) { return $null }
+                if ($stack.Peek() -ceq "o") { $expect = "k" } else { $expect = "v" }
+                continue
+            }
+            # "}" or "]": closes the innermost container, which must match.
+            if ($stack.Count -eq 0) { return $null }
+            $kind = $stack.Peek()
+            if ($ch -ceq "}") {
+                if ($kind -cne "o" -or ($expect -cne "K" -and $expect -cne "n")) { return $null }
+            } else {
+                if ($kind -cne "a" -or ($expect -cne "V" -and $expect -cne "n")) { return $null }
+            }
+            $null = $stack.Pop()
+            if ($stack.Count -eq 0) { $expect = "e" } else { $expect = "n" }
+            continue
+        }
+        if ($isValueStart) {
+            # A scalar or a string stood where a value belongs.
+            $pendingKey = $false
+            if ($stack.Count -eq 0) { $expect = "e" } else { $expect = "n" }
+        }
+    }
+    # Every token read: nothing but whitespace may be left, and the one
+    # value must be complete.
+    if ($expect -cne "e") { return $null }
+    if ($Text.Substring($pos).Trim(" `t`r`n".ToCharArray()).Length -ne 0) { return $null }
+    if ($found -and ($token -is [string]) -and $token.Length -gt 0) { return $token }
+    return $null
+}
+
+function Get-UiCsrfFromCookie {
+    param($Cookie)
+    # csrfToken from an OPS_SESSION cookie that is standard padded base64 of
+    # UTF-8 JSON (through 9.1.1), else $null (9.1.2: the decoded bytes are not
+    # text).  Nothing of the cookie leaves this function but the token, and
+    # no error text either: a parser's message can quote what it could not
+    # read.
+    if (-not ($Cookie -is [string]) -or $Cookie.Length -eq 0) { return $null }
+    if (($Cookie.Length % 4) -ne 0) { return $null }
+    if ($Cookie -cnotmatch '\A[A-Za-z0-9+/]*={0,2}\z') { return $null }
+    $text = $null
+    try {
+        $bytes = [Convert]::FromBase64String($Cookie)
+        # Throwing decoder: GetString on the default encoding replaces bad
+        # bytes instead of refusing them.
+        $utf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        $text = $utf8.GetString($bytes)
+    } catch { return $null }
+    return (Get-UiJsonObjectToken -Text $text -Key "csrfToken")
+}
+
+function Get-UiGlobalDataToken {
+    param($Status, $Text)
+    # secureToken from a getApplicationGlobalData answer: HTTP 200 whose body
+    # is a JSON object carrying it, else $null.
+    if ($Status -ne 200) { return $null }
+    return (Get-UiJsonObjectToken -Text $Text -Key "secureToken")
+}
+
+function Get-UiNoTokenMessage {
+    param([string]$OpsHost, [bool]$HadCookie, $GlobalStatus)
+    # The failure when a login the server accepted yields no token.  Names
+    # what was asked and the status; never a cookie or an answer's text.
+    $status = if ($null -eq $GlobalStatus) { "None" } else { [string]$GlobalStatus }
+    if (-not $HadCookie) {
+        return ("OPS_SESSION cookie not received from /ui/index.action on $OpsHost, " +
+            "and $($script:UiGlobalData) answered HTTP $status without a " +
+            "secureToken; check the credentials, the auth source and that " +
+            "the account has UI access.")
+    }
+    return ("no CSRF token for the /ui/ session on ${OpsHost}: the OPS_SESSION cookie " +
+        "is not base64 JSON carrying csrfToken (the form through 9.1.1), and " +
+        "$($script:UiGlobalData) (the source on 9.1.2) answered HTTP $status " +
+        "without a secureToken.")
+}
+
+function Get-UiCloseNote {
+    param([string]$OpsHost)
+    # Log out the session a failed login opened (a session left open holds
+    # the account's slot: the next login answers concurrentSessionDetected),
+    # and say whether that worked.  Logout answers 302; it is not followed.
+    $done = $false
+    try {
+        $r = Invoke-UiHttp -Method GET -Uri "https://$OpsHost/ui/login.action?mainAction=logout"
+        $done = ($r.Status -eq 302)
+    } catch { $done = $false }
+    if ($done) { return $script:UiSessionClosed }
+    return $script:UiSessionLeftOpen
+}
+
 function Start-UISession {
     # The /ui/ login.  A local source posts the localItem form exactly as
     # before, with no lookup.  Any other source is resolved by name through
@@ -4193,7 +4412,10 @@ function Start-UISession {
     # reads only authSourceId).  Only the seed GET, which carries no
     # credential, follows a redirect (as install.py does); the lookup and the
     # POST follow none.  No answer text that could echo the form reaches a
-    # message.  Same rules and texts as install.py UIClient.login.
+    # message.  The token comes from the OPS_SESSION cookie when it is base64
+    # JSON, else from getApplicationGlobalData; a failure after the server
+    # answered ok logs the session out and says whether the logout answered
+    # 302.  Same rules and texts as install.py UIClient.login.
     $cookieContainer = New-Object System.Net.CookieContainer
     $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
     $webSession.Cookies = $cookieContainer
@@ -4232,8 +4454,11 @@ function Start-UISession {
     if ($fail) { Close-UiHttp; Write-Fail $fail }
 
     # Step 2: the form; Step 3: index.action without the redirect (OPS_SESSION
-    # is set on the 302 and cleared if it is followed).
-    $index = $null
+    # is set on the 302 and cleared if it is followed); Step 4: the token,
+    # from the cookie where it is readable (through 9.1.1), else from the
+    # session's global data (9.1.2).
+    $accepted = $false
+    $token = $null
     try {
         $resp = Invoke-UiHttp -Method POST -Uri $loginUri `
             -Body (Get-UiLoginBody -User $script:User -Password $script:Password -Entry $entry)
@@ -4248,7 +4473,26 @@ function Start-UISession {
                 $fail = Get-UiRefusalMessage -OpsHost $opsHost -User $script:User -Entry $entry `
                     -Local $local -Raw $raw
             } else {
+                $accepted = $true
                 $index = Invoke-UiHttp -Method GET -Uri "https://$opsHost/ui/index.action"
+                $opsCookie = $null
+                foreach ($c in $script:WebSession.Cookies.GetCookies("https://$opsHost/")) {
+                    if ($c.Name -eq "OPS_SESSION") { $opsCookie = $c.Value; break }
+                }
+                if (-not $opsCookie) {
+                    foreach ($sc in @($index.SetCookie)) {
+                        if ("$sc" -match "OPS_SESSION=([^;]+)") { $opsCookie = $Matches[1]; break }
+                    }
+                }
+                $token = Get-UiCsrfFromCookie $opsCookie
+                if (-not $token) {
+                    $g = Invoke-UiHttp -Method GET -Uri "https://$opsHost/ui/$($script:UiGlobalData)"
+                    $token = Get-UiGlobalDataToken -Status $g.Status -Text $g.Content
+                    if (-not $token) {
+                        $fail = Get-UiNoTokenMessage -OpsHost $opsHost `
+                            -HadCookie ([bool]$opsCookie) -GlobalStatus $g.Status
+                    }
+                }
             }
         }
     } catch {
@@ -4256,32 +4500,11 @@ function Start-UISession {
             "was sent or while sending it; the server may have received the " +
             "credential. Check the host and the network, then retry.")
     }
+    # A login the server accepted must not be left open when it cannot be used.
+    if ($fail -and $accepted) { $fail += (Get-UiCloseNote -OpsHost $opsHost) }
     Close-UiHttp
     if ($fail) { Write-Fail $fail }
-
-    $opsCookie = $null
-    foreach ($c in $script:WebSession.Cookies.GetCookies("https://$opsHost/")) {
-        if ($c.Name -eq "OPS_SESSION") { $opsCookie = $c.Value; break }
-    }
-    if (-not $opsCookie -and $index) {
-        foreach ($sc in @($index.SetCookie)) {
-            if ("$sc" -match "OPS_SESSION=([^;]+)") { $opsCookie = $Matches[1]; break }
-        }
-    }
-    if (-not $opsCookie) {
-        Write-Fail "OPS_SESSION cookie not received -- check credentials and auth source"
-    }
-
-    try {
-        $decoded = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($opsCookie))
-        $opsData = $decoded | ConvertFrom-Json
-        $script:CsrfToken = $opsData.csrfToken
-    } catch {
-        Write-Fail "Failed to decode OPS_SESSION cookie: $_"
-    }
-    if (-not $script:CsrfToken) {
-        Write-Fail "csrfToken not found in OPS_SESSION payload"
-    }
+    $script:CsrfToken = $token
 }
 
 function Stop-UISession {
