@@ -39,19 +39,26 @@ editor, keep Step 1 (the `/internal/assign` call) Default-scoped
 because that's about resource-kind assignment, not enablement.
 Deferred until a user asks.
 
-## 3. Recommendations — authoring works, REST sync does not
+## 3. Recommendations: live sync works, distribution installers do not
 
-Recommendation YAML authoring under `recommendations/` is fully
-supported: `alert-author` writes recommendation files, alerts
-reference them by name, and the validator resolves all cross-
-references. Recommendations are included in `AlertContent.xml` in
-distribution packages and import correctly via content-zip.
-**However, `python3 -m vcfcf_alerts sync` (the live REST path)
-omits recommendations** because `POST /api/alertdefinitions` has no
-recommendations field — recommendations only travel via the
-AlertContent.xml import path. Users who sync alerts via the
-authoring loop will get alerts without recommendations until they
-re-import via a distribution package or content-zip.
+Recommendation YAML under `recommendations/` is fully supported for
+authoring: `alert-author` writes the files, alerts reference them by
+name, and the validator resolves the cross-references.
+
+**Live sync installs and attaches them.** Since #346 / #388
+(2026-12-14) `python3 -m vcfcf_alerts sync` imports recommendations by
+content zip under the factory's stable key and attaches them to the
+alert through `recommendationPriorityMap`. Wire format and the reason
+for the hybrid path:
+[`wire-formats/recommendation_sync_wire_format.md`](wire-formats/recommendation_sync_wire_format.md).
+Measured on 8.18.7 and 9.0.2; not measured on 9.1.1 or 9.1.2.
+
+**What still does not work:** the distribution install scripts
+(`install.py`, `install.ps1`) install a bundle's alerts without their
+recommendations (#393). The bundle's drag-and-drop `AlertContent.xml`
+does carry them. Related: the stock-content baseline has no
+recommendation ids, so bundle uninstall leaves third-party
+recommendations in place and exits 3 (#394).
 
 ## 4. Reference source clones
 
@@ -402,21 +409,24 @@ emits a WARNING for any other name, because third-party and
 characters. Every factory and factory-pak dashboard fits after the
 prefix move.
 
-## Summary dashboards: no Suite API, no pak binding, UI layer only
+## Summary dashboards: no Suite API, no content zip; a pak or the UI layer binds them
 
 VCF Ops can show a chosen dashboard on an object's Summary tab per object
-type ("Manage Summary Dashboards" in the UI). Two paths that look like they
-should work do not, and one undocumented path does.
+type ("Manage Summary Dashboards" in the UI). Two routes bind one, and two
+paths that look like they should work do not.
 
 **Does not work: the Suite API.** No endpoint, public or internal. All four
 OpenAPI specs searched by path and full body text (990 paths); zero contain
 "dash". Consistent with dashboards having no REST CRUD at all.
 
-**Does not work: shipping it in a pak.** Hard negative, established across
-51 vendor paks. `describeSchema.xsd` is byte-identical across pak
-generations and `ResourceKindType` has eight attributes, none binding a
-dashboard. Pak content is a closed taxonomy with no mapping file, and the
-string "summary" appears in zero install scripts corpus-wide.
+**Does work: shipping it in a pak.** `<pak>/content/dashboards/dashboards.properties`
+is read by the server-side pak installer and binds a shipped dashboard to a
+resource kind at install time. Seen on 8.18.7, 9.0.2 and 9.1.1. This is the
+route for SDK and MPB paks. Record and evidence:
+[`api-surface/summary_dashboard_pak_binding.md`](api-surface/summary_dashboard_pak_binding.md).
+An earlier version of this section called pak binding a hard negative from a
+51-pak survey; none of those paks happened to use the file (corrected
+2026-08-25).
 
 **Does not work: the content-import zip.** The per-dashboard field
 inventory carries no summary/default field (checked against 5+ specimens).
@@ -424,7 +434,7 @@ inventory carries no summary/default field (checked against 5+ specimens).
 the Dashboard Navigation drill-down (source widget to target dashboard,
 optionally naming receiving widgets on the target), not a summary binding.
 
-**Does work: the Struts UI layer.** `POST /ui/dashboard.action` with
+**Does work, for content outside a pak: the Struts UI layer.** `POST /ui/dashboard.action` with
 `mainAction=associateResourceKindDashboards`, session-cookie auth plus CSRF
 token, keyed by resourceKind, bulk (one call carries the whole map). Full
 wire shape, the deterministic resourceKindId formula, and the support
