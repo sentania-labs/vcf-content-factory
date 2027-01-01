@@ -66,11 +66,33 @@ SOURCES = [
 LOOKUP_OK = {"status": 200, "content": json.dumps(SOURCES)}
 
 
-def _case(name, auth_source, user="admin", lookup=None, post=None, index=None, seed=None):
+#: getApplicationGlobalData as measured: 302 with no body unless the session
+#: is logged in and index.action was asked; then JSON carrying secureToken.
+GLOBAL_302 = {"status": 302, "content": ""}
+GLOBAL_OK = {"status": 200, "content": json.dumps({"secureToken": "csrf-g", "alertTypes": {}})}
+LOGOUT_302 = {"status": 302, "content": ""}
+
+
+def _opaque_cookie(size=628):
+    """Shaped like 9.1.2's OPS_SESSION (standard padded base64 of bytes that
+    are not text); synthetic, as tests/ui_login_fakes.opaque_ops_session."""
+    raw = bytearray((i * 167 + 13) % 256 for i in range(size))
+    raw[1] = 0xFF
+    return base64.b64encode(bytes(raw)).decode()
+
+
+INDEX_OPAQUE = {"status": 302, "content": "",
+                "set_cookie": f"OPS_SESSION={_opaque_cookie()}; Path=/vcf-operations; Secure"}
+
+
+def _case(name, auth_source, user="admin", lookup=None, post=None, index=None, seed=None,
+          global_data=None, logout=None):
     responses = {"seed": seed or {"status": 200, "content": "<html/>"},
                  "lookup": lookup or LOOKUP_OK,
                  "post": post or {"status": 200, "content": "ok"},
-                 "index": index or INDEX_OK}
+                 "index": index or INDEX_OK,
+                 "global": global_data or GLOBAL_302,
+                 "logout": logout or LOGOUT_302}
     return {"name": name, "auth_source": auth_source, "user": user, "password": PW,
             "responses": responses}
 
@@ -115,6 +137,24 @@ CASES = [
     _case("lookup-throws", "ad", lookup={"throw": True}),
     _case("index-throws", "ad", index={"throw": True}),
     _case("no-ops-session", "", index={"status": 200, "content": ""}),
+    # 9.1.2: the cookie is opaque; the token is getApplicationGlobalData's.
+    _case("opaque-cookie", "", index=INDEX_OPAQUE, global_data=GLOBAL_OK),
+    _case("opaque-cookie-ad", "ad", user="svc@corp.example", index=INDEX_OPAQUE,
+          global_data=GLOBAL_OK),
+    _case("no-cookie-global-ok", "", index={"status": 200, "content": "<html/>"},
+          global_data=GLOBAL_OK),
+    # No token anywhere: the accepted session is logged out, and the line says so.
+    _case("opaque-global-302", "", index=INDEX_OPAQUE),
+    _case("opaque-global-html", "", index=INDEX_OPAQUE,
+          global_data={"status": 200, "content": "<html>login</html>"}),
+    _case("opaque-global-no-token", "", index=INDEX_OPAQUE,
+          global_data={"status": 200, "content": '{"alertTypes": {}}'}),
+    _case("opaque-global-500", "", index=INDEX_OPAQUE,
+          global_data={"status": 500, "content": "boom"}),
+    _case("opaque-global-throws", "", index=INDEX_OPAQUE, global_data={"throw": True}),
+    _case("no-token-logout-200", "", index=INDEX_OPAQUE,
+          logout={"status": 200, "content": "<html/>"}),
+    _case("no-token-logout-throws", "", index=INDEX_OPAQUE, logout={"throw": True}),
 ]
 
 LEGACY_FORM = {
@@ -165,6 +205,11 @@ class _FakeSession:
             step = "seed"
         elif params == {"mainAction": "getAuthSources"}:
             step = "lookup"
+        elif params == {"mainAction": "logout"} and url.endswith("/ui/login.action"):
+            step = "logout"
+        elif (params == {"mainAction": "getApplicationGlobalData"}
+              and url.endswith("/ui/commonJS.action")):
+            step = "global"
         elif url.endswith("/ui/index.action"):
             step = "index"
         else:
@@ -290,7 +335,11 @@ POST_FAILURES = {
                    "Check the host and the network, then retry.",
     "index-throws": "UI login: the connection to ops.example.test failed after the login form "
                     "was sent",
-    "no-ops-session": "OPS_SESSION cookie not received -- check credentials and auth source",
+    "no-ops-session": "OPS_SESSION cookie not received from /ui/index.action on "
+                      "ops.example.test, and commonJS.action?mainAction=getApplicationGlobalData "
+                      "answered HTTP 302 without a secureToken; check the credentials, the auth "
+                      "source and that the account has UI access. The session this login opened "
+                      "was logged out.",
 }
 
 
@@ -587,3 +636,140 @@ def test_one_line_rule(install_mod):
     assert install_mod._one_line(None) == ""
     assert install_mod._one_line("  a\r\n  b \n\n c  ") == "a b c"
     assert install_mod._one_line("a  b") == "a  b"
+
+
+# --- the CSRF token: cookie (through 9.1.1) or global data (9.1.2) ------------------
+
+CLOSED = " The session this login opened was logged out."
+LEFT_OPEN = (" The session this login opened could not be logged out; it holds the account's "
+             "slot until the console times it out, and a login before then may answer "
+             "concurrentSessionDetected.")
+NO_TOKEN = ("no CSRF token for the /ui/ session on ops.example.test: the OPS_SESSION cookie is "
+            "not base64 JSON carrying csrfToken (the form through 9.1.1), and "
+            "commonJS.action?mainAction=getApplicationGlobalData (the source on 9.1.2) answered "
+            "HTTP {status} without a secureToken.")
+
+
+def test_a_json_cookie_needs_no_extra_request(install_mod, monkeypatch, capsys):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name("local-unset"))
+    assert got["csrf"] == "csrf-1"
+    assert [c[1] for c in got["calls"]] == ["seed", "post", "index"]
+
+
+@pytest.mark.parametrize("name, steps", [
+    ("opaque-cookie", ["seed", "post", "index", "global"]),
+    ("opaque-cookie-ad", ["seed", "lookup", "post", "index", "global"]),
+    ("no-cookie-global-ok", ["seed", "post", "index", "global"]),
+])
+def test_an_opaque_cookie_takes_the_token_from_global_data(install_mod, monkeypatch, capsys,
+                                                           name, steps):
+    """9.1.2: asked after index.action, without a redirect, and no logout."""
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"] is None and got["csrf"] == "csrf-g"
+    assert [c[1] for c in got["calls"]] == steps
+    assert got["calls"][-1][2] is None and got["calls"][-1][3] is False
+
+
+@pytest.mark.parametrize("name, status", [
+    ("opaque-global-302", 302), ("opaque-global-html", 200),
+    ("opaque-global-no-token", 200), ("opaque-global-500", 500)])
+def test_no_token_anywhere_logs_the_session_out(install_mod, monkeypatch, capsys, name, status):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["csrf"] is None
+    assert got["failed"] == NO_TOKEN.format(status=status) + CLOSED
+    assert [c[1] for c in got["calls"]] == ["seed", "post", "index", "global", "logout"]
+    assert got["calls"][-1][3] is False  # the logout follows no redirect
+    assert _opaque_cookie()[:16] not in got["failed"] and PW not in got["failed"]
+
+
+@pytest.mark.parametrize("name", ["index-throws", "opaque-global-throws"])
+def test_a_dropped_connection_after_ok_logs_the_session_out(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"] == (
+        "UI login: the connection to ops.example.test failed after the login form was sent "
+        "or while sending it; the server may have received the credential. Check the host "
+        "and the network, then retry." + CLOSED)
+    assert [c[1] for c in got["calls"]][-1] == "logout"
+
+
+@pytest.mark.parametrize("name", ["no-token-logout-200", "no-token-logout-throws"])
+def test_a_logout_that_does_not_answer_302_is_reported_as_left_open(install_mod, monkeypatch,
+                                                                    capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    assert got["failed"] == NO_TOKEN.format(status=302) + LEFT_OPEN
+
+
+@pytest.mark.parametrize("name", ["post-q-local", "post-307", "post-throws", "post-locked",
+                                  "not-found"])
+def test_a_login_that_was_not_accepted_is_not_logged_out(install_mod, monkeypatch, capsys, name):
+    got = _run_py(install_mod, monkeypatch, capsys, _by_name(name))
+    steps = [c[1] for c in got["calls"]]
+    assert "logout" not in steps and "global" not in steps and "index" not in steps
+    assert "logged out" not in got["failed"]
+
+
+# --- any exception after ok closes the session (review W1) -------------------------
+
+class _Conflict(RuntimeError):
+    """Stands in for requests.cookies.CookieConflictError, which is a
+    RuntimeError and not a RequestException."""
+
+
+def _login_raising(install_mod, monkeypatch, case, step, error):
+    session = _FakeSession(case)
+    real = session._answer
+
+    def answer(method, this_step, body, kwargs):
+        if this_step == step:
+            session.calls.append((method, this_step, body, kwargs.get("allow_redirects", True)))
+            raise error
+        return real(method, this_step, body, kwargs)
+
+    session._answer = answer
+    monkeypatch.setattr(install_mod, "_new_session", lambda verify: session)
+    ui = install_mod.UIClient(HOST, "admin", PW)
+    with pytest.raises(type(error)) as ei:
+        ui.login()
+    return ui, session, ei.value
+
+
+@pytest.mark.parametrize("error", [_Conflict("two OPS_SESSION cookies"), KeyboardInterrupt(),
+                                   ValueError("a bug")],
+                         ids=["cookie-conflict", "ctrl-c", "other-exception"])
+@pytest.mark.parametrize("step", ["index", "global"])
+def test_install_py_any_exception_after_ok_logs_the_session_out(install_mod, monkeypatch,
+                                                                 capsys, error, step):
+    ui, session, raised = _login_raising(install_mod, monkeypatch, _by_name("opaque-cookie"),
+                                         step, error)
+    assert raised is error                          # not reworded, not swallowed
+    assert [c[1] for c in session.calls][-1] == "logout"
+    assert [c[1] for c in session.calls].count("logout") == 1
+    assert ui._csrf_token is None and ui._session is None
+    assert capsys.readouterr().err == ""            # the exception is the report
+
+
+@pytest.mark.parametrize("error", [_Conflict("x"), KeyboardInterrupt()], ids=["error", "ctrl-c"])
+def test_install_py_an_exception_before_ok_closes_nothing(install_mod, monkeypatch, error):
+    _ui, session, _ = _login_raising(install_mod, monkeypatch, _by_name("opaque-cookie"),
+                                     "post", error)
+    assert "logout" not in [c[1] for c in session.calls]
+
+
+def test_install_py_cleanup_logout_is_bounded(install_mod, monkeypatch, capsys):
+    """Review N1."""
+    session = _FakeSession(_by_name("opaque-global-302"))
+    seen = []
+    real_get = session.get
+
+    def spy(url, params=None, **kwargs):
+        seen.append((params, dict(kwargs)))
+        return real_get(url, params=params, **kwargs)
+
+    session.get = spy
+    monkeypatch.setattr(install_mod, "_new_session", lambda verify: session)
+    with pytest.raises(SystemExit):
+        install_mod.UIClient(HOST, "admin", PW).login()
+    capsys.readouterr()
+    assert seen[-1] == ({"mainAction": "logout"},
+                        {"allow_redirects": False, "timeout": install_mod._UI_LOGOUT_TIMEOUT_S})
+    assert 0 < install_mod._UI_LOGOUT_TIMEOUT_S <= 30

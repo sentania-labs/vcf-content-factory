@@ -425,7 +425,7 @@ instances while all of them were installed.
 | `EXPORT VERIFY WAIT: N synced dashboard(s) not yet built in the export after X s; polling (up to T s)` | the owner entry is there, some synced dashboards still building | |
 | `EXPORT VERIFY WAIT: the DASHBOARDS export could not be read at X s, so nothing was learned about the N synced dashboard(s) on that read; retrying (up to T s)` | the read just made failed | |
 | `EXPORT VERIFY WAIT: owner entry dashboards/<owner> missing from the export after X s, so none of the N synced dashboard(s) can be checked; still polling in case it is a transient read or a repair not yet rebuilt (up to T s)` | the latest read held no entry for the owner | |
-| `EXPORT VERIFY OK:` | every synced id is in `dashboards/<owner>`, built | 0 |
+| `EXPORT VERIFY OK:` | every synced id is in `dashboards/<owner>`, built. Ends "at the first read, with no wait for the build" when the one read found them built, "after waiting X s for the build" when it polled. When the same run printed `MATERIALIZATION INCOMPLETE` for a synced dashboard, the line then says "This resolves the MATERIALIZATION INCOMPLETE warning above for '<name>': it has finished building since" | 0 |
 | `ERROR: EXPORT VERIFY FAILED:` (owner) | the zip has no `dashboards/<owner>` entry, or an empty one: the owner's export is broken. Names the probable cause and the log signature, and says whether the entry was there earlier in the run (see above) | 1 |
 | `ERROR: EXPORT VERIFY FAILED:` (ids) | the owner's entry is there but lacks a synced id | 1 |
 | `ERROR: EXPORT VERIFY UNVERIFIED:` | still building at the deadline, or no export could be read: nothing concluded, and not a pass | 1 |

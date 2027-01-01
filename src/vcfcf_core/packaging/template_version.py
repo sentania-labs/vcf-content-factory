@@ -17,6 +17,36 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2027-01-01-2  install.py / install.ps1: the /ui/ login (uninstall of
+                dashboards, views and reports) works on VCF Operations
+                9.1.2, where the OPS_SESSION cookie no longer decodes to
+                JSON: the CSRF token is read from the cookie when it is
+                base64 JSON (through 9.1.1), else from the secureToken of
+                GET /ui/commonJS.action?mainAction=getApplicationGlobalData
+                after index.action. A login the server accepted that then
+                fails (no token, or a dropped connection) is logged out
+                before the error is printed, and the line says whether the
+                logout answered 302; before, the session stayed open and the
+                account's next logins answered concurrentSessionDetected.
+                install.py also logs out on any other exception after ok,
+                Ctrl-C included. The cleanup logout is given 10 s in
+                install.py. Three old lines changed: "Failed to decode
+                OPS_SESSION cookie" and "csrfToken not found in OPS_SESSION
+                payload" are gone (install.ps1's could quote what it failed
+                to parse), replaced by "no CSRF token for the /ui/ session
+                on <host>: ..."; and "OPS_SESSION cookie not received --
+                check credentials and auth source" now reads "OPS_SESSION
+                cookie not received from /ui/index.action on <host>, and
+                commonJS.action?mainAction=getApplicationGlobalData answered
+                HTTP <status> without a secureToken; ...", printed after the
+                global-data request and the logout. A JSON answer nested
+                deeper than 64 is not read, in both.
+                install.ps1 reads that JSON with its own scanner:
+                ConvertFrom-Json refuses the global-data answer (an empty
+                key). MATERIALIZATION INCOMPLETE / STALLED sentences agree
+                in number ("the adapter kind VMWARE and the resource
+                'vSphere World'"). Every bundle built before this cannot
+                uninstall dashboards, views or reports on 9.1.2: rebuild.
   2027-01-01-1  dashboards render: an AlertList pinned to vSphere World
                 renders config.resource as [{name, id}] with selfProvider
                 true and mode "resource" (the old element carried
@@ -140,4 +170,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2027-01-01-1"
+CURRENT_TEMPLATE_VERSION = "2027-01-01-2"

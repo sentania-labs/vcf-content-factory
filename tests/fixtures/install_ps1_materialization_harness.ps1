@@ -54,7 +54,7 @@ $want = @(
     "Get-MaterializationWait", "ConvertFrom-MatJson", "Test-MatMapping", "Get-MatMembers", "Get-MatJsonArray",
     "ConvertFrom-DashboardExportZip", "Get-MatPendingResources", "Get-MatPendingKinds",
     "Test-MatIncomplete", "Test-MatOwnerExportEmpty", "Get-MatClassification", "Complete-MatStatuses",
-    "Get-MatQuoted", "Get-MatDescription", "Get-DashboardIdNames",
+    "Get-MatQuoted", "Get-MatTheResources", "Get-MatDescription", "Get-DashboardIdNames",
     "Export-DashboardsZip", "Get-AdapterKindKeys", "Read-MatState",
     "Invoke-MaterializationCheck", "Invoke-MaterializationReport",
     "Write-MaterializationTrailer", "Write-AdvisoryTrailer",

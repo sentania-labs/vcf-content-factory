@@ -7,9 +7,24 @@ dashboard/view UI client and the extractor all perform (issue #318):
    For a non-local auth source, ``GET /ui/login.action?mainAction=getAuthSources``
    (anonymous, same session) resolves the profile's source name to its id.
 2. ``POST /ui/login.action`` (form). Body ``ok`` is success.
-3. ``GET /ui/index.action`` without following the 302: its ``OPS_SESSION``
-   cookie is base64 JSON carrying ``csrfToken``. This GET carries no form
-   body and no credential, only the session cookies.
+3. ``GET /ui/index.action`` without following the 302. This GET carries no
+   form body and no credential, only the session cookies; it completes the
+   session and sets the ``OPS_SESSION`` cookie.
+4. The CSRF token (``secureToken``). Through 9.1.1 ``OPS_SESSION`` is base64
+   JSON carrying it as ``csrfToken``. On 9.1.2 the cookie is opaque (base64
+   of bytes that are not text, measured 2027-01-01), so when the cookie
+   is not strictly that (standard padded base64 of a UTF-8 JSON object
+   with a non-empty string ``csrfToken``) the token is taken from
+   ``GET /ui/commonJS.action?mainAction=getApplicationGlobalData``
+   (``secureToken``), which answers the same token on 9.1.1 and is the
+   only source on 9.1.2. It answers 302 before step 3, so it cannot
+   replace it.
+
+A login the server accepted that then fails here, for any reason (no token,
+a dropped connection, any other exception, Ctrl-C included), is logged out
+before the error goes on: a session left open holds the account's slot, and
+the next login answers ``concurrentSessionDetected`` until the console
+times it out.
 
 Wire format, measured on 8.18.7, 9.0.2 and 9.1.1:
 ``knowledge/context/wire-formats/auth_source_wire_formats.md`` §"Non-local UI
@@ -41,6 +56,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 #: The UI form's id for the local-account entry (every version).
@@ -363,6 +379,7 @@ def login(session, host: str, user: str, password: str,
     entry = _resolve_entry(session, host, auth_source)
     local = entry is None
 
+    accepted = False
     try:
         # Step 2: the form. Never follow a redirect: a 307/308 would re-send
         # the password to the Location (review B2).
@@ -381,32 +398,171 @@ def login(session, host: str, user: str, password: str,
                 _refusal_message(host, user, entry.get("name") if entry else None,
                                  local, raw),
                 posted=True, status=status, body=classify_answer(raw)[0])
+        accepted = True
 
         # Step 3: OPS_SESSION from the 302, never following it (the redirect
         # target clears the cookie). A GET with no body: cookies only.
         r = session.get(f"https://{host}/ui/index.action", allow_redirects=False)
+        ops_cookie = r.cookies.get("OPS_SESSION") or session.cookies.get("OPS_SESSION")
+        # Step 4: the token, from the cookie where it is readable (through
+        # 9.1.1), else from the session's global data (9.1.2).
+        csrf = _csrf_from_cookie(ops_cookie)
+        global_status = None
+        if not csrf:
+            csrf, global_status = _csrf_from_global_data(session, host)
     except requests.exceptions.RequestException as exc:
+        closed = _close_note(session, host) if accepted else ""
         raise UILoginError(
             f"connection to {host} failed during the /ui/ login, after the login "
             f"form was sent or while sending it ({type(exc).__name__}); the "
             f"server may have received the credential. Check the host and the "
-            f"network, then retry.", posted=True) from None
+            f"network, then retry.{closed}", posted=True) from None
+    except BaseException:
+        # Anything else once the server answered ok (a cookie jar holding
+        # OPS_SESSION twice, Ctrl-C on a stalled answer, a bug here): the
+        # session is open and the caller never gets it, so close it, then
+        # let the exception go on unchanged.
+        if accepted:
+            _close_note(session, host)
+        raise
 
-    ops_cookie = r.cookies.get("OPS_SESSION") or session.cookies.get("OPS_SESSION")
-    if not ops_cookie:
-        raise UILoginError(
-            f"OPS_SESSION cookie not received from /ui/index.action on {host}; "
-            f"check the credentials, the auth source and that the account has "
-            f"UI access.", posted=True)
-    try:
-        ops_data = json.loads(base64.b64decode(ops_cookie))
-    except Exception as exc:  # noqa: BLE001  names the failure, not the cookie
-        raise UILoginError(f"Failed to decode the OPS_SESSION cookie from {host}: "
-                           f"{type(exc).__name__}", posted=True) from None
-    csrf = ops_data.get("csrfToken") if isinstance(ops_data, dict) else None
     if not csrf:
+        closed = _close_note(session, host)
         raise UILoginError(
-            f"csrfToken not found in the OPS_SESSION payload from {host}; keys "
-            f"present: {sorted(ops_data) if isinstance(ops_data, dict) else []}",
+            _no_token_message(host, bool(ops_cookie), global_status) + closed,
             posted=True)
     return UILoginResult(csrf, _suite_source_for(entry), local)
+
+
+# --- the CSRF token ---------------------------------------------------------
+# The bundle installers restate this block (install.py ``_ui_csrf_*`` /
+# ``_ui_no_token_message`` / ``_ui_close_note``; install.ps1
+# ``Get-UiCsrfFromCookie`` and friends) because they ship standalone.
+# tests/test_ui_login_token_parity.py pins the three copies to one another,
+# rule for rule and sentence for sentence: change them together.
+
+#: The request that answers a logged-in session's token as ``secureToken``.
+_GLOBAL_DATA = "commonJS.action?mainAction=getApplicationGlobalData"
+#: Appended to a failure after the server answered ``ok``: what became of
+#: the session that login opened.
+_SESSION_CLOSED = " The session this login opened was logged out."
+_SESSION_LEFT_OPEN = (
+    " The session this login opened could not be logged out; it holds the "
+    "account's slot until the console times it out, and a login before "
+    "then may answer concurrentSessionDetected.")
+#: Standard base64, padded; no other alphabet, no whitespace, no quoting.
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+#: Seconds the cleanup logout may take. The login that failed may have
+#: failed on a dead connection; its error must not wait minutes on this.
+_LOGOUT_TIMEOUT_S = 10
+#: Deepest nesting (objects and arrays open at once, the document's own
+#: object included) a JSON text may have and still be read. Python's parser
+#: gives up at its recursion limit and install.ps1's scanner has none, so
+#: all three copies refuse at this fixed depth instead. The measured answer
+#: nests 5 deep.
+_JSON_MAX_DEPTH = 64
+# A whole JSON string, or one bracket: what the depth count steps over.
+_JSON_DEPTH_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]')
+
+
+def _json_too_deep(text: str) -> bool:
+    """True when *text* opens more than ``_JSON_MAX_DEPTH`` containers at
+    once. Counted on the text (brackets inside strings skipped), so a value
+    a repeated key later replaces counts too, as it does for a scanner."""
+    depth = 0
+    for m in _JSON_DEPTH_RE.finditer(text):
+        ch = m.group()
+        if ch in "[{":
+            depth += 1
+            if depth > _JSON_MAX_DEPTH:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _json_object_token(text: Optional[str], key: str) -> Optional[str]:
+    """The non-empty string at *key* of the JSON object *text*, else None
+    (not an object, not JSON, nested deeper than ``_JSON_MAX_DEPTH``, no
+    such key, or a value that is not a non-empty string). The key matches
+    exactly, case included."""
+    if not isinstance(text, str) or not text.strip().startswith("{"):
+        return None
+    if _json_too_deep(text):
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # not JSON, or nested past reading
+        return None
+    token = data.get(key) if isinstance(data, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def _csrf_from_cookie(cookie: Optional[str]) -> Optional[str]:
+    """``csrfToken`` from an ``OPS_SESSION`` cookie that is base64 JSON (the
+    form through 9.1.1), else None: no cookie, or one that is not that JSON
+    (9.1.2, where the decoded bytes are not text).
+
+    The value must be standard padded base64 (a length that is a multiple
+    of four, nothing outside the alphabet) of UTF-8 text that is a JSON
+    object. Anything else is "not that cookie", never half-read: the token
+    then comes from the global data. Nothing of the cookie leaves this
+    function but the token."""
+    if not isinstance(cookie, str) or not cookie or len(cookie) % 4:
+        return None
+    if not _BASE64_RE.fullmatch(cookie):
+        return None
+    try:
+        text = base64.b64decode(cookie).decode("utf-8")
+    except ValueError:  # binascii.Error, UnicodeDecodeError
+        return None
+    return _json_object_token(text, "csrfToken")
+
+
+def _global_data_token(status: Optional[int], text: Optional[str]) -> Optional[str]:
+    """``secureToken`` from a ``getApplicationGlobalData`` answer: HTTP 200
+    whose body is a JSON object carrying it, else None."""
+    if status != 200:
+        return None
+    return _json_object_token(text, "secureToken")
+
+
+def _csrf_from_global_data(session, host: str) -> Tuple[Optional[str], Optional[int]]:
+    """``(secureToken, HTTP status)`` from ``GET /ui/commonJS.action?
+    mainAction=getApplicationGlobalData`` in a logged-in session, after
+    ``index.action`` (asked before it, the answer was 302 with no body).
+    The token is None when the answer is not 200 JSON carrying one. No
+    redirect is followed and nothing of the answer but the token is kept."""
+    r = session.get(f"https://{host}/ui/commonJS.action",
+                    params={"mainAction": "getApplicationGlobalData"},
+                    allow_redirects=False)
+    status = getattr(r, "status_code", None)
+    return _global_data_token(status, getattr(r, "text", None)), status
+
+
+def _no_token_message(host: str, had_cookie: bool, global_status: Optional[int]) -> str:
+    """The failure when a login the server accepted yields no token. Names
+    what was asked and the status; never a cookie or an answer's text."""
+    if not had_cookie:
+        return (f"OPS_SESSION cookie not received from /ui/index.action on {host}, "
+                f"and {_GLOBAL_DATA} answered HTTP {global_status} without a "
+                f"secureToken; check the credentials, the auth source and that "
+                f"the account has UI access.")
+    return (f"no CSRF token for the /ui/ session on {host}: the OPS_SESSION cookie "
+            f"is not base64 JSON carrying csrfToken (the form through 9.1.1), and "
+            f"{_GLOBAL_DATA} (the source on 9.1.2) answered HTTP {global_status} "
+            f"without a secureToken.")
+
+
+def _close_note(session, host: str) -> str:
+    """Log out the session a failed login opened, and say in one sentence
+    (for the error message) whether that worked. Logout answers 302. Bounded
+    by ``_LOGOUT_TIMEOUT_S``; a logout that times out is "not logged out"."""
+    try:
+        r = session.get(f"https://{host}/ui/login.action",
+                        params={"mainAction": "logout"}, allow_redirects=False,
+                        timeout=_LOGOUT_TIMEOUT_S)
+        done = getattr(r, "status_code", None) == 302
+    except Exception:  # noqa: BLE001  best effort; the login error is the news
+        done = False
+    return _SESSION_CLOSED if done else _SESSION_LEFT_OPEN

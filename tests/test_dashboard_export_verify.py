@@ -1005,3 +1005,193 @@ def test_sync_verify_export_ok_keeps_rc_zero(monkeypatch, tmp_path, capsys):
                         lambda *a, **k: _result(mat.EXPORT_OK, owner_total=236))
     assert dash_cli.cmd_sync(args) == 0
     assert "EXPORT VERIFY OK:" in capsys.readouterr().out
+
+
+# --- wording: what was observed (first read vs. a wait) ---------------------------
+
+def test_built_at_the_first_read_is_not_worded_as_a_wait(monkeypatch):
+    """Live, 2027-01-01: the build was done before verify started, the one
+    export read took 6 s, and the line said "after waiting 6 s for the
+    build". Nothing was waited for."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _built(ID_B), _built(ID_STOCK)]}),
+                  clock=clock, cost_s=6)
+    result, slept, waits = _verify(clock)
+    assert result.ok and ex.calls == 1 and slept == [] and waits == []
+    assert result.reads == 1 and result.waited_s == 6
+    msg = mat.describe_export_verify(result)
+    assert msg == (
+        f"the DASHBOARDS export holds all 2 synced dashboard(s), built, under "
+        f"dashboards/{OWNER} (3 dashboard(s) in that entry) at the first read, "
+        f"with no wait for the build")
+    assert "after waiting" not in msg
+
+
+def test_a_verdict_after_polling_still_says_how_long_it_waited(monkeypatch):
+    clock = _Clock()
+    _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}),
+             _zip({OWNER: [_built(ID_A), _built(ID_B)]}), clock=clock, cost_s=6)
+    result, slept, _waits = _verify(clock)
+    assert result.ok and result.reads == 2 and slept == [30] and result.waited_s == 42
+    msg = mat.describe_export_verify(result)
+    assert msg.endswith("after waiting 42 s for the build") and "first read" not in msg
+
+
+def test_a_failed_first_read_counts_as_a_read(monkeypatch):
+    """Retried after a poll: the verdict is not from the first read."""
+    clock = _Clock()
+    _Exports(monkeypatch, dash_client.VCFOpsError("export failed"),
+             _zip({OWNER: [_built(ID_A), _built(ID_B)]}), clock=clock, cost_s=6)
+    result, slept, _waits = _verify(clock)
+    assert result.ok and result.reads == 2 and slept == [30]
+    assert "after waiting 42 s for the build" in mat.describe_export_verify(result)
+
+
+@pytest.mark.parametrize("state, kw, needle", [
+    (mat.EXPORT_IDS_MISSING, {"missing": [(ID_A, "Morning Coffee")], "owner_total": 234},
+     "with 234 dashboard(s) at the first read, with no wait for the build, but not 1 of the 2 synced"),
+    (mat.EXPORT_BUILDING, {"building": [(ID_A, "Morning Coffee")]},
+     "had not finished building at the first read, with no wait for the build: 'Morning Coffee'."),
+    (mat.EXPORT_OWNER_MISSING, {"missing": [(ID_A, "Morning Coffee")]},
+     f"holds no dashboards/{OWNER} entry at the first read, with no wait for the build: the export"),
+])
+def test_every_first_read_verdict_is_worded_as_a_first_read(state, kw, needle):
+    msg = mat.describe_export_verify(_result(state, reads=1, waited_s=6, **kw))
+    assert needle in msg and "after waiting" not in msg
+
+
+def test_a_result_with_no_read_count_keeps_the_elapsed_wording():
+    """``reads`` 0 is "not recorded" (a result not from the wrapper)."""
+    assert mat.describe_export_verify(_result(mat.EXPORT_OK, waited_s=390)).endswith(
+        "after waiting 390 s for the build")
+    assert mat.describe_export_verify(_result(mat.EXPORT_OK, owner_total=5)).endswith(
+        "(5 dashboard(s) in that entry)")
+
+
+# --- wording: singular and plural agree -------------------------------------------
+
+def _status(state, kinds, resources, missing=()):
+    return mat.MaterializationStatus(
+        id=ID_A, name="Morning Coffee", state=state, pending_adapter_kinds=list(kinds),
+        missing_adapter_kinds=list(missing), pending_resources=list(resources),
+        checked_after_s=180)
+
+
+def test_one_adapter_kind_and_one_resource_read_in_the_singular():
+    """Live, 2027-01-01: "adapter kinds VMWARE and the resources 'vSphere World'"."""
+    msg = mat.describe_status(_status(mat.INCOMPLETE, ["VMWARE"], ["vSphere World"]))
+    assert "It waits on the adapter kind VMWARE and the resource 'vSphere World'. " in msg
+    assert "check that the named resource exists on this instance." in msg
+    assert "adapter kinds VMWARE" not in msg and "the resources" not in msg
+
+
+@pytest.mark.parametrize("kinds, resources, waits_on, check", [
+    (["NSXTAdapter", "VMWARE"], ["NSX World", "vSphere World"],
+     "It waits on the adapter kinds NSXTAdapter, VMWARE and the resources 'NSX World', 'vSphere World'. ",
+     "check that the named resources exist on this instance."),
+    (["NSXTAdapter", "VMWARE"], ["vSphere World"],
+     "It waits on the adapter kinds NSXTAdapter, VMWARE and the resource 'vSphere World'. ",
+     "check that the named resource exists on this instance."),
+    (["VMWARE"], ["NSX World", "vSphere World"],
+     "It waits on the adapter kind VMWARE and the resources 'NSX World', 'vSphere World'. ",
+     "check that the named resources exist on this instance."),
+    (["VMWARE"], [], "It waits on the adapter kind VMWARE. ",
+     "check that the named resources exist on this instance."),
+    ([], [], "It waits on the adapter kinds (none named). ",
+     "check that the named resources exist on this instance."),
+], ids=["many-many", "many-one", "one-many", "one-none", "none-none"])
+def test_incomplete_sentence_agrees_in_number(kinds, resources, waits_on, check):
+    msg = mat.describe_status(_status(mat.INCOMPLETE, kinds, resources))
+    assert waits_on in msg and msg.endswith(check)
+
+
+@pytest.mark.parametrize("resources, tail", [
+    (["vSphere World"], " It also binds the resource 'vSphere World'."),
+    (["NSX World", "vSphere World"], " It also binds the resources 'NSX World', 'vSphere World'."),
+    ([], "re-importing does not help."),
+])
+def test_stalled_sentence_agrees_in_number(resources, tail):
+    msg = mat.describe_status(_status(mat.STALLED, ["mpb_x"], resources, missing=["mpb_x"]))
+    assert msg.endswith(tail)
+
+
+# --- EXPORT VERIFY OK after a MATERIALIZATION INCOMPLETE warning --------------------
+
+@pytest.mark.parametrize("names, tail", [
+    (["Morning Coffee"],
+     ". This resolves the MATERIALIZATION INCOMPLETE warning above for 'Morning Coffee': "
+     "it has finished building since"),
+    (["Morning Coffee", "Morning Coffee (pin probe)"],
+     ". This resolves the 2 MATERIALIZATION INCOMPLETE warnings above, for 'Morning Coffee', "
+     "'Morning Coffee (pin probe)': they have finished building since"),
+])
+def test_the_ok_line_says_an_earlier_incomplete_warning_is_resolved(monkeypatch, capsys, names, tail):
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export",
+                        lambda *a, **k: _result(mat.EXPORT_OK, owner_total=236, reads=1, waited_s=6))
+    assert dash_cli._report_export_verify(object(), SYNCED, OWNER, incomplete_before=names) == 0
+    out = capsys.readouterr()
+    (line,) = out.out.splitlines()
+    assert line.startswith("EXPORT VERIFY OK: the DASHBOARDS export holds all 2 synced dashboard(s)")
+    assert line.endswith("at the first read, with no wait for the build" + tail)
+    assert out.err == ""
+
+
+@pytest.mark.parametrize("names", [None, []])
+def test_the_ok_line_says_nothing_of_a_warning_that_was_not_printed(monkeypatch, capsys, names):
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export",
+                        lambda *a, **k: _result(mat.EXPORT_OK, owner_total=236))
+    assert dash_cli._report_export_verify(object(), SYNCED, OWNER, incomplete_before=names) == 0
+    out = capsys.readouterr().out
+    assert "MATERIALIZATION" not in out and "resolves" not in out
+
+
+def test_a_failed_verify_does_not_claim_the_warning_resolved(monkeypatch, capsys):
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export", lambda *a, **k: _result(
+        mat.EXPORT_BUILDING, building=[(ID_A, "Morning Coffee")], waited_s=720))
+    assert dash_cli._report_export_verify(
+        object(), SYNCED, OWNER, incomplete_before=["Morning Coffee"]) == 1
+    out = capsys.readouterr()
+    assert "resolves" not in out.out + out.err
+
+
+def test_cmd_sync_incomplete_then_verify_ok_says_the_warning_is_resolved(monkeypatch, tmp_path, capsys):
+    """End to end, the run seen live: one dashboard still building after the
+    materialization re-check (WARNING: MATERIALIZATION INCOMPLETE), built by
+    the time verify read the export (EXPORT VERIFY OK)."""
+    args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=720,
+                      materialization_wait=180)
+    monkeypatch.setattr(dash_cli, "_report_materialization", REAL_REPORT_MATERIALIZATION)
+    monkeypatch.setattr(dash_client, "list_adapter_kind_keys", lambda c: {"VMWARE"})
+    real_check = dash_client.check_dashboard_materialization
+    monkeypatch.setattr(dash_cli, "check_dashboard_materialization",
+                        lambda *a, **k: real_check(*a, _sleep=lambda s: None, **k))
+    half = _zip({OWNER: [_building(ID_A, "Morning Coffee"), _built(ID_B), _built(ID_STOCK)]})
+    done = _zip({OWNER: [_built(ID_A), _built(ID_B), _built(ID_STOCK)]})
+    blobs = [half, half]
+    monkeypatch.setattr(dash_client, "export_content_zip",
+                        lambda c, types, **k: blobs.pop(0) if blobs else done)
+    assert dash_cli.cmd_sync(args) == 0
+    out = capsys.readouterr()
+    warning = [ln for ln in out.err.splitlines() if "MATERIALIZATION INCOMPLETE" in ln]
+    assert len(warning) == 1
+    assert warning[0].startswith(
+        "WARNING: MATERIALIZATION INCOMPLETE: dashboard 'Morning Coffee' had not finished "
+        "building 180 s after the import. It waits on the adapter kind VMWARE and the "
+        "resource 'vSphere World'. ")
+    ok = [ln for ln in out.out.splitlines() if ln.startswith("EXPORT VERIFY OK:")]
+    assert len(ok) == 1
+    assert ok[0].endswith(
+        "at the first read, with no wait for the build. This resolves the MATERIALIZATION "
+        "INCOMPLETE warning above for 'Morning Coffee': it has finished building since")
+
+
+def test_cmd_sync_with_nothing_incomplete_keeps_the_plain_ok_line(monkeypatch, tmp_path, capsys):
+    args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=720,
+                      materialization_wait=0)
+    monkeypatch.setattr(dash_cli, "_report_materialization", REAL_REPORT_MATERIALIZATION)
+    done = _zip({OWNER: [_built(ID_A), _built(ID_B), _built(ID_STOCK)]})
+    monkeypatch.setattr(dash_client, "export_content_zip", lambda c, types, **k: done)
+    assert dash_cli.cmd_sync(args) == 0
+    out = capsys.readouterr()
+    assert "MATERIALIZATION OK: 2 of 2" in out.out
+    assert "resolves" not in out.out and "INCOMPLETE" not in out.out + out.err
