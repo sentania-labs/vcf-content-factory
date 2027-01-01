@@ -368,17 +368,50 @@ instances while all of them were installed.
   shipped installers have no equivalent.
 - **The timeout is a wall-clock deadline** (monotonic clock) over exports
   and sleeps together. The first export always runs with its full 180 s
-  budget; each later one gets only the time left, and the last sleep is cut
-  to the deadline. `--verify-export-timeout 0` reads once.
-- **An owner entry missing from the first read on is not blamed on this
-  sync.** The run keeps polling to the deadline (a re-sync of a fixed
-  dashboard over its broken installed version repairs the export when the
-  rebuild lands, and then passes). If the entry never appears it fails,
-  saying the export was already broken before this sync's dashboards were
-  built and that a dashboard installed earlier may be the cause as well as
-  one of this sync's. An entry seen earlier in the run and then gone fails
-  at once: one of the synced dashboards broke the export on finishing its
-  build.
+  budget; each later one gets only the time left, rounded up and never
+  under 30 s. No read starts with less than 30 s left
+  (`EXPORT_VERIFY_MIN_READ_S`; an export took 14 to 18 s on 9.1.1): the last
+  sleep is shortened so a final read starts with that much, and the run ends
+  up to 30 s before the deadline. A timeout under 30 s,
+  `--verify-export-timeout 0` included, reads once. The one read allowed
+  past that is the confirming read below.
+- **Attribution of a missing owner entry rests on the run's earliest read
+  after the import**, not on verify's own first read, which comes after the
+  materialization wait and the dependency walker. The materialization check
+  reads the export right after the import and again after its wait; `sync`
+  hands the owner-entry presence at those reads to verify
+  (`check_dashboard_materialization(owner_reads=...)` to
+  `verify_dashboard_export(owner_reads_before=...)`). Three cases:
+  - **Seen, then gone** (at any earlier read of the run, the check's or
+    verify's): fails early, once two reads in a row lack the entry. One
+    missing read is not enough, because the export download is "the last
+    export" with no operation id and another user's export can be what
+    comes back. The check's own trailing missing reads count, so present
+    after the import, gone after the check's wait and gone at verify's
+    first read fails there. Otherwise the confirming read runs at the next
+    poll, or at once when the deadline leaves no room for one; an entry
+    that is back at that read is not a failure. "The entry was there earlier in this run,
+    after the import, and is gone now, so the export broke during this run:
+    one of this sync's dashboards is the probable cause ...".
+  - **Missing from the post-import read on**: polled to the deadline (a
+    re-sync of a fixed dashboard over its broken installed version repairs
+    the export when the rebuild lands, and then passes). If it never
+    appears: "The entry was already missing at the first read after the
+    import, before the wait for the build, and at every read since, so the
+    export was most likely broken before this sync's dashboards were built:
+    a dashboard of this owner installed earlier may be the cause, as well as
+    one of this sync's ...".
+  - **No earlier read** (`--skip-materialization-check`, the check failed,
+    or the import changed no dashboards): polled to the deadline, then only
+    what is known. "The entry was missing at every read this verification
+    made, and this run has no earlier read to compare with, so this cannot
+    tell a dashboard of this owner installed earlier from one of this
+    sync's ...: either may be the cause."
+
+  Measured on devel 9.1.1, 2027-01-01: the build of a freshly synced broken
+  dashboard landed inside the 180 s materialization wait, so every read
+  verify made found the entry gone. Judged from verify's reads alone that
+  run was wrongly reported as "already broken before this sync".
 - **Scope.** Verify and the materialization check both read
   `export_content_zip(client, ["DASHBOARDS"])`, which posts `scope: CUSTOM`,
   `contentTypes: ["DASHBOARDS"]`. That is the export in which every synced
@@ -389,23 +422,33 @@ instances while all of them were installed.
 | Line | Rule | rc |
 |---|---|---|
 | `EXPORT VERIFY SKIPPED:` | `--verify-export` on a sync that carried no dashboards | 0 |
-| `EXPORT VERIFY WAIT:` | some synced dashboards not yet built in the export (or the owner entry not seen yet); polling | |
+| `EXPORT VERIFY WAIT: N synced dashboard(s) not yet built in the export after X s; polling (up to T s)` | the owner entry is there, some synced dashboards still building | |
+| `EXPORT VERIFY WAIT: the DASHBOARDS export could not be read at X s, so nothing was learned about the N synced dashboard(s) on that read; retrying (up to T s)` | the read just made failed | |
+| `EXPORT VERIFY WAIT: owner entry dashboards/<owner> missing from the export after X s, so none of the N synced dashboard(s) can be checked; still polling in case it is a transient read or a repair not yet rebuilt (up to T s)` | the latest read held no entry for the owner | |
 | `EXPORT VERIFY OK:` | every synced id is in `dashboards/<owner>`, built | 0 |
 | `ERROR: EXPORT VERIFY FAILED:` (owner) | the zip has no `dashboards/<owner>` entry, or an empty one: the owner's export is broken. Names the probable cause and the log signature, and says whether the entry was there earlier in the run (see above) | 1 |
 | `ERROR: EXPORT VERIFY FAILED:` (ids) | the owner's entry is there but lacks a synced id | 1 |
 | `ERROR: EXPORT VERIFY UNVERIFIED:` | still building at the deadline, or no export could be read: nothing concluded, and not a pass | 1 |
 
-When the last read failed after an earlier one succeeded, the verdict is
-the earlier reading and the line says so, with the read error ("The export
-could not be read after that, so this is the last reading, not the current
-one: ...").
+When reads after the last good one failed, the verdict is the earlier
+reading and the line says so, with the last error that was the export's own
+("The export could not be read after that, so this is the last reading, not
+the current one: ..."). A deadline-limited read that used up its whole
+budget is the deadline cutting it off, not a finding about the export: it is
+never that error and does not displace an earlier one (good read, 503,
+cut-off reports the 503). When the cut-off is all there is, the line states
+the age instead: "The last read was still running when the time ran out, so
+this reading is N s old." (The first live run ended every failure with
+"... timed out; state=RUNNING" from a poll started 5 s before the deadline.)
 
 It judges by the zip's entries only, never by the export task's
 `state: FINISHED` / `errorCode: NONE` or by `configuration.json`, which both
 report success in the failing state. Code: `verify_dashboard_export` in
 `src/vcfcf_dashboards/client.py`, `judge_dashboard_export` in
-`src/vcfcf_core/dashboards/materialization.py`. Fixtures only; not yet run
-against a live instance.
+`src/vcfcf_core/dashboards/materialization.py`. Run live on devel 9.1.1
+(2027-01-01): verdict and exit code right in the good case and two
+broken-control runs. The attribution, wait-line and deadline changes above
+came out of those runs and are covered by fixtures only.
 
 ### The shipped installers (issue #244)
 

@@ -672,6 +672,9 @@ def cmd_sync(args) -> int:
     # A DASHBOARDS shortfall still runs it: it is the by-id existence check
     # that names which dashboards are absent.
     mat_rc = 0
+    # Owner-entry presence at each export read the check makes, oldest first:
+    # the run's earliest post-import observation, handed to --verify-export.
+    owner_reads: list = []
     if getattr(args, "skip_materialization_check", False):
         pass
     elif "DASHBOARDS" in flagged and "DASHBOARDS" not in shortfalls:
@@ -682,6 +685,7 @@ def cmd_sync(args) -> int:
             client, dashboards,
             recheck_wait_s=getattr(args, "materialization_wait", None),
             owner_user_id=user.get("id"),
+            owner_reads=owner_reads,
         )
 
     # --- Dependency walker: check SM enablement + OOTB metric collection state ---
@@ -702,19 +706,24 @@ def cmd_sync(args) -> int:
         verify_rc = _report_export_verify(
             client, dashboards, user.get("id"),
             timeout_s=getattr(args, "verify_export_timeout", EXPORT_VERIFY_TIMEOUT_DEFAULT_S),
+            owner_reads_before=owner_reads,
         )
     return dep_rc or mat_rc or short_rc or verify_rc
 
 
-def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXPORT_VERIFY_TIMEOUT_DEFAULT_S) -> int:
+def _report_export_verify(
+    client, dashboards: list, owner_user_id, timeout_s=EXPORT_VERIFY_TIMEOUT_DEFAULT_S,
+    owner_reads_before=None,
+) -> int:
     """Wait for the synced dashboards to build, then check the owner's
     DASHBOARDS export still holds them all (``sync --verify-export``).
 
     Every line starts ``EXPORT VERIFY <STATE>:``:
 
     - ``EXPORT VERIFY SKIPPED:`` (stdout) the sync carried no dashboards.
-    - ``EXPORT VERIFY WAIT:`` (stdout) dashboards still building, or the
-      owner's entry not in the export yet; polling.
+    - ``EXPORT VERIFY WAIT:`` (stdout) dashboards still building, or (each
+      with its own wording) the owner's entry missing from the export, or
+      the read just made failed; polling.
     - ``EXPORT VERIFY OK:`` (stdout) every synced dashboard is in the zip's
       ``dashboards/<owner>`` entry, built.
     - ``EXPORT VERIFY FAILED:`` (stderr, ERROR, rc 1) the zip has no entry
@@ -724,6 +733,8 @@ def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXP
       and a verification that was asked for and not done is not a pass.
 
     Judged by the zip contents, never by the export task's state.
+    ``owner_reads_before`` is the owner-entry presence at the run's earlier
+    export reads (the materialization check's), oldest first.
     """
     from vcfcf_core.dashboards.materialization import (
         EXPORT_BUILDING,
@@ -744,7 +755,27 @@ def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXP
         )
         return 1
 
-    def _on_wait(count: int, elapsed: int, limit: int) -> None:
+    def _on_wait(
+        count: int, elapsed: int, limit: int, owner_missing: bool = False, read_failed: bool = False,
+    ) -> None:
+        if read_failed:
+            print(
+                f"EXPORT VERIFY WAIT: the DASHBOARDS export could not be read "
+                f"at {elapsed} s, so nothing was learned about the {count} "
+                f"synced dashboard(s) on that read; retrying (up to {limit} s)",
+                flush=True,
+            )
+            return
+        if owner_missing:
+            print(
+                f"EXPORT VERIFY WAIT: owner entry dashboards/{owner_user_id} "
+                f"missing from the export after {elapsed} s, so none of the "
+                f"{count} synced dashboard(s) can be checked; still polling in "
+                f"case it is a transient read or a repair not yet rebuilt "
+                f"(up to {limit} s)",
+                flush=True,
+            )
+            return
         print(
             f"EXPORT VERIFY WAIT: {count} synced dashboard(s) not yet built "
             f"in the export after {elapsed} s; polling (up to {limit} s)",
@@ -754,6 +785,7 @@ def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXP
     try:
         result = verify_dashboard_export(
             client, dashboards, owner_user_id, timeout_s=timeout_s, on_wait=_on_wait,
+            owner_reads_before=owner_reads_before,
         )
     except Exception as e:  # noqa: BLE001  report, never a traceback after a finished import
         print(
@@ -771,7 +803,9 @@ def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXP
     return 1
 
 
-def _report_materialization(client, dashboards: list, recheck_wait_s=None, owner_user_id=None) -> int:
+def _report_materialization(
+    client, dashboards: list, recheck_wait_s=None, owner_user_id=None, owner_reads=None,
+) -> int:
     """Report whether the imported dashboards finished building (#167).
 
     Every line starts ``MATERIALIZATION <STATE>:`` so a run is easy to grep:
@@ -791,6 +825,9 @@ def _report_materialization(client, dashboards: list, recheck_wait_s=None, owner
       failed, or (one line per dashboard) the export held no dashboards at
       all for ``owner_user_id``: the export is broken or empty, which is no
       evidence about this dashboard. Never a failure.
+
+    ``owner_reads``, when a list, collects the owner-entry presence at each
+    export read (see ``check_dashboard_materialization``).
     """
     if not dashboards:
         return 0
@@ -805,7 +842,7 @@ def _report_materialization(client, dashboards: list, recheck_wait_s=None, owner
     try:
         statuses = check_dashboard_materialization(
             client, dashboards, recheck_wait_s=recheck_wait_s, on_wait=_on_wait,
-            owner_user_id=owner_user_id,
+            owner_user_id=owner_user_id, owner_reads=owner_reads,
         )
     except Exception as e:  # noqa: BLE001  advisory check; a transport error is a WARNING
         print(
@@ -1561,7 +1598,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Seconds --verify-export waits for the dashboards to build "
             f"(default {EXPORT_VERIFY_TIMEOUT_DEFAULT_S}; the build is a "
-            "periodic server job, about every ten minutes)."
+            "periodic server job, about every ten minutes). No export "
+            "starts with less than 30 s left, so the check can end up to "
+            "30 s early."
         ),
     )
     ps.add_argument(

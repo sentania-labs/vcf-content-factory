@@ -298,12 +298,22 @@ class ExportVerifyResult:
     building: List[tuple] = field(default_factory=list)
     #: Seconds waited for the dashboards to build before this verdict.
     waited_s: int = 0
-    #: True when an earlier read in the same run held the owner's entry: the
-    #: export broke while this run's dashboards were finishing their build.
+    #: True when an earlier read in the same run held the owner's entry (a
+    #: verification read, or the materialization check's reads right after
+    #: the import): the export broke during this run.
     owner_seen_earlier: bool = False
-    #: Set when the reads after the one this verdict came from failed: the
-    #: last error, so the verdict is known to be older than the wait.
+    #: Set when reads after the one this verdict came from failed for a
+    #: reason of their own: the last such error, so the verdict is known to
+    #: be older than the wait. A read the deadline cut off is not one.
     read_error: str = ""
+    #: True when the run's first read after the import (the materialization
+    #: check's, before any wait for the build) already lacked the owner's
+    #: entry and no later read held it. False also means "no such read".
+    owner_missing_after_import: bool = False
+    #: Seconds between the read this verdict came from and the end of the
+    #: verification, when a later read did not finish (failed, or was still
+    #: running at the deadline); 0 when the verdict is from the last read.
+    reading_age_s: int = 0
 
     @property
     def ok(self) -> bool:
@@ -359,7 +369,12 @@ def describe_export_verify(result: ExportVerifyResult) -> str:
     stale = (
         f" The export could not be read after that, so this is the last "
         f"reading, not the current one: {result.read_error}"
-        if result.read_error else ""
+        if result.read_error else
+        # No error to report: the deadline cut the last read off. Say how
+        # old the reading is without blaming the export.
+        f" The last read was still running when the time ran out, so this "
+        f"reading is {result.reading_age_s} s old."
+        if result.reading_age_s else ""
     )
     if result.state == EXPORT_OK:
         return (
@@ -369,17 +384,32 @@ def describe_export_verify(result: ExportVerifyResult) -> str:
         )
     names = _quoted(n for _i, n in result.missing)
     if result.state == EXPORT_OWNER_MISSING:
-        when = (
-            " The entry was there earlier in this run, while these "
-            "dashboards were still building, so one of them broke the export "
-            "when it finished building."
-            if result.owner_seen_earlier else
-            " The entry was missing at every read of this run, from the "
-            "first one on, so the export was already broken before this "
-            "sync's dashboards were built: a dashboard of this owner "
-            "installed earlier may be the cause, as well as one of this "
-            "sync's (a re-sync over an installed broken version included)."
-        )
+        if result.owner_seen_earlier:
+            when = (
+                " The entry was there earlier in this run, after the import, "
+                "and is gone now, so the export broke during this run: one of "
+                "this sync's dashboards is the probable cause (the export "
+                "works until a dashboard is built and breaks when it finishes "
+                "building)."
+            )
+        elif result.owner_missing_after_import:
+            when = (
+                " The entry was already missing at the first read after the "
+                "import, before the wait for the build, and at every read "
+                "since, so the export was most likely broken before this "
+                "sync's dashboards were built: a dashboard of this owner "
+                "installed earlier may be the cause, as well as one of this "
+                "sync's (a re-sync over an installed broken version included)."
+            )
+        else:
+            # Only what is known: no read of this run predates the wait.
+            when = (
+                " The entry was missing at every read this verification made, "
+                "and this run has no earlier read to compare with, so this "
+                "cannot tell a dashboard of this owner installed earlier from "
+                "one of this sync's (a re-sync over an installed broken "
+                "version included): either may be the cause."
+            )
         return (
             f"the DASHBOARDS export holds no {where} entry{waited}: the "
             f"export of every dashboard this owner has is broken. Backups, "
