@@ -6,6 +6,7 @@ have a single place that knows how to talk to the Suite API.
 from __future__ import annotations
 
 import io
+import math
 import re
 import time
 import zipfile
@@ -979,6 +980,7 @@ def check_dashboard_materialization(
     on_wait=None,
     _sleep=time.sleep,
     owner_user_id=None,
+    owner_reads=None,
 ) -> list:
     """Phase-2 state of each just-imported dashboard (issue #167).
 
@@ -999,6 +1001,12 @@ def check_dashboard_materialization(
     export is broken or empty and the absence proves nothing about this
     dashboard (a world-pinned AlertList in the wrong shape did exactly that
     on four instances, 2026-12-31).
+
+    ``owner_reads``, when a list is passed with ``owner_user_id``, gets one
+    bool appended per successful export read, oldest first: whether that
+    export held a non-empty entry for the owner. The first is the run's
+    earliest post-import observation; ``verify_dashboard_export`` takes the
+    list as ``owner_reads_before``.
 
     ``dashboards`` is anything with ``.id`` and ``.name``. Returns
     :class:`vcfcf_core.dashboards.materialization.MaterializationStatus`
@@ -1037,6 +1045,8 @@ def check_dashboard_materialization(
             owner_empty = not any(
                 ds for key, ds in by_owner.items() if str(key).strip().lower() == owner
             )
+            if owner_reads is not None:
+                owner_reads.append(not owner_empty)
         else:
             owner_empty = not exported
         if "kinds" not in installed_cache and any(
@@ -1073,6 +1083,10 @@ def check_dashboard_materialization(
 EXPORT_VERIFY_TIMEOUT_DEFAULT_S = 720
 #: Seconds between reads while dashboards are still building.
 EXPORT_VERIFY_POLL_S = 30
+#: Least time that must be left before the deadline for another read to
+#: start. A DASHBOARDS export took 14 to 18 s on 9.1.1; one started with less
+#: left only times out ("state=RUNNING") and tells nothing.
+EXPORT_VERIFY_MIN_READ_S = 30
 
 
 def verify_dashboard_export(
@@ -1084,6 +1098,8 @@ def verify_dashboard_export(
     on_wait=None,
     _sleep=time.sleep,
     _clock=time.monotonic,
+    owner_reads_before=None,
+    min_read_s: int = EXPORT_VERIFY_MIN_READ_S,
 ):
     """Prove the owner's DASHBOARDS export still holds every synced dashboard
     once they are built. Opt-in: it can take the whole ``timeout_s``.
@@ -1100,28 +1116,49 @@ def verify_dashboard_export(
 
     It stops early on: every synced dashboard built (OK); a synced id
     missing from an owner entry that is there; the owner entry gone after an
-    earlier read of this run held it (the export broke as the dashboards
-    finished building). An owner entry missing from the first read on is
-    polled to the deadline before it fails: the export was then broken
-    before this sync's dashboards were built, and whether re-syncing a fixed
-    dashboard over its broken installed version restores the export at the
-    import or only at the rebuild is not measured.
+    earlier read of this run held it (the export broke during the run), once
+    a second read in a row confirms it. One missing read is not enough: the
+    export download is "the last export" with no operation id, so another
+    user's export can be what came back. The confirming read runs at the
+    next poll, or at once when the deadline leaves no room for one. An owner
+    entry never seen is polled to the deadline before it fails: whether
+    re-syncing a fixed dashboard over its broken installed version restores
+    the export at the import or only at the rebuild is not measured.
+
+    ``owner_reads_before`` is the owner-entry presence at this run's earlier
+    export reads, oldest first (``check_dashboard_materialization``'s
+    ``owner_reads``). The build can land before this function's first read
+    (during the materialization wait), so without them "seen, then gone"
+    would be missed. Any True counts as the entry seen earlier; trailing
+    False values count as missing reads already made (so ``[True, False]``
+    plus one missing read here is confirmed); a first value of False with
+    none True sets ``owner_missing_after_import``. With no earlier reads the
+    result claims neither.
 
     ``timeout_s`` is a wall-clock deadline (``_clock``, monotonic) that
     covers the exports as well as the sleeps: each export after the first is
-    given only the time left. The first read always runs, with the export's
-    usual 180 s limit per phase, so the worst case is ``timeout_s`` plus
-    one export.
+    given only the time left, rounded up and never less than ``min_read_s``,
+    and none is started once less than that is left (the last sleep is
+    shortened so a final read starts with that much, and the loop ends up to
+    ``min_read_s`` before the deadline). The one exception is the confirming
+    read above. The first read always runs, with the export's usual 180 s
+    limit per phase, so the worst case is ``timeout_s`` plus one export.
 
     Judged by the zip contents only, never by the export task's state or
     ``configuration.json`` counts (both report success when an owner was
-    dropped). A read that fails is retried at the next poll; when the reads
-    after a good one fail, the last error rides on the result
-    (``read_error``); when no read at all succeeds the last error is raised
-    as VCFOpsError.
+    dropped). A read that fails is retried at the next poll; when no read at
+    all succeeds the last error is raised as VCFOpsError. When reads after
+    the last good one did not finish, the result carries ``reading_age_s``,
+    and ``read_error`` holds the last failure among them that was the
+    export's own. A deadline-limited read that used up its whole budget is
+    the deadline cutting it off, not news about the export: it is never the
+    ``read_error``, and does not displace an earlier one.
 
-    ``on_wait(still_waiting_count, elapsed_s, timeout_s)`` is called before
-    each sleep. Returns
+    ``on_wait(still_waiting_count, elapsed_s, timeout_s, owner_missing,
+    read_failed)`` is called before each sleep. ``read_failed`` is True when
+    the read just made failed (the count is then every synced dashboard);
+    otherwise ``owner_missing`` is True when that read held no entry for the
+    owner. Returns
     :class:`vcfcf_core.dashboards.materialization.ExportVerifyResult`.
     Evidence: knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
     """
@@ -1149,42 +1186,91 @@ def verify_dashboard_export(
             raise VCFOpsError(str(e)) from e
         return judge_dashboard_export(by_owner, owner_user_id, wanted)
 
+    prior = [bool(seen) for seen in (owner_reads_before or [])]
+    owner_seen = any(prior)
+    missing_after_import = bool(prior) and not prior[0]
+    # Owner-missing reads in a row, the run's earlier reads included.
+    missing_streak = 0
+    for seen in reversed(prior):
+        if seen:
+            break
+        missing_streak += 1
+    min_read_s = max(0, int(min_read_s))
     result = None
-    last_error = None
-    owner_seen = False
+    result_at = start
+    last_error = None       # last failure since the last good read, any kind
+    export_error = None     # last one of those that was not a deadline cut-off
+    unfinished = False      # a read since the last good one did not finish
+    confirm_pending = False
+    late_confirm_done = False
     first = True
     while True:
-        # The first read always runs; later ones get only the time left.
-        budget = 180 if first else max(1, min(180, int(deadline - _clock())))
+        # The first read always runs; later ones get only the time left,
+        # rounded up so a real clock does not shave the floor to 29 s.
+        if first:
+            budget = 180
+        else:
+            budget = max(1, min(180, max(min_read_s, math.ceil(deadline - _clock()))))
+        capped = not first and budget < 180
         first = False
+        read_start = _clock()
         try:
             fresh = _read(budget)
         except VCFOpsError as e:
+            read_failed = True
+            unfinished = True
             last_error = e
+            # A deadline-limited read that ran its budget out was cut off by
+            # the deadline; that is not a finding about the export.
+            if not (capped and _clock() - read_start >= budget):
+                export_error = e
         else:
-            last_error = None
+            read_failed = False
+            unfinished = False
+            last_error = export_error = None
             result = fresh
+            result_at = _clock()
+            confirm_pending = False
             if result.state == EXPORT_OWNER_MISSING:
+                missing_streak += 1
                 result.owner_seen_earlier = owner_seen
+                result.owner_missing_after_import = missing_after_import and not owner_seen
                 if owner_seen:
-                    break
+                    # Seen, then gone: fail early, but not on one reading.
+                    if missing_streak >= 2:
+                        break
+                    confirm_pending = True
             else:
+                missing_streak = 0
                 owner_seen = True
                 if result.state != EXPORT_BUILDING:
                     break
-        remaining = deadline - _clock()
-        if remaining <= 0:
+        # Never start a read that cannot finish: the last sleep is cut so the
+        # final read starts with min_read_s left, and none starts with less.
+        pause = min(poll_s, deadline - _clock() - min_read_s)
+        if pause <= 0:
+            if confirm_pending and not late_confirm_done:
+                # No room for a poll: take the one confirming read at once.
+                late_confirm_done = True
+                continue
             break
         if on_wait is not None:
-            waiting = len(wanted) if result is None else (len(result.building) or len(result.missing))
-            on_wait(waiting, int(_clock() - start), timeout_s)
-        _sleep(min(poll_s, remaining))
+            if read_failed or result is None:
+                waiting = len(wanted)
+            else:
+                waiting = len(result.building) or len(result.missing)
+            owner_missing = not read_failed and result is not None and result.state == EXPORT_OWNER_MISSING
+            on_wait(waiting, int(_clock() - start), timeout_s, owner_missing, read_failed)
+        _sleep(pause)
     if result is None:
         # No read succeeded in the whole window.
         raise last_error
-    result.waited_s = int(_clock() - start)
-    if last_error is not None:
-        result.read_error = str(last_error)
+    end = _clock()
+    result.waited_s = int(end - start)
+    if unfinished:
+        result.reading_age_s = max(1, int(end - result_at))
+        if export_error is not None:
+            result.read_error = str(export_error)
     return result
 
 

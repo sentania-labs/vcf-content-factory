@@ -198,12 +198,26 @@ class _Exports:
         monkeypatch.setattr(dash_client, "export_content_zip", _export)
 
 
-def _verify(clock, timeout=720, poll=30):
+OWNER_MISSING_WAITS: list = []
+READ_FAILED_WAITS: list = []
+
+
+def _verify(clock, timeout=720, poll=30, **kw):
+    """``waits`` is ``(count, elapsed, timeout)`` per wait line; the fourth
+    on_wait argument (owner entry missing) lands in OWNER_MISSING_WAITS and
+    the fifth (the read just made failed) in READ_FAILED_WAITS."""
     waits = []
+    OWNER_MISSING_WAITS.clear()
+    READ_FAILED_WAITS.clear()
+
+    def _on_wait(n, e, t, owner_missing, read_failed):
+        waits.append((n, e, t))
+        OWNER_MISSING_WAITS.append(owner_missing)
+        READ_FAILED_WAITS.append(read_failed)
+
     result = dash_client.verify_dashboard_export(
         object(), SYNCED, OWNER, timeout_s=timeout, poll_s=poll,
-        on_wait=lambda n, e, t: waits.append((n, e, t)),
-        _sleep=clock.sleep, _clock=clock,
+        on_wait=_on_wait, _sleep=clock.sleep, _clock=clock, **kw,
     )
     return result, clock.slept, waits
 
@@ -233,7 +247,8 @@ def test_the_failing_state_export_breaks_once_the_dashboard_is_built(monkeypatch
     """Right after the import the export works (dashboards still building);
     once built, the owner's entry is gone while configuration.json still
     counts the dashboards. Judged by the zip: FAILED, owner's export broken,
-    at once, because the entry was seen earlier in this run."""
+    without polling to the deadline, because the entry was seen earlier in
+    this run and a second read confirmed it gone."""
     clock = _Clock()
     lying = {"dashboardsByOwner": [{"owner": OWNER, "count": 236}], "type": "ALL", "dashboards": 236}
     ex = _Exports(
@@ -244,11 +259,12 @@ def test_the_failing_state_export_breaks_once_the_dashboard_is_built(monkeypatch
     )
     result, slept, _waits = _verify(clock)
     assert result.state == mat.EXPORT_OWNER_MISSING and not result.ok
-    assert result.waited_s == 60 and slept == [30, 30] and ex.calls == 3
+    assert result.waited_s == 90 and slept == [30, 30, 30] and ex.calls == 4
     assert result.owner_seen_earlier is True
     msg = mat.describe_export_verify(result)
-    assert "one of them broke the export when it finished building" in msg
-    assert "after waiting 60 s for the build" in msg
+    assert "The entry was there earlier in this run, after the import, and is gone now" in msg
+    assert "one of this sync's dashboards is the probable cause" in msg
+    assert "after waiting 90 s for the build" in msg
     assert "installed earlier" not in msg
 
 
@@ -260,14 +276,18 @@ def test_an_owner_entry_never_seen_is_polled_to_the_deadline_before_it_fails(mon
     ex = _Exports(monkeypatch, _zip({OTHER: [_built(ID_STOCK)]}))
     result, slept, waits = _verify(clock, timeout=100, poll=30)
     assert result.state == mat.EXPORT_OWNER_MISSING
-    assert slept == [30, 30, 30, 10] and ex.calls == 5 and result.waited_s == 100
-    assert result.owner_seen_earlier is False
+    # reads at 0, 30, 60 and 70 s: the last sleep is cut so the final read
+    # starts with the 30 s floor left, and none starts after that
+    assert slept == [30, 30, 10] and ex.calls == 4 and result.waited_s == 70
+    assert result.owner_seen_earlier is False and result.owner_missing_after_import is False
     assert waits[0] == (2, 0, 100)
+    assert OWNER_MISSING_WAITS == [True, True, True]
     msg = mat.describe_export_verify(result)
     assert "the export of every dashboard this owner has is broken" in msg
-    assert "missing at every read of this run" in msg
-    assert "already broken before this sync's dashboards were built" in msg
-    assert "installed earlier may be the cause, as well as one of this sync's" in msg
+    # no read of this run predates verify's own: say only what is known
+    assert "The entry was missing at every read this verification made" in msg
+    assert "cannot tell a dashboard of this owner installed earlier from one of this sync's" in msg
+    assert "already broken" not in msg and "most likely broken" not in msg
     assert "first suspects" not in msg
 
 
@@ -299,24 +319,25 @@ def test_still_building_at_the_timeout_is_not_a_pass(monkeypatch):
     ex = _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}))
     result, slept, _waits = _verify(clock, timeout=100, poll=30)
     assert result.state == mat.EXPORT_BUILDING and not result.ok
-    assert slept == [30, 30, 30, 10] and result.waited_s == 100
-    assert ex.calls == 5
+    assert slept == [30, 30, 10] and result.waited_s == 70
+    assert ex.calls == 4
 
 
 def test_the_timeout_is_a_wall_clock_deadline_that_counts_the_exports(monkeypatch):
     """Review W5: each export takes 50 s here. Counting only the sleeps
-    would allow 5 reads (over 300 s); the deadline allows 2."""
+    would allow 5 reads (over 300 s); the deadline allows 2. The sleep
+    before the second is cut to 20 s so it starts with the 30 s floor left."""
     clock = _Clock()
     ex = _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}),
                   clock=clock, cost_s=50)
     result, slept, waits = _verify(clock, timeout=100, poll=30)
     assert result.state == mat.EXPORT_BUILDING
-    assert ex.calls == 2 and slept == [30]
+    assert ex.calls == 2 and slept == [20]
     # elapsed is wall clock: the first export's 50 s are in it
     assert waits == [(1, 50, 100)]
-    assert result.waited_s == 130
+    assert result.waited_s == 120
     # the first read always runs in full; later ones get only the time left
-    assert ex.budgets == [180, 20]
+    assert ex.budgets == [180, 30]
 
 
 def test_timeout_zero_reads_once(monkeypatch):
@@ -359,7 +380,7 @@ def test_no_readable_export_at_all_raises(monkeypatch):
     _Exports(monkeypatch, dash_client.VCFOpsError("export zip download failed (500)"))
     with pytest.raises(dash_client.VCFOpsError, match="download failed"):
         _verify(clock, timeout=60, poll=30)
-    assert clock.slept == [30, 30]
+    assert clock.slept == [30]
 
 
 def test_an_unreadable_zip_is_a_read_error_not_an_owner_missing_verdict(monkeypatch):
@@ -383,6 +404,368 @@ def test_task_state_is_never_consulted(monkeypatch):
     assert result.state == mat.EXPORT_OWNER_MISSING
 
 
+# --- first live run, 2027-01-01: three messages that were wrong or misleading ----
+
+BROKEN = _zip({}, sharings_only=[OWNER])
+
+
+def test_a_build_that_landed_before_verify_started_is_still_seen_then_gone(monkeypatch):
+    """Live run 1: the entry was in the export right after the import, the
+    build landed during the 180 s materialization wait, and every read verify
+    made found it gone. With the post-import read as the first observation
+    that is "seen, then gone": the check's second read and verify's first
+    are two missing reads in a row, so it fails on verify's first read and
+    does not blame an earlier-installed dashboard."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, slept, _waits = _verify(clock, owner_reads_before=[True, False])
+    assert result.state == mat.EXPORT_OWNER_MISSING
+    assert result.owner_seen_earlier is True and result.owner_missing_after_import is False
+    assert ex.calls == 1 and slept == []
+    msg = mat.describe_export_verify(result)
+    assert "The entry was there earlier in this run, after the import, and is gone now" in msg
+    assert "installed earlier" not in msg and "already broken" not in msg
+
+
+def test_an_entry_already_missing_right_after_the_import_says_so(monkeypatch):
+    """The post-import read found the entry missing too: the export was most
+    likely broken before this sync's build, and the run polls to the deadline."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, _slept, _waits = _verify(clock, timeout=100, poll=30, owner_reads_before=[False, False])
+    assert ex.calls == 4
+    assert result.owner_seen_earlier is False and result.owner_missing_after_import is True
+    msg = mat.describe_export_verify(result)
+    assert "already missing at the first read after the import, before the wait for the build" in msg
+    assert "most likely broken before this sync's dashboards were built" in msg
+    assert "installed earlier may be the cause, as well as one of this sync's" in msg
+
+
+def test_the_materialization_check_records_the_owner_entry_at_each_read(monkeypatch):
+    """The evidence: present right after the import, gone after the wait."""
+    blobs = [_zip({OWNER: [_building(ID_A), _building(ID_B), _built(ID_STOCK)]}), BROKEN]
+    monkeypatch.setattr(dash_client, "export_content_zip", lambda c, types, **k: blobs.pop(0))
+    monkeypatch.setattr(dash_client, "list_adapter_kind_keys", lambda c: {"VMWARE"})
+    reads: list = []
+    statuses = dash_client.check_dashboard_materialization(
+        object(), SYNCED, recheck_wait_s=180, _sleep=lambda s: None,
+        owner_user_id=OWNER, owner_reads=reads)
+    assert reads == [True, False]
+    assert {s.state for s in statuses} == {mat.UNCHECKED}
+
+
+def test_cmd_sync_hands_the_post_import_reads_to_verify(monkeypatch, tmp_path, capsys):
+    """End to end, run 1: real materialization report and check, real verify.
+    The sync fails on the first verify read and attributes it correctly."""
+    args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=720,
+                      materialization_wait=180)
+    monkeypatch.setattr(dash_cli, "_report_materialization", REAL_REPORT_MATERIALIZATION)
+    monkeypatch.setattr(dash_client, "list_adapter_kind_keys", lambda c: {"VMWARE"})
+    real_check = dash_client.check_dashboard_materialization
+    monkeypatch.setattr(dash_cli, "check_dashboard_materialization",
+                        lambda *a, **k: real_check(*a, _sleep=lambda s: None, **k))
+    blobs = [_zip({OWNER: [_building(ID_A), _building(ID_B), _built(ID_STOCK)]})]
+    monkeypatch.setattr(dash_client, "export_content_zip",
+                        lambda c, types, **k: blobs.pop(0) if blobs else BROKEN)
+    assert dash_cli.cmd_sync(args) == 1
+    out = capsys.readouterr()
+    assert "MATERIALIZATION WAIT: 2 dashboard(s) still building" in out.out
+    assert "EXPORT VERIFY WAIT" not in out.out
+    assert "ERROR: EXPORT VERIFY FAILED:" in out.err
+    assert "The entry was there earlier in this run, after the import, and is gone now" in out.err
+    assert "installed earlier" not in out.err
+
+
+def test_cmd_sync_without_the_materialization_check_claims_no_earlier_read(monkeypatch, tmp_path, capsys):
+    """Live run 3 (--skip-materialization-check): verify's reads are all there is."""
+    args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=0,
+                      skip_materialization_check=True)
+    monkeypatch.setattr(dash_client, "export_content_zip", lambda c, types, **k: BROKEN)
+    assert dash_cli.cmd_sync(args) == 1
+    err = capsys.readouterr().err
+    assert "The entry was missing at every read this verification made" in err
+    assert "already broken" not in err and "most likely broken" not in err
+
+
+def test_the_wait_line_says_the_owner_entry_is_missing_not_not_yet_built(monkeypatch, capsys):
+    """Live runs 1 and 3 printed "not yet built" for twelve minutes while the
+    owner's entry was missing altogether."""
+    clock = _Clock()
+    _Exports(monkeypatch, BROKEN)
+    real = dash_client.verify_dashboard_export
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export",
+                        lambda *a, **k: real(*a, poll_s=30, _sleep=clock.sleep, _clock=clock, **k))
+    assert dash_cli._report_export_verify(object(), SYNCED, OWNER, timeout_s=100) == 1
+    out = capsys.readouterr()
+    lines = [ln for ln in out.out.splitlines() if ln.startswith("EXPORT VERIFY WAIT:")]
+    assert len(lines) == 3
+    assert lines[0] == (
+        f"EXPORT VERIFY WAIT: owner entry dashboards/{OWNER} missing from the export "
+        "after 0 s, so none of the 2 synced dashboard(s) can be checked; still polling "
+        "in case it is a transient read or a repair not yet rebuilt (up to 100 s)")
+    assert "not yet built in the export" not in out.out
+    assert "ERROR: EXPORT VERIFY FAILED:" in out.err
+
+
+def test_the_wait_line_for_dashboards_still_building_is_unchanged(monkeypatch, capsys):
+    clock = _Clock()
+    _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}),
+             _zip({OWNER: [_built(ID_A), _built(ID_B)]}))
+    real = dash_client.verify_dashboard_export
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export",
+                        lambda *a, **k: real(*a, _sleep=clock.sleep, _clock=clock, **k))
+    assert dash_cli._report_export_verify(object(), SYNCED, OWNER) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == ("EXPORT VERIFY WAIT: 1 synced dashboard(s) not yet built in the "
+                      "export after 0 s; polling (up to 720 s)")
+    assert out[1].startswith("EXPORT VERIFY OK: ") and out[1].endswith("after waiting 30 s for the build")
+
+
+def test_no_read_starts_with_less_than_the_floor_left(monkeypatch):
+    """Live run 1: the last poll started 5 s before the deadline and could
+    only time out. Exports cost 16 s here, as measured."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN, clock=clock, cost_s=16)
+    result, slept, _waits = _verify(clock, timeout=720, poll=30)
+    assert dash_client.EXPORT_VERIFY_MIN_READ_S == 30
+    assert all(b >= 30 for b in ex.budgets)
+    # the final read started with exactly the floor left and finished in time
+    assert ex.budgets[-1] == 30 and result.waited_s == 706
+    assert sum(slept) + 16 * ex.calls == 706
+    assert result.read_error == ""
+    assert "could not be read after that" not in mat.describe_export_verify(result)
+
+
+def test_a_final_read_cut_off_by_the_deadline_leaves_no_read_error_tail(monkeypatch):
+    """The export outlasts the time left: that timeout is the deadline, not
+    news about the export. The earlier verdict stands with no read-error
+    tail, only how old the reading is."""
+    clock = _Clock()
+
+    def _export(client, types, timeout_s=None, **kw):
+        _export.calls += 1
+        if _export.calls == 1:
+            return BROKEN
+        clock.now += timeout_s  # runs its whole budget out
+        raise dash_client.VCFOpsError("dashboard export verification timed out; state=RUNNING")
+
+    _export.calls = 0
+    monkeypatch.setattr(dash_client, "export_content_zip", _export)
+    result, slept, _waits = _verify(clock, timeout=60, poll=30)
+    assert _export.calls == 2 and slept == [30]
+    assert result.state == mat.EXPORT_OWNER_MISSING and result.read_error == ""
+    msg = mat.describe_export_verify(result)
+    assert result.reading_age_s == 60
+    assert "timed out" not in msg and "could not be read after that" not in msg
+    assert msg.endswith("Synced: 'Morning Coffee', 'Morning Coffee (pin probe)'. The last read was "
+                        "still running when the time ran out, so this reading is 60 s old.")
+
+
+def test_a_real_read_error_on_the_final_read_still_rides_on_the_verdict(monkeypatch):
+    """Deadline-limited but failed at once: the export's error, so it is kept."""
+    clock = _Clock()
+    _Exports(monkeypatch, BROKEN, dash_client.VCFOpsError("export zip download failed (503)"))
+    result, _slept, _waits = _verify(clock, timeout=60, poll=30)
+    assert result.state == mat.EXPORT_OWNER_MISSING
+    assert result.read_error == "export zip download failed (503)"
+
+
+def test_a_timeout_below_the_floor_reads_once(monkeypatch):
+    clock = _Clock()
+    ex = _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}))
+    result, slept, _waits = _verify(clock, timeout=20)
+    assert result.state == mat.EXPORT_BUILDING and slept == [] and ex.calls == 1
+
+
+# --- framework review 2027-01-01 (W1, W2, N1, N2, N4) ---------------------------
+
+def _scripted(monkeypatch, clock, *script):
+    """Each item is a zip, an Exception to raise at once, or "cut": run the
+    whole budget out, then time out as export_content_zip does."""
+    state = {"calls": 0, "budgets": []}
+
+    def _export(client, types, timeout_s=None, **kw):
+        item = script[min(state["calls"], len(script) - 1)]
+        state["calls"] += 1
+        state["budgets"].append(timeout_s)
+        if isinstance(item, str):
+            clock.now += timeout_s
+            raise dash_client.VCFOpsError("dashboard export verification timed out; state=RUNNING")
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(dash_client, "export_content_zip", _export)
+    return state
+
+
+def test_a_real_failure_before_the_cut_off_read_is_still_reported(monkeypatch):
+    """W1: good read, a 503, then the final read cut off by the deadline. The
+    503 is the export's own failure and rides on the verdict with the age."""
+    clock = _Clock()
+    st = _scripted(monkeypatch, clock, _zip({OWNER: [_built(ID_A), _building(ID_B)]}),
+                   dash_client.VCFOpsError("export zip download failed (503)"), "cut")
+    result, slept, _waits = _verify(clock, timeout=90, poll=30)
+    assert st["calls"] == 3 and slept == [30, 30]
+    assert result.state == mat.EXPORT_BUILDING
+    assert result.read_error == "export zip download failed (503)"
+    assert result.reading_age_s == 90
+    msg = mat.describe_export_verify(result)
+    assert "The export could not be read after that" in msg and "(503)" in msg
+    assert "timed out; state=RUNNING" not in msg
+
+
+def test_a_late_read_that_hangs_its_whole_budget_states_the_age_of_the_reading(monkeypatch):
+    """W1: a read given 120 s that runs all of it out is not dropped in
+    silence; the message says how old the reading is and blames nothing."""
+    clock = _Clock()
+    st = _scripted(monkeypatch, clock, _zip({OWNER: [_built(ID_A), _building(ID_B)]}), "cut")
+    result, _slept, _waits = _verify(clock, timeout=150, poll=30)
+    assert st["budgets"] == [180, 120]
+    assert result.read_error == "" and result.reading_age_s == 150
+    msg = mat.describe_export_verify(result)
+    assert msg.endswith("The last read was still running when the time ran out, "
+                        "so this reading is 150 s old.")
+    assert "could not be read" not in msg
+
+
+def test_a_verdict_from_the_last_read_has_no_age(monkeypatch):
+    clock = _Clock()
+    _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}))
+    result, _slept, _waits = _verify(clock, timeout=100, poll=30)
+    assert result.reading_age_s == 0
+    assert "s old" not in mat.describe_export_verify(result)
+
+
+def test_one_missing_read_after_a_sighting_does_not_fail_the_sync(monkeypatch):
+    """W2: the check saw the entry at both its reads; verify's first read
+    comes back without it (someone else's export), the next ones are fine."""
+    clock = _Clock()
+    ex = _Exports(
+        monkeypatch, BROKEN,
+        _zip({OWNER: [_built(ID_A), _building(ID_B)]}),
+        _zip({OWNER: [_built(ID_A), _built(ID_B)]}),
+    )
+    result, slept, _waits = _verify(clock, owner_reads_before=[True, True])
+    assert result.ok and ex.calls == 3 and slept == [30, 30]
+    assert OWNER_MISSING_WAITS == [True, False]
+
+
+def test_two_missing_reads_after_a_sighting_fail_early(monkeypatch):
+    """W2: confirmed at the next poll, not at the deadline."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, slept, _waits = _verify(clock, owner_reads_before=[True, True])
+    assert result.state == mat.EXPORT_OWNER_MISSING and result.owner_seen_earlier is True
+    assert ex.calls == 2 and slept == [30] and result.waited_s == 30
+    assert "The entry was there earlier in this run, after the import, and is gone now" in (
+        mat.describe_export_verify(result))
+
+
+def test_the_confirming_read_runs_at_once_when_no_poll_is_left(monkeypatch):
+    """W2: timeout 0 reads once, plus the one confirming read."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN, _zip({OWNER: [_built(ID_A), _built(ID_B)]}))
+    result, slept, _waits = _verify(clock, timeout=0, owner_reads_before=[True, True])
+    assert result.ok and ex.calls == 2 and slept == []
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, slept, _waits = _verify(clock, timeout=0, owner_reads_before=[True, True])
+    assert result.state == mat.EXPORT_OWNER_MISSING and ex.calls == 2 and slept == []
+
+
+def test_missing_then_seen_by_the_check_then_gone_is_seen_then_gone(monkeypatch):
+    """N4: prior reads [False, True]: the sighting wins over the first read."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, slept, _waits = _verify(clock, owner_reads_before=[False, True])
+    assert ex.calls == 2 and slept == [30]
+    assert result.owner_seen_earlier is True and result.owner_missing_after_import is False
+    msg = mat.describe_export_verify(result)
+    assert "The entry was there earlier in this run, after the import, and is gone now" in msg
+    assert "already missing at the first read after the import" not in msg
+
+
+def test_an_empty_list_of_earlier_reads_is_no_earlier_read(monkeypatch):
+    """N4: [] (the check ran no read) is the same as not passing any."""
+    clock = _Clock()
+    ex = _Exports(monkeypatch, BROKEN)
+    result, _slept, _waits = _verify(clock, timeout=100, poll=30, owner_reads_before=[])
+    assert ex.calls == 4
+    assert result.owner_seen_earlier is False and result.owner_missing_after_import is False
+    assert "The entry was missing at every read this verification made" in (
+        mat.describe_export_verify(result))
+
+
+def test_an_import_that_changed_no_dashboards_hands_verify_an_empty_list(monkeypatch, tmp_path, capsys):
+    """N4: MATERIALIZATION SKIPPED runs no export read, so verify gets []."""
+    args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=60)
+    monkeypatch.setattr(dash_cli, "import_content_zip", lambda c, b: {
+        "state": "FINISHED", "operationSummaries": [
+            {"contentType": "DASHBOARDS", "imported": 0, "skipped": 2, "failed": 0, "total": 2,
+             "state": "FINISHED"}]})
+    seen = {}
+
+    def _fake(client, dashboards, owner, **kw):
+        seen.update(kw)
+        return _result(mat.EXPORT_OK, owner_total=236)
+
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export", _fake)
+    dash_cli.cmd_sync(args)
+    assert MAT_CALLS == []
+    assert "MATERIALIZATION SKIPPED: the import changed no dashboards" in capsys.readouterr().out
+    assert seen["owner_reads_before"] == []
+
+
+def test_the_wait_line_after_a_failed_read_does_not_say_not_yet_built(monkeypatch, capsys):
+    """N1: nothing was read, so nothing is known to be "not yet built"."""
+    clock = _Clock()
+    _Exports(monkeypatch, dash_client.VCFOpsError("export busy"),
+             _zip({OWNER: [_built(ID_A), _built(ID_B)]}))
+    real = dash_client.verify_dashboard_export
+    monkeypatch.setattr(dash_cli, "verify_dashboard_export",
+                        lambda *a, **k: real(*a, _sleep=clock.sleep, _clock=clock, **k))
+    assert dash_cli._report_export_verify(object(), SYNCED, OWNER) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == ("EXPORT VERIFY WAIT: the DASHBOARDS export could not be read at 0 s, so "
+                      "nothing was learned about the 2 synced dashboard(s) on that read; "
+                      "retrying (up to 720 s)")
+    assert out[1].startswith("EXPORT VERIFY OK: ")
+
+
+def test_a_failed_read_after_a_good_one_is_flagged_to_on_wait(monkeypatch):
+    clock = _Clock()
+    _Exports(monkeypatch, BROKEN, dash_client.VCFOpsError("export busy"),
+             _zip({OWNER: [_built(ID_A), _built(ID_B)]}))
+    result, _slept, waits = _verify(clock)
+    assert result.ok
+    assert READ_FAILED_WAITS == [False, True] and OWNER_MISSING_WAITS == [True, False]
+    assert [w[0] for w in waits] == [2, 2]
+
+
+def test_the_final_budget_is_the_floor_on_a_real_clock(monkeypatch):
+    """N2: a real clock moves between the sleep and the read; int() then gave
+    a 29 s budget. Rounded up, and never below the floor."""
+    clock = _Clock()
+
+    def _sleep(seconds):
+        clock.sleep(seconds)
+        clock.now += 0.25  # time passes before the next read starts
+
+    ex = _Exports(monkeypatch, _zip({OWNER: [_built(ID_A), _building(ID_B)]}))
+    dash_client.verify_dashboard_export(
+        object(), SYNCED, OWNER, timeout_s=100, poll_s=30, _sleep=_sleep, _clock=clock)
+    assert len(ex.budgets) >= 3 and all(b >= 30 for b in ex.budgets)
+
+
+def test_the_result_keeps_its_positional_field_order():
+    """N3: new fields go after read_error."""
+    import dataclasses
+    names = [f.name for f in dataclasses.fields(mat.ExportVerifyResult)]
+    assert names[:9] == ["state", "owner_user_id", "wanted", "owner_total", "missing",
+                         "building", "waited_s", "owner_seen_earlier", "read_error"]
+
+
 # --- CLI ------------------------------------------------------------------------
 
 def _result(state, **kw):
@@ -390,8 +773,8 @@ def _result(state, **kw):
 
 
 def test_cli_ok_line(monkeypatch, capsys):
-    def _fake(client, dashboards, owner, timeout_s=None, on_wait=None):
-        on_wait(2, 0, timeout_s)
+    def _fake(client, dashboards, owner, timeout_s=None, on_wait=None, **kw):
+        on_wait(2, 0, timeout_s, False, False)
         assert owner == OWNER and timeout_s == 720
         return _result(mat.EXPORT_OK, owner_total=236, waited_s=390)
 
@@ -605,7 +988,7 @@ def test_sync_verify_export_failure_fails_the_sync(monkeypatch, tmp_path, capsys
     args = _stub_sync(monkeypatch, tmp_path, verify_export=True, verify_export_timeout=60)
     seen = {}
 
-    def _fake(client, dashboards, owner, timeout_s=None, on_wait=None):
+    def _fake(client, dashboards, owner, timeout_s=None, on_wait=None, **kw):
         seen.update(owner=owner, timeout_s=timeout_s, ids=[d.id for d in dashboards])
         return _result(mat.EXPORT_OWNER_MISSING, missing=[(ID_A, "Morning Coffee")])
 
