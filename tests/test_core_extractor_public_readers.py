@@ -1,6 +1,6 @@
 """vcfcf_core.extractor exports public names for the export-zip readers.
 
-The three readers are public on the package; the underscore-prefixed names
+The readers are public on the package; the underscore-prefixed names
 they once had are gone (issue #165).
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ if str(SRC) not in sys.path:
 
 PUBLIC = (
     "content_xml_from_export_zip",
+    "dashboards_by_owner_from_export_zip",
     "dashboards_from_export_zip",
     "supermetrics_from_export_zip",
 )

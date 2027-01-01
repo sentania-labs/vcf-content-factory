@@ -53,7 +53,7 @@ $want = @(
     "Write-Ok", "Write-Warn", "Write-Step", "Get-PropValue", "Get-PropList", "Get-StatusCode",
     "Get-MaterializationWait", "ConvertFrom-MatJson", "Test-MatMapping", "Get-MatMembers", "Get-MatJsonArray",
     "ConvertFrom-DashboardExportZip", "Get-MatPendingResources", "Get-MatPendingKinds",
-    "Test-MatIncomplete", "Get-MatClassification", "Complete-MatStatuses",
+    "Test-MatIncomplete", "Test-MatOwnerExportEmpty", "Get-MatClassification", "Complete-MatStatuses",
     "Get-MatQuoted", "Get-MatDescription", "Get-DashboardIdNames",
     "Export-DashboardsZip", "Get-AdapterKindKeys", "Read-MatState",
     "Invoke-MaterializationCheck", "Invoke-MaterializationReport",
@@ -178,7 +178,12 @@ switch ($scenario.mode) {
             foreach ($p in @($c.wanted)) { $wanted[[string]$p[0]] = [string]$p[1] }
             $kinds = $null
             if (-not $c.kinds_unknown) { $kinds = @($c.kinds) }
-            $st = Get-MatClassification -Exported @($c.exported) -Wanted $wanted -InstalledKinds $kinds
+            # Optional scenario keys (StrictMode: read through the property table).
+            $ownerEmpty = $false; $ownerId = ""
+            if ($c.PSObject.Properties["owner_empty"]) { $ownerEmpty = [bool]$c.owner_empty }
+            if ($c.PSObject.Properties["owner_id"]) { $ownerId = [string]$c.owner_id }
+            $st = Get-MatClassification -Exported @($c.exported) -Wanted $wanted -InstalledKinds $kinds `
+                -OwnerExportEmpty $ownerEmpty -OwnerUserId $ownerId
             $st = Complete-MatStatuses -Statuses $st -After ([int]$c.after)
             $cases.Add((ConvertTo-StatusJson $st))
         }
@@ -238,9 +243,11 @@ switch ($scenario.mode) {
             $req = $null
             if ($null -ne $scenario.requested_wait) { $req = [int]$scenario.requested_wait }
             $skip = [bool]$scenario.skip
+            $script:OwnerId = ""
+            if ($scenario.PSObject.Properties["owner_id"]) { $script:OwnerId = [string]$scenario.owner_id }
             $lines = Get-InfoLines {
                 $script:Out = Invoke-MaterializationReport -Dashboards $pairs -Skip:$skip `
-                    -RequestedWait $req -SleepFn $sleepFn
+                    -RequestedWait $req -SleepFn $sleepFn -OwnerId $script:OwnerId
             }
             $result = [ordered]@{
                 warnings = @($script:Out.Warnings); notes = @($script:Out.Notes)

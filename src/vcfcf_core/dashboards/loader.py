@@ -2018,7 +2018,8 @@ class AlertListConfig:
         state:         List of state values. Usually [].
         alert_impact:  List of impact strings. [] = all. ["health"], etc.
         alert_action:  List of action values. Usually [].
-        mode:          "all" (default).
+        mode:          "all" (default). Rendered as "resource" when
+                       pin_to_world is set.
         depth:         Resource traversal depth, 1 to 10. Default 1. The
                        server rejects 0 ("depth should be between 1 and
                        10") and the widget renders no list.
@@ -2045,12 +2046,14 @@ class AlertListConfig:
     depth: int = 1
     alert_definitions: List[str] = field(default_factory=list)
     relationship_mode: List[int] = field(default_factory=lambda: [-1, 0])
-    # When True, emit selfProvider:false + resource:[{resourceId:"resource:id:0_::_",
-    # resourceName:"vSphere World"}] instead of the standard self-provider shape.
-    # This mirrors the sdwan ProblemAlertsList corpus pattern and is required when
-    # a definition-pinned AlertList needs to query the full fleet without an
-    # interaction-driven resource binding.  See knowledge/lessons/heatmap-empty-groupby-crashes-renderer.md
-    # for the AlertList counterpart.
+    # When True, the list is scoped to vSphere World: the renderer emits the
+    # shape the product editor saves for "selected objects", selfProvider:true
+    # + mode:"resource" + resource:[{id:"resource:id:N_::_", name:"vSphere World"}]
+    # (N from entries.resource), overriding the authored mode and
+    # self_provider. Only alerts on objects under vSphere World (to depth)
+    # are listed. The array element keys are id/name, never
+    # resourceId/resourceName (those break the owner's dashboard export); see
+    # knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
     pin_to_world: bool = False
 
 
@@ -3517,6 +3520,43 @@ def _parse_alert_list_relationship_mode(w: dict) -> List[int]:
             f"exclusive); use [self, children], [parents, children], or one alone"
         )
     return [v for k, v in _ALERT_LIST_RELATIONSHIP_MODES if k in chosen]
+
+
+def _alert_list_world_pin_warnings(w: dict) -> "list[str]":
+    """What a ``pin_to_world`` AlertList overrides, ignores or leaves at a
+    default that shows almost nothing. One sentence each; the pin itself
+    still renders (selfProvider true, mode "resource", vSphere World).
+    """
+    wid = w.get("id", "?")
+    head = f"widget {wid!r}: AlertList pin_to_world"
+    out: list[str] = []
+    mode = w.get("mode")
+    if mode is not None and str(mode).strip() != "resource":
+        out.append(
+            f"{head} overrides the authored mode {mode!r}: the widget renders "
+            f"mode 'resource' (it reads the pinned object only in that mode). "
+            f"Remove `mode:` or write `mode: resource`."
+        )
+    if "self_provider" in w and w.get("self_provider") is False:
+        out.append(
+            f"{head} overrides the authored self_provider: false: the widget "
+            f"renders selfProvider true (the product allows a pinned object "
+            f"only on a self provider). Remove `self_provider:`."
+        )
+    if w.get("pin") is not None:
+        out.append(
+            f"{head} ignores the authored `pin:` block {w.get('pin')!r}: the "
+            f"list is pinned to VMWARE / vSphere World and nothing else. "
+            f"Remove `pin:`."
+        )
+    if w.get("depth") is None:
+        out.append(
+            f"{head} has no authored `depth`, so it renders depth 1: only "
+            f"alerts on vSphere World and the objects directly under it are "
+            f"listed, which is almost nothing. Author `depth` (5 reaches "
+            f"VMs; 10 is the maximum)."
+        )
+    return out
 
 
 def _parse_alert_list_depth(w: dict) -> int:
@@ -5123,6 +5163,10 @@ def _load_dashboard(
                         f"Widget '{w.get('title', '?')}': alert_definitions[{i}] must be "
                         f"a string (alert definition id), got {type(entry).__name__}"
                     )
+            if bool(w.get("pin_to_world", False)):
+                import warnings
+                for _problem in _alert_list_world_pin_warnings(w):
+                    warnings.warn(_problem, UserWarning, stacklevel=2)
             alert_list_config = AlertListConfig(
                 criticality=criticality,
                 alert_types=[str(t).strip() for t in raw_types],

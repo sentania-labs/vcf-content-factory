@@ -390,14 +390,15 @@ widget:ResourceRelationshipAdvanced.config.(resourceId|resourceName)  const null
 widget:ResourceRelationshipAdvanced.config.traversalSpecId  const ""   # render._resource_relationship_advanced_widget
 widget:ResourceRelationshipAdvanced.config.filterMode  const "tagPicker"   # render._resource_relationship_advanced_widget
 # AlertList (render._alert_list_widget)
-widget:AlertList.config.(alertAction|alertDefinitions|alertImpact|criticalityLevel|depth|mode|state|status|type|selfProvider.selfProvider|customFilter.filterMode)  conv
+widget:AlertList.config.(alertAction|alertDefinitions|alertImpact|criticalityLevel|depth|mode|state|status|type|resource|selfProvider.selfProvider|customFilter.filterMode)  conv
+widget:AlertList.config.resource[].id  conv
+widget:AlertList.config.resource[].name  check res_name ..id
 widget:AlertList.config.(criticalityLevel|status|type|alertDefinitions|alertImpact|alertAction|state)[]  conv
 widget:AlertList.config.alertDefinitions[].id  conv
 widget:AlertList.config.relationshipMode.relationshipMode  conv
 widget:AlertList.config.relationshipMode.relationshipMode[]  conv
 widget:AlertList.config.refreshInterval  const 300   # render._alert_list_widget
 widget:AlertList.config.refreshContent.refreshContent  const false   # render._alert_list_widget
-widget:AlertList.config.resource  const []   # render._alert_list_widget
 widget:AlertList.config.filterMode  const "tagPicker"   # render._alert_list_widget
 widget:AlertList.config.tagFilter  const null   # render._alert_list_widget
 # ResourceList (render._resource_list_widget)

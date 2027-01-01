@@ -745,6 +745,21 @@ class _DashMapper:
             y["alert_definitions"] = [a.get("id") for a in ad]
         if sp:
             y["self_provider"] = True
+        r = c.get("resource")
+        if r:
+            # The only pin the YAML carries is pin_to_world: the editor's
+            # "selected objects" form bound to vSphere World (selfProvider
+            # true, mode "resource", resource [{id, name}]). render.
+            # _alert_list_widget writes exactly that.
+            from ..dashboards.render import ALERT_LIST_WORLD_PIN
+            rid = r[0].get("id") if isinstance(r, list) and len(r) == 1 and isinstance(r[0], dict) else None
+            world = isinstance(rid, str) and self.res.get(rid) == ALERT_LIST_WORLD_PIN
+            if not world or not sp or c.get("mode") != "resource":
+                raise MappingError(
+                    f"{where}: AlertList resource {str(r)[:120]} (selfProvider {sp!r}, mode {c.get('mode')!r}) is "
+                    f"not modeled: the YAML carries only pin_to_world, which is selfProvider true, mode "
+                    f"'resource' and one {{id, name}} element bound to VMWARE / vSphere World")
+            y["pin_to_world"] = True
 
     def w_ResourceList(self, w, c, y, ui, sp, where):
         tf = c.get("tagFilter") or {}

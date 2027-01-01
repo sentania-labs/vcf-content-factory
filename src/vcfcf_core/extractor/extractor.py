@@ -167,8 +167,8 @@ def supermetrics_from_export_zip(outer_zip: bytes) -> dict[str, dict]:
     return result
 
 
-def dashboards_from_export_zip(outer_zip: bytes) -> list[dict]:
-    """Parse a DASHBOARDS content-zip export into the list of dashboard dicts.
+def dashboards_by_owner_from_export_zip(outer_zip: bytes) -> "dict[str, list[dict]]":
+    """Parse a DASHBOARDS content-zip export into ``{owner user id: [dashboard dicts]}``.
 
     The outer zip carries ``dashboards/<ownerUserId>`` (one inner zip per
     owner) whose ``dashboard/dashboard.json`` is
@@ -178,15 +178,21 @@ def dashboards_from_export_zip(outer_zip: bytes) -> list[dict]:
     ``parse_dashboard_json()`` was designed for. The per-file ``entries``
     (resourceKind lookup table) is merged into each dashboard dict so
     ``_build_kind_lookup()`` can find it. Members that are not a readable
-    inner zip, or carry no ``dashboard/dashboard.json``, are skipped;
-    ``dashboardsharings/<owner>``, ``usermappings.json``,
-    ``configuration.json`` and the marker never match the prefix.
+    inner zip, or carry no ``dashboard/dashboard.json``, are skipped (the
+    owner is then not a key); ``dashboardsharings/<owner>``,
+    ``usermappings.json``, ``configuration.json`` and the marker never match
+    the prefix. Owners keep the zip's order.
+
+    The keys are what the zip actually holds. An owner whose dashboards the
+    exporter failed to write has no key here, whatever the export task's
+    state or ``configuration.json`` counts say (both report success then;
+    knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md).
 
     Raises ValueError when the outer bytes are not a readable zip.
     """
     import json as _json
 
-    result: list[dict] = []
+    result: dict[str, list[dict]] = {}
     try:
         with zipfile.ZipFile(io.BytesIO(outer_zip)) as zf:
             for name in zf.namelist():
@@ -201,15 +207,30 @@ def dashboards_from_export_zip(outer_zip: bytes) -> list[dict]:
                 except Exception:
                     continue
 
+                owner_list = result.setdefault(name[len("dashboards/"):], [])
                 entries = dj.get("entries") or {}
                 for dash in (dj.get("dashboards") or []):
                     merged = dict(dash)
                     if entries and "entries" not in merged:
                         merged["entries"] = entries
-                    result.append(merged)
+                    owner_list.append(merged)
     except Exception as e:
         raise ValueError(f"failed to parse dashboard export zip: {e}") from e
     return result
+
+
+def dashboards_from_export_zip(outer_zip: bytes) -> list[dict]:
+    """Every dashboard dict in a DASHBOARDS content-zip export, all owners.
+
+    The flat form of :func:`dashboards_by_owner_from_export_zip` (same
+    parsing, same skips, same order). Raises ValueError when the outer bytes
+    are not a readable zip.
+    """
+    return [
+        d
+        for owner_dashboards in dashboards_by_owner_from_export_zip(outer_zip).values()
+        for d in owner_dashboards
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +1082,11 @@ def _widget_to_yaml_dict(widget, view_name_map: dict) -> dict:
             rm = _alert_list_relationship_mode_yaml(cfg.relationship_mode)
             if rm is not None:
                 d["relationship_mode"] = rm
+            if cfg.pin_to_world:
+                # The product form of a World-pinned list (selfProvider true,
+                # mode "resource", resource [{id, name}] bound to vSphere
+                # World), recognised by the reverse parser.
+                d["pin_to_world"] = True
         else:
             _warn(f"widget '{w.local_id}' (AlertList): no config; emitting best-effort shape")
 

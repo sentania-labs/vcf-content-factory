@@ -2791,6 +2791,9 @@ _MAT_SETTLING = "settling"
 _MAT_INCOMPLETE = "incomplete"
 _MAT_STALLED = "stalled"
 _MAT_ABSENT = "absent"
+#: Not in the export, and the export held no dashboards at all for the
+#: importing owner: the export is broken or empty, nothing could be checked.
+_MAT_UNCHECKED = "unchecked"
 
 #: Same default, cap and environment override as the factory CLI.
 _MAT_WAIT_DEFAULT_S = 180
@@ -2812,9 +2815,12 @@ def _mat_wait(requested=None) -> int:
     return max(0, min(int(value), _MAT_WAIT_MAX_S))
 
 
-def _mat_dashboards_from_export_zip(outer_zip: bytes) -> list:
-    """Dashboard dicts from a DASHBOARDS export (one inner zip per owner)."""
-    result: list = []
+def _mat_dashboards_by_owner_from_export_zip(outer_zip: bytes) -> dict:
+    """``{owner user id: [dashboard dicts]}`` from a DASHBOARDS export (one
+    inner zip per owner, named ``dashboards/<owner id>``). An owner whose
+    dashboards the exporter failed to write has no key, whatever the export
+    task's state says."""
+    result: dict = {}
     try:
         with zipfile.ZipFile(io.BytesIO(outer_zip)) as zf:
             for name in zf.namelist():
@@ -2827,11 +2833,28 @@ def _mat_dashboards_from_export_zip(outer_zip: bytes) -> list:
                         dj = json.loads(inner.read("dashboard/dashboard.json"))
                 except Exception:  # noqa: BLE001
                     continue
+                owned = result.setdefault(name[len("dashboards/"):], [])
                 for dash in (dj.get("dashboards") or []):
-                    result.append(dict(dash))
+                    owned.append(dict(dash))
     except Exception as e:  # noqa: BLE001
         raise ValueError(f"failed to parse dashboard export zip: {e}") from e
     return result
+
+
+def _mat_dashboards_from_export_zip(outer_zip: bytes) -> list:
+    """Dashboard dicts from a DASHBOARDS export, every owner."""
+    return [d for owned in _mat_dashboards_by_owner_from_export_zip(outer_zip).values()
+            for d in owned]
+
+
+def _mat_owner_export_empty(by_owner: dict, owner_id) -> bool:
+    """True when the export holds no dashboards at all for ``owner_id`` (no
+    entry, or an empty one); with no owner id, when it holds none at all."""
+    owner = str(owner_id or "").strip().lower()
+    if owner:
+        return not any(owned for key, owned in by_owner.items()
+                       if str(key).strip().lower() == owner)
+    return not any(by_owner.values())
 
 
 def _mat_pending_resources(dashboard: dict) -> list:
@@ -2867,9 +2890,12 @@ def _mat_is_incomplete(dashboard: dict) -> bool:
     return dashboard.get("entryKeys") is not None or dashboard.get("importComplete") is False
 
 
-def _mat_classify(exported, wanted: Dict[str, str], installed_kinds) -> list:
+def _mat_classify(exported, wanted: Dict[str, str], installed_kinds,
+                  owner_export_empty: bool = False, owner_user_id: str = "") -> list:
     """One status dict per (id -> name) in ``wanted``; installed_kinds None
-    means the adapter kinds could not be read (never stalled on a guess)."""
+    means the adapter kinds could not be read (never stalled on a guess).
+    A dashboard missing from an export that held nothing at all for the
+    importing owner is unchecked, not absent."""
     by_id = {}
     for d in exported:
         did = str(d.get("id") or "").strip().lower()
@@ -2881,9 +2907,12 @@ def _mat_classify(exported, wanted: Dict[str, str], installed_kinds) -> list:
         did = str(raw_id).strip().lower()
         st = {"id": did, "name": name, "state": _MAT_COMPLETE, "pending": [],
               "missing": [], "resources": [], "after": 0,
-              "kinds_known": installed is not None}
+              "kinds_known": installed is not None, "owner": ""}
         d = by_id.get(did)
-        if d is None:
+        if d is None and owner_export_empty:
+            st["state"] = _MAT_UNCHECKED
+            st["owner"] = str(owner_user_id or "")
+        elif d is None:
             st["state"] = _MAT_ABSENT
         elif _mat_is_incomplete(d):
             st["pending"] = _mat_pending_kinds(d)
@@ -2907,8 +2936,23 @@ def _mat_quoted(names) -> str:
     return ", ".join(f"'{n}'" for n in names)
 
 
+#: Same text as vcfcf_core.dashboards.materialization.EXPORT_BROKEN_CAUSE.
+_MAT_EXPORT_BROKEN_CAUSE = (
+    "A broken export drops every dashboard of one owner, stock ones "
+    "included, while the export task still reports FINISHED with no error "
+    "and configuration.json still counts them. Probable cause: a built "
+    "dashboard of that owner has a widget config the exporter cannot read, "
+    "a 'resource' array whose elements carry resourceId/resourceName "
+    "instead of id/name (view-bridge log: 'failed to export Dashboards for "
+    "user <id>. Error: JSONObject[\"id\"] not found'). Deleting the "
+    "offending dashboard makes the next export whole again."
+)
+
+
 def _mat_describe(st: dict) -> str:
-    """Same sentences as vcfcf_core.dashboards.materialization.describe_status."""
+    """Same sentences as vcfcf_core.dashboards.materialization.describe_status,
+    state for state, the unchecked (export returned nothing for the owner)
+    one included; tests/test_install_materialization.py pins it."""
     resources = (
         f" It also binds the resources {_mat_quoted(st['resources'])}."
         if st["resources"] else ""
@@ -2944,6 +2988,16 @@ def _mat_describe(st: dict) -> str:
             f"incomplete for 19 days with every adapter installed. If it is "
             f"still incomplete later, check that the named resources exist "
             f"on this instance."
+        )
+    if st["state"] == _MAT_UNCHECKED:
+        owner = f" for owner {st['owner']}" if st.get("owner") else ""
+        return (
+            f"dashboard '{st['name']}' ({st['id']}) could not be checked: "
+            f"the DASHBOARDS export returned no dashboards at all{owner}. "
+            f"That is not evidence this dashboard is absent. Either the "
+            f"owner's dashboard export is broken or the owner owns no "
+            f"dashboards. {_MAT_EXPORT_BROKEN_CAUSE} Look for the dashboard in "
+            f"the UI to tell the two apart."
         )
     if st["state"] == _MAT_ABSENT:
         return (
@@ -2982,8 +3036,12 @@ def _extract_dashboard_id_names(dashboard_json: str) -> List[Tuple[str, str]]:
 
 
 def _check_materialization(client: "Client", dashboards: List[Tuple[str, str]],
-                           wait_s: int, _sleep=time.sleep) -> List[dict]:
+                           wait_s: int, _sleep=time.sleep, owner_id=None) -> List[dict]:
     """Final status per imported dashboard: one export, at most one re-check.
+
+    ``owner_id`` is the importing user's id: a dashboard missing from an
+    export that holds nothing at all for that owner is unchecked (the
+    export is broken or empty), not absent.
 
     Raises RuntimeError when the first export fails; a failed re-check or
     adapter-kind read degrades (first read stands, or "not ruled out").
@@ -2994,9 +3052,10 @@ def _check_materialization(client: "Client", dashboards: List[Tuple[str, str]],
 
     def _read() -> list:
         try:
-            exported = _mat_dashboards_from_export_zip(client.export_dashboards_zip())
+            by_owner = _mat_dashboards_by_owner_from_export_zip(client.export_dashboards_zip())
         except ValueError as e:
             raise RuntimeError(str(e)) from e
+        exported = [d for owned in by_owner.values() for d in owned]
         if "kinds" not in kinds_cache and any(
             _mat_is_incomplete(d) for d in exported
             if str(d.get("id") or "").lower() in ids
@@ -3005,7 +3064,11 @@ def _check_materialization(client: "Client", dashboards: List[Tuple[str, str]],
                 kinds_cache["kinds"] = client.list_adapter_kind_keys()
             except Exception:  # noqa: BLE001
                 kinds_cache["kinds"] = None
-        return _mat_classify(exported, wanted, kinds_cache.get("kinds"))
+        return _mat_classify(
+            exported, wanted, kinds_cache.get("kinds"),
+            owner_export_empty=_mat_owner_export_empty(by_owner, owner_id),
+            owner_user_id=str(owner_id or ""),
+        )
 
     statuses = _read()
     settling = [s for s in statuses if s["state"] == _MAT_SETTLING]
@@ -3022,18 +3085,21 @@ def _check_materialization(client: "Client", dashboards: List[Tuple[str, str]],
 
 
 def _report_materialization(client: "Client", dashboards: List[Tuple[str, str]],
-                            args: argparse.Namespace) -> Tuple[List[str], List[str]]:
+                            args: argparse.Namespace, owner_id=None) -> Tuple[List[str], List[str]]:
     """Run the check and print its lines. Returns (warnings, notes).
 
     ``warnings`` (STALLED: waiting on an adapter that is not installed)
     fail the install (exit 2). ``notes`` (INCOMPLETE, ABSENT, UNCHECKED)
-    do not, but they print in the end-of-run attention list.
+    do not, but they print in the end-of-run attention list. UNCHECKED is
+    the check itself failing, or (one line per dashboard) the export
+    holding nothing at all for ``owner_id``.
     """
     if getattr(args, "skip_materialization_check", False) or not dashboards:
         return [], []
     try:
         statuses = _check_materialization(
-            client, dashboards, _mat_wait(getattr(args, "materialization_wait", None))
+            client, dashboards, _mat_wait(getattr(args, "materialization_wait", None)),
+            owner_id=owner_id,
         )
     except Exception as e:  # noqa: BLE001  advisory check
         line = (f"MATERIALIZATION UNCHECKED: could not check whether the "
@@ -4521,7 +4587,7 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         all_advisories.extend(advisories)
 
     mat_warnings, mat_notes = _report_materialization(
-        client, global_ctx["imported_dashboards"], args
+        client, global_ctx["imported_dashboards"], args, owner_id=owner_id
     )
     all_warnings.extend(mat_warnings)
     unconfirmed = bool(global_ctx["unconfirmed"])

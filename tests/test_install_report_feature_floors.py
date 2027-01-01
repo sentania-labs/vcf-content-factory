@@ -269,7 +269,7 @@ def _run_install(install_mod, monkeypatch, tmp_path, version, reports, one_bundl
     monkeypatch.setattr(install_mod, "Client", _Client)
     monkeypatch.setattr(install_mod, "_install_one_bundle",
                         one_bundle or (lambda *a: pytest.fail("nothing may be imported")))
-    monkeypatch.setattr(install_mod, "_report_materialization", lambda *a: ([], []))
+    monkeypatch.setattr(install_mod, "_report_materialization", lambda *a, **k: ([], []))
     return install_mod._run_install(argparse.Namespace(skip_enable=True, force=False),
                                     "ops.example.test", "admin", "local", "pw", False,
                                     [_bundle(tmp_path, reports)])

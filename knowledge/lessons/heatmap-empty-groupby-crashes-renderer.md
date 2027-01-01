@@ -70,15 +70,16 @@ This combination is unobserved in the 24 AlertList widgets surveyed across
 **Fix:** added `pin_to_world: bool` to `AlertListConfig` (loader) and the
 renderer (`_alert_list_widget`).  When `pin_to_world: true`:
 
-- emits `selfProvider: {"selfProvider": false}`
-- emits `resource: [{"resourceId": "resource:id:0_::_", "resourceName": "vSphere World"}]`
+- emits `selfProvider: {"selfProvider": true}` and `mode: "resource"`
+- emits `resource: [{"name": "vSphere World", "id": "resource:id:N_::_"}]`
+  with a matching `entries.resource` row
 
-This mirrors the sdwan `ProblemAlertsList` corpus pattern (line 738–741 of
-`/tmp/app_osucp/content/dashboards/sdwan/dashboard.json`) — the only corpus
-widget observed to combine a definition filter with a vSphere World resource
-binding.  The `selfProvider`, `pin`, `mode`, `depth`, and `criticality`
-fields in YAML remain present and consistent; `pin_to_world` is an alternate
-**emission mode**, not a replacement for the other fields.
+**Corrected 2027-01-01.** The first version of this fix emitted
+`selfProvider: false` with `resource: [{"resourceId": ..., "resourceName": ...}]`,
+the array form carrying the object form's keys. That shape broke the product's
+dashboard export for the whole owner once the dashboard was built. The form
+above is what the product's editor saves. See
+`widget-resource-array-keys-and-the-export-that-lies.md`.
 
 ## Files changed (build 29)
 

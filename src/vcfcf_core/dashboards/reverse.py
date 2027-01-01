@@ -986,7 +986,50 @@ def _parse_pareto_analysis_config(
     )
 
 
-def _parse_alert_list_config(cfg: dict, dash_name: str, local_id: str) -> AlertListConfig:
+def _alert_list_pin_to_world(
+    cfg: dict, mode: str, resource_lookup: "dict[int, dict]", dash_name: str, local_id: str,
+) -> bool:
+    """True when the AlertList carries the World pin ``pin_to_world`` renders.
+
+    That is the product editor's "selected objects" form: ``selfProvider``
+    true, ``mode`` "resource" and ``resource`` a one-element array whose
+    ``id`` is the ``entries.resource`` row for VMWARE / vSphere World (array
+    elements are ``{id, name}``; see
+    knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md).
+    Any other non-empty ``resource`` is a pin the YAML cannot carry: warned,
+    never mapped to ``pin_to_world``, since that would change what the
+    widget lists on re-render.
+    """
+    res = cfg.get("resource")
+    if not res:
+        return False
+    from .render import ALERT_LIST_WORLD_PIN
+
+    sp_raw = cfg.get("selfProvider")
+    self_provider = bool(sp_raw.get("selfProvider")) if isinstance(sp_raw, dict) else False
+    is_world = False
+    if isinstance(res, list) and len(res) == 1 and isinstance(res[0], dict):
+        m = _SYNTHETIC_RES_RE.match(str(res[0].get("id") or "").strip())
+        entry = resource_lookup.get(int(m.group(1))) if m else None
+        is_world = entry is not None and (
+            entry.get("adapter_kind"), entry.get("resource_kind"), entry.get("name"),
+        ) == ALERT_LIST_WORLD_PIN
+    if is_world and self_provider and mode == "resource":
+        return True
+    _warn(
+        f"dashboard {dash_name!r} widget {local_id!r}: AlertList resource pin "
+        f"{res!r} (selfProvider {self_provider}, mode {mode!r}) is not the "
+        f"vSphere World pin that pin_to_world models (selfProvider true, mode "
+        f"'resource', resource [{{id, name}}] bound to VMWARE / vSphere World); "
+        f"the pin is not carried and the extracted widget renders resource: []"
+    )
+    return False
+
+
+def _parse_alert_list_config(
+    cfg: dict, dash_name: str, local_id: str,
+    resource_lookup: "dict[int, dict] | None" = None,
+) -> AlertListConfig:
     criticality_raw = cfg.get("criticalityLevel") or [2, 3, 4]
     try:
         criticality = [int(c) for c in criticality_raw]
@@ -1041,6 +1084,9 @@ def _parse_alert_list_config(cfg: dict, dash_name: str, local_id: str) -> AlertL
         mode=mode,
         depth=depth,
         relationship_mode=relationship_mode,
+        pin_to_world=_alert_list_pin_to_world(
+            cfg, mode, resource_lookup or {}, dash_name, local_id
+        ),
     )
 
 
@@ -1465,7 +1511,9 @@ def parse_dashboard_json(dash_json: dict, views_by_id: dict[str, ViewDef]) -> Da
             pareto_analysis_config = _parse_pareto_analysis_config(cfg, display_name, local_id, kind_lookup)
 
         elif wtype == "AlertList":
-            alert_list_config = _parse_alert_list_config(cfg, display_name, local_id)
+            alert_list_config = _parse_alert_list_config(
+                cfg, display_name, local_id, resource_lookup
+            )
 
         elif wtype == "ProblemAlertsList":
             problems_alerts_list_config = _parse_problem_alerts_list_config(cfg, display_name, local_id)

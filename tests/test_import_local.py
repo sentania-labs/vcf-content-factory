@@ -982,3 +982,65 @@ def test_project_boundary_accepts_a_raw_external_view_id(source, tmp_path, capsy
     bare.widgets[0].view_name = V_HOST
     errors = check_project_membership([bare], b.views, b.supermetrics, [], third_party_dir=tmp_path / "third_party")
     assert any("by its raw id" in e for e in errors), errors
+
+
+# ------------------------------------------------- World-pinned AlertList
+_PINNED_ALERTLIST_YAML = """
+    id: 5a1e0000-0000-4000-8000-0000000000a1
+    name: Probe Pinned Alerts
+    description: ''
+    widgets:
+    - id: alerts
+      type: AlertList
+      title: Alerts under vSphere World
+      coords: {x: 1, y: 1, w: 12, h: 6}
+      pin_to_world: true
+      criticality: [3, 4]
+      status: [0]
+      depth: 10
+"""
+
+
+def _pinned_alertlist_source(tmp_path) -> tuple:
+    y = tmp_path / "pinned.yaml"
+    y.write_text(textwrap.dedent(_PINNED_ALERTLIST_YAML))
+    env = json.loads(render_dashboards_bundle_json(
+        [load_dashboard(y, enforce_framework_prefix=False)], {}, "0"))
+    src = tmp_path / "src"
+    src.mkdir()
+    return src, env
+
+
+def test_world_pinned_alertlist_converts_to_pin_to_world_and_verifies(tmp_path, capsys):
+    """The product form of a World-pinned AlertList (selfProvider true, mode
+    "resource", resource [{id, name}] bound to vSphere World) is carried as
+    pin_to_world and re-renders identically."""
+    src, env = _pinned_alertlist_source(tmp_path)
+    (src / "d.json").write_text(json.dumps(env))
+    out = tmp_path / "out"
+    rc, text = _run(src, out, capsys, "--layout", "third-party", "--ids", "keep", "--naming", "unprefixed",
+                    "--verify")
+    assert rc == 0, text
+    assert "compared 1 object(s)" in text and "1 identical" in text, text
+    (name,) = _files(out, "dashboards")
+    (w,) = _yaml(out, f"dashboards/{name}")["widgets"]
+    assert w["pin_to_world"] is True and w["mode"] == "resource"
+
+
+@pytest.mark.parametrize("patch", [
+    {"mode": "all"},
+    {"selfProvider": {"selfProvider": False}},
+    {"resource": [{"resourceId": "resource:id:0_::_", "resourceName": "vSphere World"}]},
+])
+def test_alertlist_pin_the_yaml_cannot_carry_stops_the_dashboard(tmp_path, capsys, patch):
+    """Any other AlertList resource pin is not modeled: the dashboard stops
+    rather than converting to a widget that lists something else."""
+    src, env = _pinned_alertlist_source(tmp_path)
+    env["dashboards"][0]["widgets"][0]["config"].update(patch)
+    (src / "d.json").write_text(json.dumps(env))
+    out = tmp_path / "out"
+    rc, text = _run(src, out, capsys, "--layout", "third-party", "--ids", "keep", "--naming", "unprefixed",
+                    "--verify")
+    assert rc != 0, text
+    assert "FAILED dashboard" in text and "AlertList" in text, text
+    assert not out.exists()

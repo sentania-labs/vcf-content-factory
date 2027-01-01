@@ -669,6 +669,101 @@ their names, anything else (and any depth) is written as the source had it,
 so a value the YAML cannot express fails `validate` instead of being
 silently replaced.
 
+#### `config.resource`: array of `{id, name}`, and `pin_to_world`
+
+**Rule for every widget type: an array element of `config.resource` is
+`{id, name}`; a single object is `{resourceId, resourceName}`.** No stock
+widget on 9.0.2 or 9.1.1 mixes them (the 234 dashboards of each of two
+instances tallied). AlertList,
+HealthChart, Heatmap, MetricChart, ParetoAnalysis and Scoreboard use the
+array; View, ProblemAlertsList, IntSummary* and TopologyGraph use the
+object (a View adds `id` beside `resourceId`; a TopologyGraph can carry
+`resourceName` alone).
+
+An array element keyed `resourceId` imports and draws. Once the dashboard
+is built, the 9.1.1 exporter throws `JSONObject["id"] not found` and drops
+**every dashboard of that owner** from the `DASHBOARDS` export, while the
+export task reports `FINISHED` / `errorCode: NONE` and the zip's
+`configuration.json` still counts them. The factory rendered exactly that
+for `pin_to_world` until 2027-01-01. Source:
+`knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md`.
+
+The AlertList reads `config.resource` only when `config.mode` is
+`"resource"`, and the editor offers "selected objects" only on a self
+provider. So the product's pinned form, which `pin_to_world: true` renders,
+is:
+
+```json
+"resource": [{"name": "vSphere World", "id": "resource:id:N_::_"}],
+"selfProvider": {"selfProvider": true},
+"mode": "resource"
+```
+
+with a matching `entries.resource` row (`VMWARE` / `vSphere World`), `N`
+being that row's slot. The pin overrides the authored `mode` and
+`self_provider`. The list then shows only alerts on objects under vSphere
+World, to `depth`.
+
+Ground truth: an AlertList authored in the 9.1.1 editor with "selected
+objects" = vSphere World, exported after it was built (the export stayed
+whole, 235 dashboards). Its config, verbatim apart from `widgetId`:
+
+```json
+{"alertImpact": [], "alertAction": [], "refreshInterval": 300,
+ "resource": [{"name": "vSphere World", "id": "resource:id:0_::_"}],
+ "widgetId": "...", "refreshContent": {"refreshContent": false},
+ "relationshipMode": {"relationshipMode": [-1, 0]}, "description": "",
+ "criticalityLevel": [3, 4], "title": "Alert List", "type": [],
+ "mode": "resource", "filterMode": "tagPicker", "tagFilter": null,
+ "alertDefinitions": [], "depth": 1,
+ "customFilter": {"filter": [], "filterMode": "tagPicker",
+                  "excludedResources": null, "includedResources": null},
+ "viewDetails": "", "selfProvider": {"selfProvider": true},
+ "state": [], "status": []}
+```
+
+In that mode the widget's query carries `resourceIds: [World]` and the
+widget's `depth`. The editor's default depth is 1, which reaches only the
+World's direct children; the factory default is also 1, so a pinned list
+needs an authored `depth` (5 reaches VMs; 10 is the maximum).
+
+The factory render of a pinned list differs from that export only in keys
+it leaves out of every AlertList unless authored: `widgetId`,
+`description`, `viewDetails` and `customFilter.filterMode` (the
+`widget_id`, `description`, `view_details` and `custom_filter_mode`
+fidelity fields of
+`knowledge/context/wire-formats/dashboard_fidelity_wire_format.md`). Row B
+of the investigation, which lacks all four, imported, built and exported.
+
+**Behaviour change, 2027-01-01.** Before, `pin_to_world` rendered
+`selfProvider: false`, `mode: "all"` and the broken array, with a literal
+slot 0 and no `entries.resource` row of its own. In mode "all" the widget
+ignores `config.resource`, so it listed every matching alert on the
+instance (32 alert groups on devel_9_1 against 25 under vSphere World):
+alerts on objects outside the vSphere tree were included and now are not.
+A dashboard installed from a pre-fix render keeps the broken shape until it
+is re-synced; deleting it restores the owner's export at once.
+
+The renderer refuses to emit a mixed form for any widget
+(`WidgetResourceShapeError`, a `DashboardValidationError`, raised by
+`render_dashboards_bundle_json`; the check is
+`widget_resource_shape_problems` in `src/vcfcf_core/dashboards/render.py`).
+An array element must carry `id` as a non-empty string: the exporter's
+`getString("id")` throws on a null as it does on a missing key.
+
+The loader warns (`UserWarning`, not an error) for each authored field the
+pin overrides or ignores: `mode` other than `resource`, `self_provider:
+false`, a `pin:` block, and a missing `depth` (the default 1 reaches only
+the World's direct children).
+
+Reverse paths: `/extract` and `import-local` map exactly the form above to
+`pin_to_world: true`. Any other non-empty AlertList `resource` (another
+World, as on the stock "vSAN Snapshots and Replication" dashboard, or the
+World with `mode: "all"`) has no YAML form: `/extract` warns and drops the
+pin, `import-local` stops the dashboard.
+
+Not observed: the exporter's behaviour on 8.18.7, 9.0.2 and 9.1.2.
+
 ---
 
 ### ProblemAlertsList (19 widgets, 9 dashboards)

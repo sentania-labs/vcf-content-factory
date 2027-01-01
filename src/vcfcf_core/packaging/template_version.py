@@ -17,6 +17,17 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2027-01-01-1  dashboards render: an AlertList pinned to vSphere World
+                renders config.resource as [{name, id}] with selfProvider
+                true and mode "resource" (the old element carried
+                resourceId/resourceName, which the 9.1.1 exporter cannot
+                read: once such a dashboard is built, every dashboard of its
+                owner drops out of the content export).  install.py /
+                install.ps1: a dashboard missing from an export that holds
+                nothing at all for the importing owner prints
+                MATERIALIZATION UNCHECKED (the export is broken or empty),
+                not ABSENT.  Every bundle built before this carries the old
+                pinned shape or the old installer: rebuild.
   2026-12-14-3  install.py / install.ps1: a bundle with views and no
                 dashboard imports its views (the step ran only on the
                 dashboards key, so it imported nothing and said it had);
@@ -129,4 +140,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2026-12-14-3"
+CURRENT_TEMPLATE_VERSION = "2027-01-01-1"

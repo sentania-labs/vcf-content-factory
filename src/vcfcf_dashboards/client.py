@@ -978,6 +978,7 @@ def check_dashboard_materialization(
     recheck_wait_s=None,
     on_wait=None,
     _sleep=time.sleep,
+    owner_user_id=None,
 ) -> list:
     """Phase-2 state of each just-imported dashboard (issue #167).
 
@@ -990,6 +991,14 @@ def check_dashboard_materialization(
     seconds)`` first, and exports once more. Whatever is still building
     after that is INCOMPLETE: never reported as fine, because a dashboard
     can stay half-built for weeks with every adapter installed.
+
+    ``owner_user_id`` is the importing user's id, when the caller has it. A
+    dashboard missing from the export is ABSENT; when the export holds no
+    dashboards at all for that owner (or none at all, when the owner is not
+    given) the status is UNCHECKED instead, because then the
+    export is broken or empty and the absence proves nothing about this
+    dashboard (a world-pinned AlertList in the wrong shape did exactly that
+    on four instances, 2026-12-31).
 
     ``dashboards`` is anything with ``.id`` and ``.name``. Returns
     :class:`vcfcf_core.dashboards.materialization.MaterializationStatus`
@@ -1005,7 +1014,7 @@ def check_dashboard_materialization(
         finalize_statuses,
         is_incomplete,
     )
-    from vcfcf_core.extractor import dashboards_from_export_zip
+    from vcfcf_core.extractor import dashboards_by_owner_from_export_zip
 
     wanted = {d.id: d.name for d in dashboards if getattr(d, "id", None)}
     if not wanted:
@@ -1019,9 +1028,17 @@ def check_dashboard_materialization(
             label="dashboard materialization export",
         )
         try:
-            exported = dashboards_from_export_zip(blob)
+            by_owner = dashboards_by_owner_from_export_zip(blob)
         except ValueError as e:
             raise VCFOpsError(str(e)) from e
+        exported = [d for ds in by_owner.values() for d in ds]
+        owner = str(owner_user_id or "").strip().lower()
+        if owner:
+            owner_empty = not any(
+                ds for key, ds in by_owner.items() if str(key).strip().lower() == owner
+            )
+        else:
+            owner_empty = not exported
         if "kinds" not in installed_cache and any(
             is_incomplete(d) for d in exported if str(d.get("id") or "").lower() in ids
         ):
@@ -1029,7 +1046,10 @@ def check_dashboard_materialization(
                 installed_cache["kinds"] = list_adapter_kind_keys(client)
             except VCFOpsError:
                 installed_cache["kinds"] = None
-        return classify_dashboards(exported, wanted, installed_cache.get("kinds"))
+        return classify_dashboards(
+            exported, wanted, installed_cache.get("kinds"),
+            owner_export_empty=owner_empty, owner_user_id=str(owner_user_id or ""),
+        )
 
     statuses = _read()
     wait = materialization_recheck_wait(recheck_wait_s)
@@ -1045,6 +1065,127 @@ def check_dashboard_materialization(
         # The re-check is best effort: report from the first read.
         return finalize_statuses(statuses, 0)
     return finalize_statuses(statuses, wait)
+
+
+#: Seconds the export verification waits for the synced dashboards to finish
+#: building. The build is a periodic server job, seen about every ten minutes
+#: (waits of 246 to 570 s measured on 9.1.1), so 12 minutes covers one cycle.
+EXPORT_VERIFY_TIMEOUT_DEFAULT_S = 720
+#: Seconds between reads while dashboards are still building.
+EXPORT_VERIFY_POLL_S = 30
+
+
+def verify_dashboard_export(
+    client: VCFOpsClient,
+    dashboards: list,
+    owner_user_id: str,
+    timeout_s: int = EXPORT_VERIFY_TIMEOUT_DEFAULT_S,
+    poll_s: int = EXPORT_VERIFY_POLL_S,
+    on_wait=None,
+    _sleep=time.sleep,
+    _clock=time.monotonic,
+):
+    """Prove the owner's DASHBOARDS export still holds every synced dashboard
+    once they are built. Opt-in: it can take the whole ``timeout_s``.
+
+    A dashboard whose widget config the exporter cannot read makes it drop
+    every dashboard of that owner from the export, but only once the
+    dashboard is built; until then the export works and a check passes
+    falsely. So this polls a DASHBOARDS export every ``poll_s`` seconds until
+    each synced dashboard is in the ``dashboards/<owner>`` entry and built
+    (``importComplete`` not false and ``entryKeys`` null, the export's side
+    of ``getDashboardList``'s ``isLoading: false``). The verdict and the
+    built state come from the same zip: a zip that holds the built dashboard
+    is the exporter having read its built config.
+
+    It stops early on: every synced dashboard built (OK); a synced id
+    missing from an owner entry that is there; the owner entry gone after an
+    earlier read of this run held it (the export broke as the dashboards
+    finished building). An owner entry missing from the first read on is
+    polled to the deadline before it fails: the export was then broken
+    before this sync's dashboards were built, and whether re-syncing a fixed
+    dashboard over its broken installed version restores the export at the
+    import or only at the rebuild is not measured.
+
+    ``timeout_s`` is a wall-clock deadline (``_clock``, monotonic) that
+    covers the exports as well as the sleeps: each export after the first is
+    given only the time left. The first read always runs, with the export's
+    usual 180 s limit per phase, so the worst case is ``timeout_s`` plus
+    one export.
+
+    Judged by the zip contents only, never by the export task's state or
+    ``configuration.json`` counts (both report success when an owner was
+    dropped). A read that fails is retried at the next poll; when the reads
+    after a good one fail, the last error rides on the result
+    (``read_error``); when no read at all succeeds the last error is raised
+    as VCFOpsError.
+
+    ``on_wait(still_waiting_count, elapsed_s, timeout_s)`` is called before
+    each sleep. Returns
+    :class:`vcfcf_core.dashboards.materialization.ExportVerifyResult`.
+    Evidence: knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
+    """
+    from vcfcf_core.dashboards.materialization import (
+        EXPORT_BUILDING,
+        EXPORT_OWNER_MISSING,
+        judge_dashboard_export,
+    )
+    from vcfcf_core.extractor import dashboards_by_owner_from_export_zip
+
+    wanted = {d.id: d.name for d in dashboards if getattr(d, "id", None)}
+    timeout_s = max(0, int(timeout_s))
+    poll_s = max(1, int(poll_s))
+    start = _clock()
+    deadline = start + timeout_s
+
+    def _read(export_timeout_s: int):
+        blob = export_content_zip(
+            client, ["DASHBOARDS"], timeout_s=export_timeout_s,
+            label="dashboard export verification",
+        )
+        try:
+            by_owner = dashboards_by_owner_from_export_zip(blob)
+        except ValueError as e:
+            raise VCFOpsError(str(e)) from e
+        return judge_dashboard_export(by_owner, owner_user_id, wanted)
+
+    result = None
+    last_error = None
+    owner_seen = False
+    first = True
+    while True:
+        # The first read always runs; later ones get only the time left.
+        budget = 180 if first else max(1, min(180, int(deadline - _clock())))
+        first = False
+        try:
+            fresh = _read(budget)
+        except VCFOpsError as e:
+            last_error = e
+        else:
+            last_error = None
+            result = fresh
+            if result.state == EXPORT_OWNER_MISSING:
+                result.owner_seen_earlier = owner_seen
+                if owner_seen:
+                    break
+            else:
+                owner_seen = True
+                if result.state != EXPORT_BUILDING:
+                    break
+        remaining = deadline - _clock()
+        if remaining <= 0:
+            break
+        if on_wait is not None:
+            waiting = len(wanted) if result is None else (len(result.building) or len(result.missing))
+            on_wait(waiting, int(_clock() - start), timeout_s)
+        _sleep(min(poll_s, remaining))
+    if result is None:
+        # No read succeeded in the whole window.
+        raise last_error
+    result.waited_s = int(_clock() - start)
+    if last_error is not None:
+        result.read_error = str(last_error)
+    return result
 
 
 def import_content_zip(client: VCFOpsClient, zip_bytes: bytes, timeout_s: int = 180) -> dict:

@@ -15,6 +15,7 @@ from vcfcf_supermetrics.client import VCFOpsClient, VCFOpsError
 from .client import (
     DASHBOARD_CONTENT_TYPES,
     all_skipped_content_types,
+    EXPORT_VERIFY_TIMEOUT_DEFAULT_S,
     check_dashboard_materialization,
     current_user_name,
     discover_marker_filename,
@@ -25,6 +26,7 @@ from .client import (
     plan_dashboard_import,
     print_import_count_warnings,
     skipped_import_advice,
+    verify_dashboard_export,
 )
 from .id_guard import check_dashboard_id_stability
 from .loader import (
@@ -679,6 +681,7 @@ def cmd_sync(args) -> int:
         mat_rc = _report_materialization(
             client, dashboards,
             recheck_wait_s=getattr(args, "materialization_wait", None),
+            owner_user_id=user.get("id"),
         )
 
     # --- Dependency walker: check SM enablement + OOTB metric collection state ---
@@ -691,10 +694,84 @@ def cmd_sync(args) -> int:
         skip_metric_check=getattr(args, "skip_metric_check", False),
         corpus=corpus,
     )
-    return dep_rc or mat_rc or short_rc
+
+    # --- Export verification (opt-in): is the owner's export still whole? ---
+    # Last, because it waits for the dashboards to build (minutes).
+    verify_rc = 0
+    if getattr(args, "verify_export", False):
+        verify_rc = _report_export_verify(
+            client, dashboards, user.get("id"),
+            timeout_s=getattr(args, "verify_export_timeout", EXPORT_VERIFY_TIMEOUT_DEFAULT_S),
+        )
+    return dep_rc or mat_rc or short_rc or verify_rc
 
 
-def _report_materialization(client, dashboards: list, recheck_wait_s=None) -> int:
+def _report_export_verify(client, dashboards: list, owner_user_id, timeout_s=EXPORT_VERIFY_TIMEOUT_DEFAULT_S) -> int:
+    """Wait for the synced dashboards to build, then check the owner's
+    DASHBOARDS export still holds them all (``sync --verify-export``).
+
+    Every line starts ``EXPORT VERIFY <STATE>:``:
+
+    - ``EXPORT VERIFY SKIPPED:`` (stdout) the sync carried no dashboards.
+    - ``EXPORT VERIFY WAIT:`` (stdout) dashboards still building, or the
+      owner's entry not in the export yet; polling.
+    - ``EXPORT VERIFY OK:`` (stdout) every synced dashboard is in the zip's
+      ``dashboards/<owner>`` entry, built.
+    - ``EXPORT VERIFY FAILED:`` (stderr, ERROR, rc 1) the zip has no entry
+      for the owner (the owner's export is broken) or lacks a synced id.
+    - ``EXPORT VERIFY UNVERIFIED:`` (stderr, ERROR, rc 1) still building at
+      the timeout, or the export could not be read. Nothing is concluded,
+      and a verification that was asked for and not done is not a pass.
+
+    Judged by the zip contents, never by the export task's state.
+    """
+    from vcfcf_core.dashboards.materialization import (
+        EXPORT_BUILDING,
+        describe_export_verify,
+    )
+
+    if not dashboards:
+        print(
+            "EXPORT VERIFY SKIPPED: this sync carried no dashboards, so there "
+            "is nothing to look for in the export"
+        )
+        return 0
+    if not owner_user_id:
+        print(
+            "ERROR: EXPORT VERIFY UNVERIFIED: the importing user's id is not "
+            "known, so the owner's export entry cannot be looked for",
+            file=sys.stderr,
+        )
+        return 1
+
+    def _on_wait(count: int, elapsed: int, limit: int) -> None:
+        print(
+            f"EXPORT VERIFY WAIT: {count} synced dashboard(s) not yet built "
+            f"in the export after {elapsed} s; polling (up to {limit} s)",
+            flush=True,
+        )
+
+    try:
+        result = verify_dashboard_export(
+            client, dashboards, owner_user_id, timeout_s=timeout_s, on_wait=_on_wait,
+        )
+    except Exception as e:  # noqa: BLE001  report, never a traceback after a finished import
+        print(
+            f"ERROR: EXPORT VERIFY UNVERIFIED: the DASHBOARDS export could not "
+            f"be read, so nothing is concluded: {e}",
+            file=sys.stderr,
+        )
+        return 1
+    text = describe_export_verify(result)
+    if result.ok:
+        print(f"EXPORT VERIFY OK: {text}")
+        return 0
+    label = "UNVERIFIED" if result.state == EXPORT_BUILDING else "FAILED"
+    print(f"ERROR: EXPORT VERIFY {label}: {text}", file=sys.stderr)
+    return 1
+
+
+def _report_materialization(client, dashboards: list, recheck_wait_s=None, owner_user_id=None) -> int:
     """Report whether the imported dashboards finished building (#167).
 
     Every line starts ``MATERIALIZATION <STATE>:`` so a run is easy to grep:
@@ -707,10 +784,13 @@ def _report_materialization(client, dashboards: list, recheck_wait_s=None) -> in
       adapter kinds and resources. Not a failure: it may still finish.
     - ``MATERIALIZATION STALLED:`` (stderr, WARNING, rc 1) waiting on an
       adapter kind the target lacks; never completes on its own.
-    - ``MATERIALIZATION ABSENT:`` (stderr, WARNING) in the import, not on
-      the instance afterwards.
+    - ``MATERIALIZATION ABSENT:`` (stderr, WARNING) in the import, not in
+      the export afterwards, while the export holds other dashboards of
+      ``owner_user_id``.
     - ``MATERIALIZATION UNCHECKED:`` (stderr, WARNING) the check itself
-      failed. Never a failure.
+      failed, or (one line per dashboard) the export held no dashboards at
+      all for ``owner_user_id``: the export is broken or empty, which is no
+      evidence about this dashboard. Never a failure.
     """
     if not dashboards:
         return 0
@@ -725,6 +805,7 @@ def _report_materialization(client, dashboards: list, recheck_wait_s=None) -> in
     try:
         statuses = check_dashboard_materialization(
             client, dashboards, recheck_wait_s=recheck_wait_s, on_wait=_on_wait,
+            owner_user_id=owner_user_id,
         )
     except Exception as e:  # noqa: BLE001  advisory check; a transport error is a WARNING
         print(
@@ -1338,6 +1419,17 @@ def _wait_seconds(text: str) -> int:
     return value
 
 
+def _verify_timeout_seconds(text: str) -> int:
+    """argparse type: a whole number of seconds, 0 or more."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number of seconds: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more, got {value}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="vcfcf_dashboards")
     p.add_argument("--views-dir", default=str(DEFAULT_VIEWS),
@@ -1446,6 +1538,30 @@ def build_parser() -> argparse.ArgumentParser:
             "Seconds to wait before the one re-check of dashboards still "
             "building after the import (default 180, or "
             "VCFCF_MATERIALIZATION_WAIT_S; capped at 900; 0 reports them at once)."
+        ),
+    )
+    ps.add_argument(
+        "--verify-export",
+        action="store_true",
+        default=False,
+        help=(
+            "After the import, wait for every synced dashboard to finish "
+            "building, then run a DASHBOARDS export and require the zip to "
+            "hold each of them under dashboards/<owner>. Catches a dashboard "
+            "that breaks the owner's whole export (the export task still "
+            "reports FINISHED). Can take the full --verify-export-timeout. "
+            "Default: off."
+        ),
+    )
+    ps.add_argument(
+        "--verify-export-timeout",
+        type=_verify_timeout_seconds,
+        default=EXPORT_VERIFY_TIMEOUT_DEFAULT_S,
+        metavar="SECONDS",
+        help=(
+            "Seconds --verify-export waits for the dashboards to build "
+            f"(default {EXPORT_VERIFY_TIMEOUT_DEFAULT_S}; the build is a "
+            "periodic server job, about every ten minutes)."
         ),
     )
     ps.add_argument(

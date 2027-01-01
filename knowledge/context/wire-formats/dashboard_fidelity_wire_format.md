@@ -552,6 +552,11 @@ GAP rather than converting changed:
   Replica"); the renderer writes `[{"id": ...}]` objects.
 - MetricChart `config.relationshipMode.relationshipMode` as a list
   (`[1, -1, 0]`, "vSAN Performance"); the renderer writes a scalar.
+- AlertList `config.resource` pinned to anything but vSphere World in the
+  editor's "selected objects" form (`[{id, name}]`, `selfProvider: true`,
+  `mode: "resource"`), which is `pin_to_world: true`. The stock "vSAN
+  Snapshots and Replication" AlertList (another World, `mode: "all"`) is
+  the one seen.
 - Values other than the renderer's constants: `refreshContent: true` on 18
   View widgets and on AlertLists, a HealthChart `metricUnit` other than
   `{-1, "Default Unit"}`, `relationshipMode` other than 0 on a Scoreboard, a

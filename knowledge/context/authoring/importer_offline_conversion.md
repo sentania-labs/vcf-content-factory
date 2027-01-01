@@ -611,7 +611,8 @@ alert or recommendation description with leading or trailing whitespace
 sweep); a value other than the renderer's constant (an AlertList or View with
 `refreshContent: true`, a HealthChart unit other than `Default Unit`); 9.1.1
 shapes the schema does not have (AlertList `alertDefinitions` as bare id
-strings, MetricChart `relationshipMode` as a list); a time selector without
+strings, MetricChart `relationshipMode` as a list, an AlertList `resource`
+pin other than the vSphere World form `pin_to_world` carries); a time selector without
 `count`, a column without `isStringAttribute`, a fractional `percentile`
 (99.9), text and image views, a SymptomSet `aggregationOperator`, widget
 types the schema does not model.
