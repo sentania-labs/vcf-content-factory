@@ -1722,21 +1722,24 @@ def build_parser() -> argparse.ArgumentParser:
              "named and counted: an item another sync-enabled bundle or "
              "third_party project lists; a super metric, view or dashboard whose "
              "instance id is not the YAML's; a name-only item (symptom, alert, "
-             "custom group, recommendation) that cannot be proved the bundle's; "
+             "custom group) that cannot be proved the bundle's; a third-party "
+             "bundle's recommendation under a VCF Operations stock key; "
              "one the instance refuses as in use; reports (no delete API). Exit 0 "
              "every listed item is now absent, 3 something listed is still there, "
              "2 a failure, 1 nothing deleted. A release manifest protects nothing: "
              "content installed from a release zip that ships this bundle or its "
              "files is removed too (a NOTE names each such release). Views and "
-             "custom groups are not checked for use by content outside bundles: "
-             "a dashboard of your own that uses a bundle view loses it",
+             "custom groups are not checked for use by content outside bundles "
+             "(the distribution installers' uninstall does check): a dashboard "
+             "of your own that uses a bundle view loses it",
     )
     ps.add_argument(
         "--force",
         action="store_true",
         help="with --uninstall: skip the cross-bundle sharing check, and delete by "
              "name an item whose ownership cannot be proved (an id-less YAML, a "
-             "third-party bundle's symptom, alert, custom group or recommendation). "
+             "third-party bundle's symptom, alert or custom group, or its "
+             "recommendation under a stock key). "
              "Never deletes a super metric, view or dashboard whose instance id is "
              "not the YAML's, nor a factory bundle's unprefixed name-only item",
     )

@@ -40,7 +40,10 @@ A JSON object: metadata (`about`, `generated`, `regenerate`, `rule`,
 `ids: {<type>: {<id>: {"name": ..., "versions": [...]}}}`. Types:
 `view`, `dashboard`, `report`, `supermetric`, `symptom`, `alert`,
 `recommendation`. Ids compare case-insensitively, within a type. One line
-per id so a regeneration diffs cleanly. Source instances are recorded by
+per id so a regeneration diffs cleanly. A type added or replaced on its own
+later (today: `recommendation`) is recorded under `updates`, each entry with
+its own `rule`, `sources` and `generated` date; the top-level `generated`,
+`rule` and `sources` describe the other types. Source instances are recorded by
 neutral labels, never host names or paths.
 
 ### Fail closed
@@ -106,7 +109,7 @@ that type for it). Wire docs: `wire-formats/template_fidelity_wire_format.md`,
 A pass says what was compared, never just "no stock id". The built-pak
 gate and `stock-id-check` print the number of distinct definitions
 compared per type, the baseline's size and versions, and the types the
-baseline holds no ids for (today super metrics and recommendations): a
+baseline holds no ids for (today super metrics): a
 definition of such a type is scanned and counted as "not checked", since
 no stock id of that type is known. When a path holds no content
 definitions at all (a YAML source tree, an adapter-only pak),
@@ -292,7 +295,11 @@ vcommunity-java; working trees only) and the built paks and zips in
 | super metric | 0 | 0 | 0 | 0 | 83 |
 | symptom | 2161 | 1373 | 1762 | 2031 | 1189 |
 | alert | 1140 | 533 | 862 | 1131 | 1182 |
-| recommendation | 0 | 0 | 0 | 0 | 0 |
+| recommendation | 928 | 391 | 694 | 915 | 735 |
+
+The recommendation row was added on 2027-01-01 by a single-type update
+(next section); it also carries 915 ids for 9.1.2. Every other row is the
+2026-11-12 generation, unchanged byte for byte.
 
 4282 ids. The 9.0.2 view count includes the 64 stock views lab-b lost on
 2026-10-15 and got back by the 2026-11-11 re-import from a 9.1.1 export:
@@ -384,13 +391,152 @@ working trees. A change there can change `rule.factory_ids_considered`
 and, rarely, keep a newly minted factory id out; the review step above
 catches either.
 
+### The recommendation update (2027-01-01, issue #394)
+
+Recommendations were added to the committed file on their own, with
+`--only-type recommendation --base <the committed file>`: the other types'
+ids, counts and sources are copied byte for byte and the new section is
+recorded under `updates`. A full regeneration was not used because it is no
+longer reproducible in one checkout: the retired `vsanperf` pak repo is not
+a registered clone any more, and its keys still have to be kept out.
+
+**Local-only inputs; not reproducible from a clone (RULE-015).** The
+recommendation update cannot be re-run from a fresh clone plus bootstrap
+either. Two of its inputs are in no fetch registry and are not committed:
+
+- *The four inventories.* They are lab captures (every recommendation key
+  on four instances, lab content included), so they are not committed.
+  They are kept on the maintainer's machine only, in the baseline-inputs
+  archive at
+  `/mnt/holding/vcf-content-factory/stock-id-baseline-inputs/recommendations-2027-01-01/`
+  (four `lab-*.txt` files and a README). That path resolves nowhere else.
+- *A checkout of the retired vsanperf pak*,
+  `sentania-labs/vcf-content-factory-sdk-vsanperf` at commit `1c843a56`.
+  The repo is retired and in neither `reference_sources.md` nor
+  `managed_paks.md`.
+
+Everything a reader needs from them is stated here in full: the rule, the
+per-instance counts, the resulting counts, the command, and the one key
+the vsanperf checkout is there for. **That checkout is load-bearing.** Run
+without it, the same command writes 929 keys instead of 928: the pak's
+recommendation `Recommendation-df-VMWARE-vSAN_Enable_Performance_Service`
+(installed on lab-b and lab-c) comes out as stock, because its key has the
+`VMWARE` kind segment and its description carries no marker in the first
+80 characters, so only the factory-key set from that checkout keeps it
+out. Keys of retired paks are therefore also committed, in
+`tests/fixtures/retired_pak_recommendation_keys.txt`, and
+`tests/test_stock_id_recommendations.py` asserts none of them is in the
+baseline: a regeneration without the checkout fails that test instead of
+shipping the key. Add a retired pak's recommendation keys to that file
+when its repo leaves `managed_paks.md`.
+
+**Sources.** `GET /api/recommendations` on four instances (read-only), one
+`<key><TAB><first 80 characters of the description>` line each:
+
+| Label | Version | Recommendations listed |
+|---|---|---|
+| lab-a | Aria Operations 8.18.7 | 659 |
+| lab-b | VCF Operations 9.0.2 | 1125 |
+| lab-c | VCF Operations 9.1.1 | 1073 |
+| lab-d | VCF Operations 9.1.2 | 950 |
+
+lab-d is the instance the 2026-11-12 table lists as 9.1.1; it has been
+upgraded since. **9.1.2 is therefore in the baseline for recommendations
+only.** No view, dashboard, report, symptom or alert id carries a 9.1.2
+tag, because no 9.1.2 export or inventory of those types has been taken;
+a 9.1.2 id of those types is known only as far as it was already stock in
+9.1.1.
+
+**The rule for telling product from factory and pak recommendations.**
+
+1. *The key grammar decides nothing.* The product ships 19 recommendations
+   under `Recommendation-ud-<uuid>` keys (the same uuid on several
+   appliances), so `ud` does not mean a user made it; and every pak and the
+   factory use `Recommendation-df-<adapter kind>-...`, so `df` does not
+   mean the product shipped it.
+2. *Excluded (any one keeps a key out):* the description starts with a
+   name marker (a recommendation has no name, so the marker is looked for
+   in the start of its description; it is not what the rule relies on);
+   the key's adapter-kind segment starts with an excluded
+   adapter kind (`Recommendation-df-vcfcf_...`, `unifi_controller`,
+   `synology_diskstation`, and so on); the key is a factory key: the key
+   of every recommendation YAML in `content/`, `third_party/`, `bundles/`,
+   the registered pak repos and a clone of the retired `vsanperf` repo,
+   every recommendation key in the git history of this repo's YAML, and
+   every key in the built artifacts under `dist/` (524 keys considered).
+3. *Evidence:* what is left is stock only when two or more instances hold
+   it. No single-instance rule exists for recommendations.
+
+How it was checked: 378 keys are on all four instances, 303 on the 9.0.2,
+9.1.1 and 9.1.2 ones, 234 on the 9.1.1 and 9.1.2 ones, 13 on the 8.18.7 and
+9.0.2 ones (928); 569 keys seen on one instance only are left out and listed in the candidates report with the
+excluded ones (735 candidates in all). No key in the section is a factory
+or pak key (`tests/test_stock_id_recommendations.py` rebuilds the factory
+key set from the tree and asserts the intersection is empty), and a known
+product recommendation (`Recommendation-df-VMWARE-AddCPUToHost`) is in it
+for all four versions.
+
+**The exact command.** `$A` holds the four inventories and `$VSANPERF` is
+the checkout of `sentania-labs/vcf-content-factory-sdk-vsanperf` at commit
+`1c843a56` (both local-only, above). With those two inputs the command
+reproduces the committed file byte for byte (checked 2027-01-01, twice).
+
+```
+PYTHONPATH=src python3 -m vcfcf_packaging stock-id-baseline \
+  --only-type recommendation --base src/vcfcf_core/stock_ids/stock_ids_baseline.json \
+  --inventory "8.18.7=lab-a=recommendation=$A/lab-a-8.18.7.txt" \
+  --inventory "9.0.2=lab-b=recommendation=$A/lab-b-9.0.2.txt" \
+  --inventory "9.1.1=lab-c=recommendation=$A/lab-c-9.1.1.txt" \
+  --inventory "9.1.2=lab-d=recommendation=$A/lab-d-9.1.2.txt" \
+  --factory-tree content --factory-tree third_party --factory-tree bundles \
+  --factory-tree content/sdk-adapters/compliance --factory-tree content/sdk-adapters/synology \
+  --factory-tree content/sdk-adapters/unifi --factory-tree content/sdk-adapters/vcommunity-java \
+  --factory-tree "$VSANPERF" \
+  --factory-artifacts dist --factory-git . \
+  --exclude-name "[IDPS]" --exclude-name "IDPS Planner" --exclude-name "[Custom]" \
+  --exclude-name "[VHM]" --exclude-name "vCommunity" \
+  --exclude-adapter-kind vcfcf_ --exclude-adapter-kind unifi_controller \
+  --exclude-adapter-kind synology_diskstation --exclude-adapter-kind example_adapter \
+  --exclude-adapter-kind VsanHostMetrics --exclude-adapter-kind ClusterPerfRisk \
+  --exclude-adapter-kind vCommunity \
+  --generated 2027-01-01 \
+  --out src/vcfcf_core/stock_ids/stock_ids_baseline.json --candidates-out <scratch path>
+```
+
+An inventory line is split at its first tab, so a key may contain spaces
+(an adapter kind's display name can be part of it). `--only-type` and
+`--base` go together; the run refuses inputs that hold another type and a
+base that is not a `vcfcf-stock-ids/1` file, and writes nothing.
+
+**What uses it.** The guard (a bundle or pak that defines a recommendation
+under a stock key is refused like any other type), the builder (it marks
+such an item `stock: true` in `bundle.json`), and both uninstall paths: the
+factory's `vcfcf_packaging sync --uninstall` and the distribution
+installers keep a third-party bundle's recommendation under a stock key
+unless `--force`, and delete its others. Before this, every third-party
+recommendation was kept (exit 3) because none could be shown not to be
+stock.
+
 ### Known holes (why a stock id may be missing, or a pass may mislead)
 
-- **Super metrics and recommendations are not checked.** The baseline
-  holds no ids of either type (no source export carried
-  `RECOMMENDATION_DEFINITIONS`; the labs show no super metric the product
-  ships), so a definition of those types always passes. The pass line says
-  so.
+- **Super metrics are not checked.** The baseline holds no super metric
+  ids (the labs show no super metric the product ships), so a super metric
+  definition always passes. The pass line says so.
+- **Recommendations seen on one instance are not stock here.** 569 keys
+  were on a single instance: product recommendations of a version only one
+  lab runs (each version has one lab, so a recommendation that exists in
+  8.18.7 only or in 9.0.2 only is single-instance), content of a pak one lab
+  has installed, and hand-made ones cannot be told apart by key. A
+  definition under one of them passes the guard, and a third-party
+  uninstall deletes it. A second instance of that version closes the gap.
+- **Recommendations: a pak on two labs counts as stock.** The known-package
+  presence rule is not applied to the recommendation update (no package
+  list was passed), so only the adapter-kind segment of the key and the
+  factory key set keep pak recommendations out. A third-party pak whose
+  adapter kind is not in the excluded list, installed on two labs, is in
+  the section as "stock": the safe direction for uninstall (kept), the
+  wrong one for a build that legitimately defines it (refused; the
+  allowlist is the way out).
 - **Single-instance content of types with no product signal.** 8.18.7-only
   and 9.0.2-only symptoms and alerts (one lab each) and every 8.18.7-only
   or 9.0.2-only view without an independent copy (for example the 8.18.7

@@ -411,9 +411,16 @@ def test_install_template_incomplete_run_does_not_end_on_all_successful(
     out = capsys.readouterr().out
     assert "Done. All content installed successfully." not in out
     assert "see the attention list at the end of this output." in out
-    assert "1 dashboard(s) need a later look" in out
+    # Not yet built with every adapter kind installed is the normal state
+    # after an import: a NOTE, never a WARNING (item D).
+    assert "1 dashboard(s) were still building when the installer stopped waiting" in out
+    assert "WARNING: MATERIALIZATION" not in out
+    assert "NOTE: MATERIALIZATION PENDING: dashboard 'License'" in out
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert lines[-1].startswith("  ATTENTION  MATERIALIZATION INCOMPLETE: ")
+    assert lines[-1].startswith("  NOTE  MATERIALIZATION PENDING: ")
+    assert "This is normal for about 12 minutes" in lines[-1]
+    assert "--materialization-wait 720" in lines[-1]
+    assert "19 days" not in lines[-1]
 
 
 def test_install_template_stalled_run_exits_2(install_mod, monkeypatch, tmp_path, capsys):
@@ -774,3 +781,25 @@ def test_install_template_stalled_name_with_enable_is_not_an_enable_warning(
     out = capsys.readouterr().out
     assert "WARN  MATERIALIZATION STALLED: dashboard 'Enable and Resolve Board'" in out
     assert "super metrics could not be enabled" not in out
+
+
+def test_only_a_plain_not_yet_built_is_a_note(install_mod):
+    """Item D: the NOTE is for the one normal state (incomplete, adapter
+    kinds read, none missing). A dashboard waiting on an adapter kind that is
+    not installed, or one whose kinds could not be read, keeps its WARNING,
+    and so does every other state."""
+    pending = {"state": install_mod._MAT_INCOMPLETE, "kinds_known": True, "missing": []}
+    assert install_mod._mat_is_pending(pending)
+    assert not install_mod._mat_is_pending(dict(pending, missing=["MSSQL"]))
+    assert not install_mod._mat_is_pending(dict(pending, kinds_known=False))
+    for state in (install_mod._MAT_STALLED, install_mod._MAT_UNCHECKED, install_mod._MAT_SETTLING):
+        assert not install_mod._mat_is_pending(dict(pending, state=state))
+    p = install_mod._MAT_PENDING_PREFIX
+    assert install_mod._mat_notes_heading([p + "a", p + "b"]).startswith(
+        "2 dashboard(s) were still building when the installer stopped waiting")
+    assert install_mod._mat_notes_heading([p + "a", "MATERIALIZATION UNCHECKED: b"]) == (
+        "2 dashboard(s) need a later look (installed, but not confirmed finished building):")
+    ps = (Path(install_mod.__file__).parent / "install.ps1").read_text(encoding="utf-8")
+    assert ("return ($Status.State -eq $script:MatIncomplete -and [bool]$Status.KindsKnown -and\n"
+            "            @($Status.Missing).Count -eq 0)") in ps
+    assert "need a later look" in ps

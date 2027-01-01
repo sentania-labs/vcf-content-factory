@@ -1,0 +1,7 @@
+# Recommendation keys defined by factory paks that are retired: their repos are
+# no longer registered clones, so nothing in a checkout of this repo produces
+# these keys, and only this list keeps them recognisable as factory content.
+# tests/test_stock_id_recommendations.py asserts none is in the stock baseline.
+# One key per line, as the pak defined it. Source, per key:
+#   sentania-labs/vcf-content-factory-sdk-vsanperf at commit 1c843a56
+Recommendation-df-VMWARE-vSAN_Enable_Performance_Service

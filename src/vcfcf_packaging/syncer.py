@@ -256,19 +256,25 @@ _SINGULAR = {"supermetrics": "super metric", "views": "view", "dashboards": "das
 
 
 def _stock_names() -> Optional[Dict[str, set]]:
-    """``{"symptoms": names, "alerts": names}`` from the stock baseline, or
-    None when it does not load (callers then keep, fail closed)."""
+    """``{"symptoms": names, "alerts": names, "recommendations": keys}`` from
+    the stock baseline, or None when it does not load (callers then keep,
+    fail closed). Symptoms and alerts are deleted by name, so their stock
+    names are what matters; a recommendation is deleted by its key, so its
+    stock keys are (comparison form, ``normalize_id``; issue #394)."""
     from .stock_ids import StockIdBaselineError, load_baseline
+    from vcfcf_core.stock_ids.guard import normalize_id
     try:
         baseline = load_baseline()
     except StockIdBaselineError:
         return None
-    out: Dict[str, set] = {"symptoms": set(), "alerts": set()}
+    out: Dict[str, set] = {"symptoms": set(), "alerts": set(), "recommendations": set()}
     for e in baseline.entries():
         if e.type == "symptom" and e.name:
             out["symptoms"].add(e.name)
         elif e.type == "alert" and e.name:
             out["alerts"].add(e.name)
+        elif e.type == "recommendation":
+            out["recommendations"].add(normalize_id(e.id))
     return out
 
 
@@ -280,11 +286,12 @@ def _ownership_refusal(bundle: Bundle, content_type: str, obj, force: bool,
     - Super metrics, views, dashboards: the handler deletes only the
       instance object with the YAML id. A YAML with no id is kept (name
       alone proves nothing) unless ``--force``.
-    - Symptoms, alerts, custom groups, recommendations (no stable id on the
-      instance; deleted by name): a factory bundle deletes only factory-
-      prefixed names (no override). A third-party bundle keeps a symptom or
-      alert whose name is in the stock baseline, and every custom group and
-      recommendation (the baseline has none of either), unless ``--force``.
+    - Symptoms, alerts, custom groups (no stable id on the instance; deleted
+      by name) and recommendations (deleted by key): a factory bundle
+      deletes only factory-prefixed names (no override). A third-party
+      bundle keeps a symptom or alert whose name is in the stock baseline, a
+      recommendation whose key is in it (issue #394), and every custom group
+      (the baseline has none), unless ``--force``.
     - Reports: never deleted (no delete API); the handler says so.
     """
     what = _SINGULAR.get(content_type, content_type)
@@ -310,6 +317,15 @@ def _ownership_refusal(bundle: Bundle, content_type: str, obj, force: bool,
         if obj.name in stock[content_type]:
             return (f"kept: a VCF Operations stock {what} has this name, and a {what} is "
                     f"deleted by name; use --force if it is this bundle's own")
+        return None
+    if content_type == "recommendations":
+        if not isinstance(stock, dict):
+            return (f"kept: the stock baseline did not load, so this {what} key cannot "
+                    f"be checked against stock content; use --force to delete it")
+        from vcfcf_core.stock_ids.guard import normalize_id
+        if normalize_id(obj.id) in stock.get("recommendations", ()):
+            return (f"kept: its key {obj.id} is a VCF Operations stock {what} key; use "
+                    f"--force if it is this bundle's own")
         return None
     return (f"kept: a {what} is deleted by name, and there is no stock baseline for "
             f"{content_type}, so a third-party bundle's {what} cannot be proved its own; "

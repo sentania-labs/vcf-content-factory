@@ -17,6 +17,34 @@ This list is the same one CLAUDE.md carries under "After tooling changes";
 keep the two in step.
 
 History (most recent first):
+  2027-01-01-3  install.py / install.ps1, and the bundle builder
+                (assembly.py). Recommendations install (issue #393): the zip
+                carries content/recommendations.json and each alert's
+                recommendation keys; the installer imports them by content
+                zip under the bundle's key, attaches them to each alert
+                (recommendationPriorityMap), reads every key and attachment
+                back, and uninstall deletes the ones the bundle owns, never
+                forced. Uninstall checks a view or custom group for use by
+                content it is not removing and leaves it, named, when used
+                or when the check cannot be completed (issue #396); a run
+                that left something and failed nothing exits 3 (new). A
+                run over several bundles deletes every bundle's dashboards
+                and reports before any view or custom group step, so the
+                step order of a multi-bundle uninstall changed. The
+                uninstall logs its /ui/ session out on every way out
+                (try/finally) and says so only on a confirmed 302, else a
+                WARNING. A dashboard still building after the wait with
+                every adapter kind installed is a NOTE (MATERIALIZATION
+                PENDING), not a WARNING; the default wait stays 180 s. The
+                content export call (in-use check and materialization
+                check) retries the zip download (400 just after FINISHED
+                seen on 9.1.1) and refuses bytes when another export
+                replaced its own. install.ps1 now reports an alert
+                create or update the API refused (it printed OK). A
+                bundle whose alert names a recommendation the bundle does
+                not carry no longer builds. Every dist zip built before
+                this is stale: rebuild every bundles/ manifest
+                (content-packager)
   2027-01-01-2  install.py / install.ps1: the /ui/ login (uninstall of
                 dashboards, views and reports) works on VCF Operations
                 9.1.2, where the OPS_SESSION cookie no longer decodes to
@@ -170,4 +198,4 @@ History (most recent first):
   2026-08-24-2  install.ps1: uninstall residual-else sites warn and continue
 """
 
-CURRENT_TEMPLATE_VERSION = "2027-01-01-2"
+CURRENT_TEMPLATE_VERSION = "2027-01-01-3"

@@ -37,6 +37,7 @@ emitted exactly this before the move):
           reports_content.xml
           symptoms.json
           alerts.json
+          recommendations.json  -- [{key, name, xml}], imported by the installer
           builtin_metric_enables.json
 
 ``vcfops_manifest.json`` keeps its name and format byte-for-byte: it is a
@@ -47,10 +48,12 @@ from __future__ import annotations
 import io
 import json
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
+from ..alerts.loader import AlertValidationError
 from ..alerts.render import render_alert_content_xml, rendered_id_collisions
 from ..dashboards.render import render_dashboards_bundle_json, render_views_xml
 from ..reports.loader import (
@@ -201,14 +204,26 @@ def xml_only_alert_field_problems(bundle: Bundle) -> list:
     return problems
 
 
-def _render_alerts_payload(alerts: list) -> list:
+def _render_alerts_payload(alerts: list, recommendations: list = ()) -> list:
     """YAML-equivalent alert dicts for content/alerts.json; the installer
-    resolves symptom ids at runtime. RecommendationRef objects are
-    serialized as plain dicts so json.dumps can handle them."""
+    resolves symptom ids at runtime. Each recommendation reference carries
+    the ``key`` the installer attaches it under
+    (``states[].recommendationPriorityMap``, issue #393), resolved against
+    the bundle's own *recommendations*; a reference that does not resolve
+    raises AlertValidationError (the installer has no name lookup for
+    recommendations, and dropping it would ship the alert without it)."""
+    rec_by_name = {r.name: r for r in recommendations or []}
     payload = []
     for a in alerts:
+        key_of = {}
+        if a.recommendations or getattr(a, "inline_recommendations", 0):
+            # Called for its refusals (an unresolved name, a priority gap,
+            # the inline form); the keys are then read per reference.
+            a.recommendation_priority_map(
+                rec_by_name, source="this bundle's recommendations")
+            key_of = {r.name: rec_by_name[r.name].id for r in a.recommendations}
         rec_refs_serialized = [
-            {"name": r.name, "priority": r.priority}
+            {"name": r.name, "priority": r.priority, "key": key_of[r.name]}
             for r in a.recommendations
         ]
         payload.append({
@@ -226,6 +241,48 @@ def _render_alerts_payload(alerts: list) -> list:
             "recommendations": rec_refs_serialized,
         })
     return payload
+
+
+def _render_recommendations_payload(recommendations: list) -> list:
+    """``[{key, name, xml}]`` for content/recommendations.json. ``xml`` is
+    the ``<Recommendation key=...>`` element the installer writes into the
+    ``recommendationdefs.xml`` of its content-import zip (the only path that
+    keeps the key; a REST POST refuses any id): the same element
+    ``render_alert_content_xml`` emits, so both installers ship the text
+    without escaping it themselves."""
+    out = []
+    for rec in recommendations:
+        elem = ET.Element("Recommendation", {"key": rec.id})
+        ET.SubElement(elem, "Description").text = rec.description or ""
+        out.append({"key": rec.id, "name": rec.name,
+                    "xml": ET.tostring(elem, encoding="unicode")})
+    return out
+
+
+def _recommendation_items(recommendations: list) -> list:
+    """bundle.json items for the recommendations: the uninstall contract
+    (``name`` decides factory ownership, ``key`` is what is deleted).
+    ``stock: true`` marks a key the stock-content baseline holds, which a
+    third-party bundle's uninstall keeps unless forced (issue #394).
+
+    A baseline that does not load refuses the build (BundleValidationError):
+    an item left unmarked would be deleted by that uninstall."""
+    if not recommendations:
+        return []
+    from ..stock_ids.guard import StockIdBaselineError, load_baseline
+    try:
+        baseline = load_baseline()
+    except StockIdBaselineError as exc:
+        raise BundleValidationError(
+            f"cannot mark the bundle's recommendations against the stock-content "
+            f"baseline: {exc}") from None
+    items = []
+    for rec in recommendations:
+        item = {"name": rec.name, "key": rec.id}
+        if baseline.lookup("recommendation", rec.id) is not None:
+            item["stock"] = True
+        items.append(item)
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +423,11 @@ def _build_content_block(bundle: Bundle) -> dict:
             "file": "content/alerts.json",
             "items": [{"name": a.name} for a in bundle.alerts],
         }
+    if bundle.recommendations:
+        content["recommendations"] = {
+            "file": "content/recommendations.json",
+            "items": _recommendation_items(bundle.recommendations),
+        }
     if bundle.reports:
         content["reports"] = _build_reports_entry(bundle.reports)
     if bundle.builtin_metric_enables:
@@ -439,6 +501,7 @@ class BundlePayloads:
     reports_xml: Optional[str] = None
     symptoms_json: Optional[str] = None
     alerts_json: Optional[str] = None
+    recommendations_json: Optional[str] = None
     alert_content_xml: Optional[str] = None
     builtin_metric_enables_json: Optional[str] = None
 
@@ -506,7 +569,16 @@ def render_bundle_payloads(
     symptoms_payload = [s.to_wire() for s in bundle.symptoms] if bundle.symptoms else None
     symptoms_json = json.dumps(symptoms_payload, indent=2) if symptoms_payload else None
 
-    alerts_json = json.dumps(_render_alerts_payload(bundle.alerts), indent=2) if bundle.alerts else None
+    try:
+        alerts_payload = (_render_alerts_payload(bundle.alerts, bundle.recommendations or [])
+                          if bundle.alerts else None)
+    except AlertValidationError as exc:
+        raise BundleValidationError(f"bundle {bundle_context or bundle.name}: {exc}") from None
+    alerts_json = json.dumps(alerts_payload, indent=2) if alerts_payload else None
+    recommendations_json = (
+        json.dumps(_render_recommendations_payload(bundle.recommendations), indent=2)
+        if bundle.recommendations else None
+    )
 
     # AlertContent.xml, synthesised when the bundle has symptoms, alerts,
     # or recommendations.  A bundle with only recommendations (unusual but
@@ -533,6 +605,7 @@ def render_bundle_payloads(
         reports_xml=reports_xml,
         symptoms_json=symptoms_json,
         alerts_json=alerts_json,
+        recommendations_json=recommendations_json,
         alert_content_xml=alert_content_xml,
         builtin_metric_enables_json=bme_json,
     )
@@ -618,6 +691,8 @@ def assemble_distribution_zip(
             z.writestr(content_prefix + "symptoms.json", payloads.symptoms_json)
         if payloads.alerts_json:
             z.writestr(content_prefix + "alerts.json", payloads.alerts_json)
+        if payloads.recommendations_json:
+            z.writestr(content_prefix + "recommendations.json", payloads.recommendations_json)
         if payloads.builtin_metric_enables_json:
             z.writestr(content_prefix + "builtin_metric_enables.json", payloads.builtin_metric_enables_json)
 

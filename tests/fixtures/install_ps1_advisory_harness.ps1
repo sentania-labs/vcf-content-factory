@@ -62,6 +62,12 @@ foreach ($w in $want) {
     if ($found -notcontains $w) { throw "function $w not found in install.ps1" }
 }
 
+# The in-use check Uninstall-Views and Uninstall-CustomGroups run first
+# (issue #396) has its own harness (install_ps1_in_use_harness.ps1); here it
+# finds nothing in use, so these cases keep pinning the delete paths.
+function Get-InUseViewBlocks { param($Ctx, $Found) return (New-Object System.Collections.Hashtable) }
+function Get-InUseGroupBlocks { param($Ctx, $Found) return (New-Object System.Collections.Hashtable) }
+
 # The bounds the helpers read are script-scope assignments, not functions, so
 # they are replayed from the template's own AST rather than restated here.
 # Restating them would let the template's bounds drift while the "clipped to

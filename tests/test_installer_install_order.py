@@ -49,6 +49,9 @@ EXPECTED_UNINSTALL_ORDER = [
     "reports",
     "views",
     "alerts",
+    # Straight after the alerts that used them: the instance refuses to
+    # delete a recommendation an alert still uses (issue #393).
+    "recommendations",
     "customgroups",
     "supermetrics",
     "builtin_metric_enables",
