@@ -144,4 +144,4 @@ URL path, not in the body.
 - `designs/managementpacks/dell-poweredge.md` — original design intent
 - `knowledge/context/tier_decision_framework.md` — trigger table row 9 (custom transforms
   / regex extraction) and the URL-hierarchy trigger
-- `context/api-maps/dell-poweredge-redfish.md` — full API surface
+- `context/api-maps/dell-poweredge-redfish.md`: full API surface (cited here, never committed; not on disk)

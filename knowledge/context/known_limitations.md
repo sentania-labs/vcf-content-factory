@@ -33,7 +33,7 @@ edit-XML → re-import path used for actual enablement is
 policy-agnostic — it already operates on whatever ZIP the server
 returns. The Default-only behavior is a framework code shortcut,
 not a platform limit. Remediation is scoped in
-`context/framework_review_2026_04_18.md` §2.3: add `--policy` flag,
+`knowledge/context/investigations/framework_review_2026_04_18.md` §2.3: add `--policy` flag,
 iterate to "find the policy whose `<id>` matches target" in the XML
 editor, keep Step 1 (the `/internal/assign` call) Default-scoped
 because that's about resource-kind assignment, not enablement.
@@ -70,7 +70,7 @@ server bug. Both operations work correctly via
 nested-JSON-string data shape**. The 500s observed in earlier
 investigations were the server-side POJO deserializer crashing on
 malformed client payloads (bare UUID strings), not a broken handler.
-See `context/dashboard_delete_api.md` §"2026-04-11 correction" for
+See `knowledge/context/api-surface/dashboard_delete_api.md` §"2026-04-11 correction" for
 the authoritative wire format and working Python/PowerShell call
 shapes. Install scripts have been updated; view and report uninstall
 are both supported.
@@ -129,7 +129,7 @@ reference pak in the repo has `events: []`. Events defined in YAML
 will work when the design is imported via MPB and built there, but
 not when built directly by the factory's `build` command.
 
-See `context/lessons_pak_install_reliability.md` §5.
+See `knowledge/lessons/pak-install-reliability.md` §5.
 
 ## 9. Metric labels cannot contain `|` or `:`
 
@@ -170,7 +170,7 @@ metricSets (one resource kind per element, so the
 predicate can be replaced with a chain bind that selects the element by
 identity).
 
-Authority: cleanroom finding (see `context/mpb_designer_wire_format.md`
+Authority: cleanroom finding (see `knowledge/context/mpb/mpb_designer_wire_format.md`
 §"The expression language (runtime form)").
 
 Prior art: UniFi radio metrics were dropped in 1.0.0.13 because they
@@ -235,7 +235,7 @@ scalar identifiers between parent and child responses), `field_match`
 relationships work in Tier 1 — walk each relationship case-by-case
 rather than assuming this limitation blocks everything.
 
-Authority: `context/lessons_dell_redfish_2026_05_18.md` (empirical
+Authority: `knowledge/lessons/dell-redfish-relationship-strategies.md` (empirical
 session writeup with MPB error messages for each failure mode);
 `knowledge/context/api_pattern_catalog.md` Redfish entry.
 
