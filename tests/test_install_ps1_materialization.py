@@ -453,9 +453,9 @@ def test_report_lines_match_install_py(tmp_path, install_mod, capsys):
     assert got["lines"] == capsys.readouterr().out.splitlines()
 
 
-def _client(tmp_path, kinds=200, post=200, download=200):
-    got, _ = _run(tmp_path, {"mode": "client", "kinds_status": kinds, "post_status": post,
-                             "download_status": download})
+def _client(tmp_path, kinds=200, post=200, download=200, **more):
+    got, _ = _run(tmp_path, dict({"mode": "client", "kinds_status": kinds, "post_status": post,
+                                  "download_status": download}, **more))
     return got
 
 
@@ -466,7 +466,9 @@ def test_client_readers(tmp_path):
     assert got["bytes"] == [80, 75, 9] and got["export_error"] == ""
     posted = json.loads(got["posted"])
     assert posted["scope"] == "CUSTOM" and posted["contentTypes"] == ["DASHBOARDS"]
-    assert got["calls"][-1].endswith("/suite-api/api/content/operations/export/zip basic=True")
+    assert got["calls"][-2].endswith("/suite-api/api/content/operations/export/zip basic=True")
+    # The status is read once more after the download (is it still this run?).
+    assert got["calls"][-1] == "GET /api/content/operations/export"
     # N6: the progress bar is silenced for the download only.
     assert got["progress_during"] == "SilentlyContinue"
     assert got["progress_after"] != "SilentlyContinue"
@@ -483,6 +485,28 @@ def test_download_failure_names_the_status_like_install_py(tmp_path):
     # No HTTP answer at all: the exception message stands in for the code.
     assert _client(tmp_path, download=-1)["export_error"] == \
         "export zip download failed (connection reset)"
+
+
+@needs_pwsh
+def test_download_is_retried_and_a_replaced_export_is_refused(tmp_path):
+    """The instance keeps one "last export" for everyone. The download
+    answered 400 for a few seconds after FINISHED on 9.1.1 (2027-01-01), so
+    it is tried 5 times; and when the status afterwards is no longer this
+    run, the bytes may be another export's and are not returned. Same rules
+    and texts as install.py (tests/test_install_in_use_check.py)."""
+    got = _client(tmp_path, download_ok_on=3)
+    assert got["export_error"] == "" and got["bytes"] == [80, 75, 9]
+    assert len([c for c in got["calls"] if c.startswith("DOWNLOAD ")]) == 3
+
+    got = _client(tmp_path, download=404)
+    assert len([c for c in got["calls"] if c.startswith("DOWNLOAD ")]) == 5
+
+    for how in ("newer", "running", "status"):
+        got = _client(tmp_path, replaced=how)
+        assert got["export_error"] == (
+            "dashboard export was replaced by another content export before it could be "
+            "read (the instance keeps one at a time)"), how
+        assert got["bytes"] in (None, [])
 
 
 @needs_pwsh
@@ -516,9 +540,12 @@ def test_install_incomplete_run_does_not_end_on_all_successful(tmp_path):
                    [[ID_LICENSE, "License"]], expect_rc=0)
     assert "Done. All content installed successfully." not in out
     assert "Done. No failures, but see the attention list at the end of this output." in out
-    assert "1 dashboard(s) need a later look" in out
+    assert "1 dashboard(s) were still building when the installer stopped waiting" in out
+    assert "WARNING: MATERIALIZATION" not in out
+    assert "NOTE: MATERIALIZATION PENDING: dashboard 'License'" in out
     lines = [ln for ln in out.splitlines() if ln.strip() and ln != "HARNESS DONE"]
-    assert lines[-1].startswith("  ATTENTION  MATERIALIZATION INCOMPLETE: ")
+    assert lines[-1].startswith("  NOTE  MATERIALIZATION PENDING: ")
+    assert "-MaterializationWait 720" in lines[-1]
 
 
 @needs_pwsh

@@ -175,9 +175,10 @@ def _foreign_attachments(client, keys: Set[str], factory_alert_names: Set[str]):
     to an alert the factory does not define (name not factory-prefixed and
     not among the alerts being synced). One ``list_alerts`` pass.
 
-    The stock-id guard's baseline holds no recommendation ids, so this is
-    what stops an import (``force=true``, upsert by key) from rewriting a
-    recommendation the product or someone else owns."""
+    The stock-id guard's baseline holds only the recommendation keys seen
+    on two instances (#394), so this is still what stops an import
+    (``force=true``, upsert by key) from rewriting a recommendation someone
+    else owns under any other key."""
     out: Dict[str, List[str]] = {}
     for ad in client.list_alerts():
         name = ad.get("name") or ""

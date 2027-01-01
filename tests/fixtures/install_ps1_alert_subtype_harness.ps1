@@ -27,7 +27,11 @@ if ($errors) { throw "install.ps1 has parse errors" }
 
 $want = @("Write-Ok", "Write-Warn", "Get-PropValue", "Get-PropList",
           "Get-PageTotalCount", "Load-JsonFile", "Get-AlertSubType",
-          "ConvertTo-AlertWire", "Install-Alerts")
+          "ConvertTo-AlertWire", "Install-Alerts",
+          # issue #393: Install-Alerts also installs and attaches recommendations
+          "New-OrdinalTable", "Get-BundleRecommendations", "Get-AlertPriorityMap",
+          "Get-RecsDropRefusedOnly", "Add-InstallFailure", "Test-MatMapping",
+          "Get-MatMembers", "Format-PyRepr")
 $found = New-Object System.Collections.Generic.List[string]
 $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 foreach ($f in $fns) {
@@ -54,8 +58,13 @@ function Invoke-Api {
     if ($Method -eq "GET" -and $Path -eq "/api/alertdefinitions") {
         return [pscustomobject]@{ alertDefinitions = @(); pageInfo = [pscustomobject]@{ totalCount = 0 } }
     }
-    if ($Method -eq "POST") { $script:Posted.Add($Body); return @{} }
     throw "unexpected Invoke-Api $Method $Path"
+}
+# The alert POST goes through Invoke-ApiText (status and answer text).
+function Invoke-ApiText {
+    param($Method, $Path, $Body)
+    if ($Method -eq "POST") { $script:Posted.Add($Body); return @{ Status = 201; Text = '{"id":"a1"}' } }
+    throw "unexpected Invoke-ApiText $Method $Path"
 }
 
 # --- Get-AlertSubType per case ------------------------------------------------

@@ -51,10 +51,20 @@ Also read:
 3. **Verify install**: Check all content exists via API. Quote every
    `MATERIALIZATION <STATE>` line install.py prints (since template
    2026-10-24-1); INCOMPLETE and STALLED are findings, and STALLED exits 2.
+   `NOTE: MATERIALIZATION PENDING` (since template 2027-01-01-3) is not
+   a finding: the dashboard is simply not built yet. Re-run with
+   `--materialization-wait 720` / `-MaterializationWait 720`, or re-check
+   the export after a build cycle, before judging it.
 4. **Visual verification** (see below): browser pass over the
    installed dashboards/views/reports — or an explicit SKIP notice.
 5. **Python uninstall**: Run with `--uninstall`
-6. **Verify uninstall**: Check all content removed
+6. **Verify uninstall**: Check all content removed. Since template
+   2027-01-01-3, exit 3 with `KEPT` lines is a correct outcome, not a
+   failure: the uninstaller left a view or custom group that content
+   outside the bundle still uses, or an object it does not own. Confirm
+   each KEPT object really has the named referrer, and that everything
+   else is gone. Never reach for `--force` to make it "clean". Also
+   quote the `UI session closed` line or its WARNING.
 7. **PowerShell install**: Same cycle with `pwsh install.ps1`
 8. **Cleanup**: Remove temp directory
 

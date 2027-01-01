@@ -181,10 +181,10 @@ class VCFOpsAlertsClient(VCFOpsClient):
         """Import ``recommendations`` by content zip and return the import
         result (unchecked: see ``recommendation_import_problems``). The zip
         builder refuses a bare key before anything is sent. The stock-id
-        guard runs inside ``import_content_zip``, but its baseline holds no
-        recommendation ids, so it does not stop a key that collides with a
-        product recommendation; ``sync_alerts`` refuses a key already
-        attached to an alert the factory does not define."""
+        guard runs inside ``import_content_zip`` and knows the product's
+        recommendation keys seen on two instances (#394), not every one;
+        ``sync_alerts`` also refuses a key already attached to an alert the
+        factory does not define."""
         from vcfcf_core.alerts.recommendation_import import build_recommendation_import_zip
         from vcfcf_dashboards.client import (
             discover_marker_filename,

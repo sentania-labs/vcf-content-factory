@@ -149,6 +149,7 @@ cycles because that did not happen.
 | `install_and_enable.md` | Install path + policy enablement |
 | `internal_supermetrics_assign.md` | Internal supermetrics assign endpoint |
 | `dashboard_delete_api.md` | Dashboard delete API |
+| `content_in_use_discovery.md` | Finding what still uses a view or custom group before an uninstall deletes it (#396; 8.18.7, 9.0.2, 9.1.1; 9.1.2 unmeasured): the instance deletes both silently; referrers from one scope-ALL DASHBOARDS + REPORT_DEFINITIONS export (believed only when its counts are whole), `groups?includePolicy=true`, other groups' rules; unbuilt dashboards export empty widget configs (the stated hole) |
 | `uninstall_empty_collection_shapes.md` | What the UI API returns for empty report/view/dashboard collections (observed vs unresolved), for uninstaller shape guards |
 | `summary_dashboard_assignment.md` | Summary-tab binding, UI route: the Struts "Manage Summary Dashboards" call (no Suite API) for content not in a pak. Opens with a read-this-first box naming both routes; its original "a pak cannot bind" conclusion is retained as a recorded reversal, not as fact |
 | `summary_dashboard_pak_binding.md` | Summary-tab binding, pak route (primary record for pak work): `<pak>/content/dashboards/dashboards.properties` (`<dir>=<AdapterKind>:<ResourceKind>`), installer behavior, template-clone semantics, uninstall gap, 8.18.7 through 9.1.1; complete 9.0.2 WidgetType key list (Build 25137845) for checking widget types against 9.0.x |

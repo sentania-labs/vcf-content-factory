@@ -14,7 +14,14 @@ every call (auth and the unauthenticated node status) throughout the session,
 and again at the follow-up (`/api/versions/current` and
 `/api/deployment/node/status` both 503, 2026-12-14 16:26 CST).
 Every behaviour below was identical on 8.18.7 and 9.0.2, including the error
-texts; 9.1.1 is expected to match but that is inferred.
+texts.
+
+**9.1.1 measured 2027-01-01** (`devel_9_1`, through the distribution
+installers, issue #393; see "9.1.1 and the distribution installers" at the
+end): the content-zip import, the key read-back, the attachment and its
+read-back, and the unforced delete behave as on 9.0.2. The REST create and
+update of section 1 and the error texts were not re-measured there. **9.1.2
+is not measured** for anything in this file.
 
 ## Answer
 
@@ -340,8 +347,9 @@ path (inferred for the pak path, which was not re-measured here).
    without `force`; a 500 "is referenced by" means another alert still uses
    it, which is not an error.
 
-The bundle installer's `to_wire` path has the same gap; the same hybrid
-applies to it, with the content-zip step done by the installer.
+The bundle installer's `to_wire` path had the same gap; the same hybrid
+applies to it, with the content-zip step done by the installer (implemented
+2027-01-01, last section).
 
 ## Implemented (tooling, 2026-12-14, issue #346)
 
@@ -431,9 +439,10 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
     the YAML fixes, so they go by name: a factory bundle deletes only
     factory-prefixed names (no override); a third-party bundle keeps a
     symptom or alert whose name is in the stock baseline
-    (`stock_ids_baseline.json`: symptom and alert names), and every custom
-    group and recommendation (the baseline has neither), unless `--force`.
-    An unloadable baseline keeps them too.
+    (`stock_ids_baseline.json`: symptom and alert names), a recommendation
+    whose key is in it (since 2027-01-01, #394; before that every
+    recommendation was kept), and every custom group (the baseline has
+    none), unless `--force`. An unloadable baseline keeps them too.
   - *Not checked.* Use outside bundles: a view or custom group used by a
     dashboard, report or policy of your own is deleted and that content
     breaks ("The view does not exist."). Only a super metric is protected,
@@ -450,8 +459,62 @@ read-back checks, pure), `AlertDef.recommendation_priority_map` /
   guard, the `detached` report and delete read the keys of all states; the
   read-back requires exactly one state (the factory writes one) and reports
   any other count as a mismatch.
-- The distribution installer (`templates/install.py`) is unchanged: its
-  alerts still carry no map, and its PUT still detaches.
+- The distribution installers were unchanged by #346 (their alerts carried
+  no map, and their PUT detached). They follow the same hybrid since
+  template 2027-01-01-3: next section.
+
+## 9.1.1 and the distribution installers (2027-01-01, issue #393)
+
+`install.py` and `install.ps1` now do what `vcfcf_alerts sync` does, from
+what the bundle zip carries: `content/recommendations.json` (`[{key, name,
+xml}]`, `xml` being the rendered `<Recommendation key=...>` element) and a
+`key` on every recommendation reference in `content/alerts.json`. The
+builder refuses a bundle whose alert names a recommendation the bundle does
+not carry, because the installer has no name lookup.
+
+Order in the alerts step: build every alert's wire body (an alert the API
+would refuse, such as priorities 1 and 3, is dropped here, and a
+recommendation only dropped alerts use is not imported); refuse a key
+without the `Recommendation-df-` / `Recommendation-ud-` prefix; collision
+guard (one alert-definition list: a key attached to an alert that is
+neither this bundle's nor factory-named is not imported; a list failure
+imports nothing); import; verdict; `GET /api/recommendations/{key}` per
+key; alert `POST` / `PUT` with the map; `GET /api/alertdefinitions/{id}` and
+compare the map. An alert whose recommendation did not install is not
+written. Uninstall: alerts first, then `DELETE /api/recommendations/{key}`
+unforced for the recommendations the bundle owns (a factory bundle: factory
+prefixed names; a third-party bundle: not under a stock key unless
+`--force`), a 500 "is referenced by Alert Definition(s) [...]" is KEPT
+naming the alerts (exit 3), and a re-GET must answer 404.
+
+**Measured** with `storage-path-monitoring` built from the tree, each
+installer, on `devel_9_1` (9.1.1) and `devel` (9.0.2):
+
+| | 9.0.2 | 9.1.1 |
+|---|---|---|
+| Import of one recommendation, key absent (create) | FINISHED, `imported 1, skipped 0, failed 0, total 1` | same |
+| Import of the identical recommendation, key present (`force=true`) | `imported 1, skipped 0, failed 0, total 1` | same |
+| `GET /api/recommendations/{key}` after import | 200 | 200 |
+| Alert `POST` and `PUT` with `recommendationPriorityMap` | map read back `{key: 1}` | same |
+| Unforced `DELETE`, no alert using it | gone, re-GET 404 | same |
+| A stock recommendation (`Recommendation-df-VMWARE-AddCPUToHost`) across install and uninstall | untouched (same description hash before and after) | same |
+
+The full 9.1.1 import envelope for the re-import:
+`{"state":"FINISHED","errorCode":"NONE","operationSummaries":[{"type":"import","imported":1,"skipped":0,"failed":0,"total":1,"contentType":"RECOMMENDATION_DEFINITIONS","state":"FINISHED", ...}]}`.
+So `skipped` was again never observed: an identical re-import counts as
+imported on all three versions.
+
+**The stored description is normalized differently per version.** The same
+XML text reads back from 9.0.2 with list lines as
+`... majority. <br>\n  2. SSH ...` and from 9.1.1 as
+`... majority.\n <br>\n 2. SSH ...`. Each version is stable (py and ps1
+installs give the same stored text on one instance), so a description
+cannot be compared byte for byte across versions, and a read-back check
+must compare keys and the priority map, not the text.
+
+Not proven live: a recommendation kept because another alert references it
+(the 500 above is the 2026-12-14 measurement on 8.18.7 and 9.0.2; the
+installers' handling of it is unit-tested only).
 
 ## Probe objects (all deleted, re-listed gone)
 

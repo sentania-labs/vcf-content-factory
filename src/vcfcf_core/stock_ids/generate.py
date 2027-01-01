@@ -22,7 +22,12 @@ How an id is decided (per content type and id):
 2. Exclusions. Any one of these keeps the id out:
    - a name marker: some observed name contains one of
      ``exclude_name_markers`` (the factory prefix, third-party tags);
-   - an excluded adapter kind (the factory's and registered paks' kinds);
+   - an excluded adapter kind (the factory's and registered paks' kinds).
+     A recommendation has no adapter kind attribute, but a pak-form key
+     carries the kind as its first segment
+     (``Recommendation-df-<kind>-...``), so a recommendation whose key
+     starts with ``Recommendation-df-<excluded prefix>`` is excluded the
+     same way (``excluded_recommendation_kind``);
    - a factory id: the id appears in the factory tree, its history, its
      registered paks or its built artifacts (``factory_ids``);
    - a custom-scope export lists it: the product itself calls it custom;
@@ -64,6 +69,19 @@ The versions an id is stock in are the versions of its evidence instances;
 its display name is the name seen on the most evidence instances (one vote
 per instance, however many of its exports carry the id; the latest version
 wins a tie, then the name).
+
+Recommendations (issue #394). The key grammar decides nothing: the product
+ships recommendations under ``Recommendation-ud-<uuid>`` keys too (the same
+uuid on several appliances), so ``ud`` does not mean "a user made it" and
+``df`` does not mean "the product shipped it" (every pak and the factory use
+``df``). A recommendation is decided like a symptom or an alert: excluded by
+marker, kind or factory key, then stock only when two instances hold it. Its
+"name" is the start of its description (it has no name).
+
+One type can be added to, or replaced in, an existing baseline without
+regenerating the others (:func:`merge_type_update`): the other types' ids,
+counts and sources are kept byte for byte, and the update is recorded under
+``updates`` with its own rule, sources and date.
 """
 from __future__ import annotations
 
@@ -161,19 +179,46 @@ def parse_inventory(text: str, content_type: str, instance: str, version: str) -
     """An id/name inventory: one ``<id><whitespace><name>`` per line.
 
     The shape of ``GET /api/<type>`` lists saved as text. Blank lines and
-    ``#`` comments are skipped.
+    ``#`` comments are skipped. A ``recommendation`` line that holds a tab
+    is split at its first tab instead, so a key may contain spaces (it
+    carries the adapter kind's name: ``Recommendation-df-vCenter Operations
+    Adapter-...``). Every other type keeps the whitespace split: its ids
+    never hold a space, and a tab inside a name must not move the split.
     """
     if content_type not in CONTENT_TYPES:
         raise ValueError(f"unknown content type {content_type!r}")
     out = []
-    for line in text.splitlines():
-        line = line.strip()
+    for raw in text.splitlines():
+        line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(None, 1)
+        # The tab is looked for before the line is trimmed: "<id><TAB>" with
+        # an empty name must still split at the tab, not inside the id.
+        by_tab = content_type == "recommendation" and "\t" in raw
+        parts = raw.split("\t", 1) if by_tab else line.split(None, 1)
+        parts[0] = parts[0].strip()
         out.append(Observation(content_type, parts[0], parts[1].strip() if len(parts) > 1 else "",
                                instance, version))
     return out
+
+
+#: The pak-form recommendation key prefix (``vcfcf_core.content_ids``); the
+#: adapter kind follows it.
+_REC_PAK_PREFIX = "recommendation-df-"
+
+
+def excluded_recommendation_kind(rec_id: str, prefixes: Sequence[str]) -> Optional[str]:
+    """The excluded adapter-kind prefix a recommendation key starts with
+    (after ``Recommendation-df-``), or None. Case-insensitive, as adapter
+    kind prefixes are everywhere in this module."""
+    nid = normalize_id(rec_id)
+    if not nid.startswith(_REC_PAK_PREFIX):
+        return None
+    rest = nid[len(_REC_PAK_PREFIX):]
+    for p in prefixes:
+        if p and rest.startswith(p.lower()):
+            return p
+    return None
 
 
 def _marker_hit(names: Iterable[str], markers: Sequence[str]) -> Optional[str]:
@@ -342,6 +387,11 @@ def build_baseline(
         if bad_kind:
             cand(f"adapter kind {bad_kind!r} is excluded")
             continue
+        if ctype == "recommendation":
+            rec_kind = excluded_recommendation_kind(display_id, exclude_adapter_kind_prefixes)
+            if rec_kind:
+                cand(f"the adapter kind segment of the key starts with the excluded {rec_kind!r}")
+                continue
         if nid in factory:
             cand("the id is a factory id (factory tree, history, registered paks or builds)")
             continue
@@ -416,6 +466,73 @@ def build_baseline(
         "ids": {t: dict(sorted(ids_out[t].items())) for t in CONTENT_TYPES if ids_out[t]},
     }
     return BaselineBuild(baseline, candidates, presence, masked)
+
+
+def merge_type_update(base: dict, update: dict, content_type: str) -> dict:
+    """``base`` with its ``content_type`` ids replaced by ``update``'s.
+
+    ``base`` is a loaded baseline (the committed file), ``update`` a
+    :func:`build_baseline` result whose observations were of
+    ``content_type`` only. Every other type's ids and counts are returned
+    untouched, in their order, so the rendered file differs only where the
+    update speaks: ``ids[content_type]``, ``counts[content_type]`` (its
+    ``by_version`` covers the update's versions, which may include one the
+    other types were never measured on), ``candidates_not_included``, the
+    update's sources appended to ``sources`` (so
+    ``guard._baseline_versions_for`` sees which versions the type was read
+    on), and one ``updates`` entry carrying the update's date, rule and
+    sources. The top-level ``generated`` and ``rule`` stay those of the
+    full generation. Raises ValueError when ``update`` holds ids of another
+    type, or ``base`` is not a baseline of this format.
+    """
+    if content_type not in CONTENT_TYPES:
+        raise ValueError(f"unknown content type {content_type!r}")
+    if not isinstance(base, dict) or base.get("format") != BASELINE_FORMAT:
+        raise ValueError(f"the base is not a {BASELINE_FORMAT} baseline")
+    other = sorted(t for t, table in (update.get("ids") or {}).items()
+                   if t != content_type and table)
+    if other:
+        raise ValueError(f"the update holds ids of {', '.join(other)}; an update of "
+                         f"{content_type} must be built from {content_type} observations only")
+    out = {k: v for k, v in base.items() if k != "ids"}
+    new_ids = dict((update.get("ids") or {}).get(content_type) or {})
+    ids: Dict[str, dict] = {}
+    base_ids = base.get("ids") or {}
+    for t in CONTENT_TYPES:  # canonical order, as build_baseline writes it
+        table = new_ids if t == content_type else base_ids.get(t)
+        if table:
+            ids[t] = dict(table)
+    counts = dict(base.get("counts") or {})
+    counts[content_type] = (update.get("counts") or {}).get(
+        content_type, {"total": len(new_ids), "by_version": {}})
+    out["counts"] = counts
+    cands = dict(base.get("candidates_not_included") or {})
+    cands[content_type] = (update.get("candidates_not_included") or {}).get(content_type, 0)
+    out["candidates_not_included"] = cands
+    prior = [u for u in (base.get("updates") or []) if u.get("type") != content_type]
+    # An earlier update of this type is replaced: its sources leave the
+    # list, one occurrence each, from the tail (where an update appends).
+    stale = Counter(json.dumps(src, sort_keys=True)
+                    for u in (base.get("updates") or []) if u.get("type") == content_type
+                    for src in u.get("sources") or [])
+    kept_sources = []
+    for src in reversed(list(base.get("sources") or [])):
+        k = json.dumps(src, sort_keys=True)
+        if stale.get(k):
+            stale[k] -= 1
+            continue
+        kept_sources.append(src)
+    kept_sources.reverse()
+    new_sources = list(update.get("sources") or [])
+    out["sources"] = kept_sources + new_sources
+    out["updates"] = prior + [{
+        "type": content_type,
+        "generated": update.get("generated", ""),
+        "rule": update.get("rule") or {},
+        "sources": new_sources,
+    }]
+    out["ids"] = ids
+    return out
 
 
 def render_baseline_json(baseline: dict) -> str:

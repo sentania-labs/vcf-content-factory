@@ -457,7 +457,18 @@ def test_ownership_rules_without_an_instance(repo):
     refuse = syncer._ownership_refusal
     assert "no stock baseline" in refuse(tp, "customgroups", obj, False, None)
     assert refuse(tp, "customgroups", obj, True, None) is None
-    assert "no stock baseline" in refuse(tp, "recommendations", obj, False, None)
+    # Recommendations are decided by key against the baseline (issue #394):
+    # unloadable baseline keeps, a stock key keeps, any other key deletes,
+    # and --force overrides the first two.
+    rec = type("R", (), {"name": "Some Rec", "id": "Recommendation-df-VMWARE-AddCPUToHost"})()
+    own = type("R", (), {"name": "Mine", "id": "Recommendation-df-ThirdParty-Probe_394"})()
+    assert "did not load" in refuse(tp, "recommendations", rec, False, None)
+    stock = syncer._stock_names()
+    assert "Recommendation-df-VMWARE-AddCPUToHost".lower() in stock["recommendations"]
+    assert "stock recommendation key" in refuse(tp, "recommendations", rec, False, stock)
+    assert refuse(tp, "recommendations", own, False, stock) is None
+    assert refuse(tp, "recommendations", rec, True, stock) is None
+    assert "factory prefix" in refuse(fac, "recommendations", own, True, stock)
     assert "did not load" in refuse(tp, "symptoms", obj, False, None)
     assert "no id" in refuse(fac, "supermetrics", obj, False, None)
     assert refuse(fac, "supermetrics", obj, True, None) is None

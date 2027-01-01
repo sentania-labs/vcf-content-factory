@@ -125,7 +125,37 @@ Both scripts:
   reports, a UI sign-in cannot proceed, or the dashboard list cannot be
   read on uninstall); 2 on partial failure, which includes any content type
   the import result shows as not imported (the run then ends on
-  `ERROR: <type> were not imported`).
+  `ERROR: <type> were not imported`); 3 on uninstall only, when nothing
+  failed but at least one item was left in place on purpose (see
+  "Uninstall" below).
+
+| Exit | Meaning |
+|---|---|
+| 0 | Done. An attention list may follow. |
+| 1 | Refused before changing anything. |
+| 2 | Something failed or could not be confirmed. |
+| 3 | Uninstall only: nothing failed, and at least one item was left on the instance on purpose. Each is listed on a `KEPT` line with the reason. |
+
+**Recommendations install with their alerts.**  A bundle's recommendations
+are imported first (a content import, which keeps each recommendation's
+key), then each alert definition is written with its recommendations
+attached, and both are read back: `OK  Recommendation present: ...` and
+`OK  Recommendations attached to <alert>: N` are printed only after the
+instance returned them.  An alert whose recommendation did not install is
+not written and the run exits 2.  Updating an alert replaces its
+recommendations with the bundle's: one attached on the instance by hand is
+detached, and the attention list names it.  A recommendation whose key is
+already attached to an alert that is neither the bundle's nor the
+factory's is not imported (the import would rewrite that recommendation's
+text).
+
+**A dashboard that is still building is normal.**  VCF Operations builds an
+imported dashboard's widgets in a background job that runs about every ten
+minutes.  The installer waits 180 seconds by default; a dashboard not built
+by then is reported as `NOTE: MATERIALIZATION PENDING` (installed, not a
+failure, exit code unchanged).  Open it in the UI after about 12 minutes,
+or install with `--materialization-wait 720` / `-MaterializationWait 720`
+to have the installer wait for it (maximum 900).
 
 **OK means the instance said so.**  For super metrics, views and report
 definitions, a content type prints `OK  Imported N ...` only when the import
@@ -245,6 +275,58 @@ user's UI session can delete them.  Re-run with `--user admin`
 
 Report definitions are deleted via the Ext.Direct UI session endpoint
 (same mechanism as dashboards and views). The `admin` account is required.
+
+**Views and custom groups still in use are left in place.**  VCF
+Operations deletes a view that a dashboard or report still shows, and a
+custom group that a policy, a dashboard or another group still uses,
+without any warning; the dashboard is left with an empty widget.  So
+before deleting a bundle's views and custom groups the uninstaller looks
+for other content that uses them: dashboards and report definitions (one
+content export of all of them), and for custom groups also the policy
+assigned to the group and the membership rules of other groups.  When
+several bundles are uninstalled together, every bundle's dashboards and
+reports are removed first, so content the same run has removed does not
+count; a dashboard the run could not delete still does.  Custom groups of
+one bundle that only use each other are removed together, and a group that
+is left keeps the groups its own rules name.  An item still in use is left, the
+line `KEPT  View '...': still used by dashboard '...'` names what uses it,
+and the run exits 3.  Remove or change the content that uses it and run
+the uninstall again.
+
+When the check cannot be completed (the export fails or is incomplete, a
+list cannot be read), nothing is deleted on a guess: every view or custom
+group it covers is left, with the reason, and the run exits 3.  A
+dashboard imported in the last 30 minutes that has not finished building
+cannot be read yet, so views are left until it has; run the uninstall again
+about 12 minutes after the import.  Dashboards that never finished
+building (for example one waiting on an adapter that is not installed)
+cannot be read at all: the uninstaller names them in a `NOTE` and goes on,
+so a view only such a dashboard uses is not detected.
+
+Not covered by the check: notification rules, report schedules, super
+metrics, and any other content type.  Another custom group counts as using
+a group only when one of its membership rules carries that group's exact
+name (same case) or its id; a rule that matches it some other way, such as
+"name contains", is not found.  `--force` / `-Force` deletes views and
+custom groups without the check.
+
+**Recommendations.**  The uninstaller removes the bundle's recommendations
+after its alert definitions.  One that an alert outside the bundle still
+uses is left (`KEPT`, naming the alerts, exit 3): the instance refuses that
+delete and the uninstaller never overrides it.  In a third-party bundle a
+recommendation under a key the builder recognized as a VCF Operations
+stock key is left unless `--force`.  That stock list is the keys known when
+the package was built, and it is not complete: a product recommendation it
+does not hold (for example one that exists in a single VCF Operations
+version) is not recognized, and is deleted like the bundle's own when no
+alert still uses it.
+
+**The UI session is always closed.**  The uninstall signs in to the UI as
+`admin` and signs out on every way out of the delete phase, including an
+error or Ctrl-C.  `OK  UI session closed` means the instance confirmed the
+logout.  A `WARNING: the UI logout was not confirmed` means the session may
+still be open: UI logins as that account, and the next uninstall, can be
+refused until the console times the session out.
 
 **Dashboard deletes are verified.**  The UI delete call answers success
 whether or not it removed anything (a dashboard owned by another account

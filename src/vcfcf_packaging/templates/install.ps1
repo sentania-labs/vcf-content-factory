@@ -21,6 +21,10 @@
       0 -- success
       1 -- fatal error (auth failure, unexpected API error)
       2 -- partial failure (some items skipped or failed; others succeeded)
+      3 -- uninstall only: nothing failed, but at least one listed item was
+           deliberately left on the instance (a view or custom group other
+           content still uses, a recommendation another alert still uses or
+           that is not this bundle's to delete). Each is named on a KEPT line.
 
 .PARAMETER OpsHost
     VCF Operations hostname or IP address. Env: VCFOPS_HOST.
@@ -57,7 +61,10 @@
 .PARAMETER MaterializationWait
     (Install mode) Seconds to wait before the one re-check of dashboards
     still building (default 180, or VCFCF_MATERIALIZATION_WAIT_S; capped at
-    900; 0 reports at once). Same as install.py --materialization-wait.
+    900; 0 reports at once). The server builds imported dashboards on a job
+    that runs roughly every 10 minutes, so 720 waits one out; a dashboard
+    still building after the wait is a NOTE (MATERIALIZATION PENDING), not a
+    failure. Same as install.py --materialization-wait.
 
 .PARAMETER Install
     Install mode (default).
@@ -67,7 +74,10 @@
     Note: Uninstall requires the 'admin' account for dashboard/view cleanup.
 
 .PARAMETER Force
-    With -Uninstall: skip dependency checks and delete unconditionally.
+    With -Uninstall: skip the in-use check on views and custom groups and
+    delete a third-party bundle's recommendation even when its key is a
+    stock key. Without it, a view or custom group other content still uses
+    is left in place and named, and the uninstall exits 3.
 
 .EXAMPLE
     .\install.ps1
@@ -3680,9 +3690,28 @@ function Export-DashboardsZip {
     param([int]$TimeoutSeconds = 180)
     # One CUSTOM DASHBOARDS export (read-only: it creates no content).  Used
     # only by the advisory materialization check, so every failure throws
-    # instead of Write-Fail.  Same sequence as install.py
-    # Client.export_dashboards_zip: wait for any export in flight, snapshot
+    # instead of Write-Fail.
+    return ,(Export-ContentZip -Scope "CUSTOM" -ContentTypes @("DASHBOARDS") `
+        -Label "dashboard export" -TimeoutSeconds $TimeoutSeconds)
+}
+
+# Tries, and seconds between them, for the export zip download.
+$script:ExportZipTries = 5
+$script:ExportZipRetryS = 2
+
+function Export-ContentZip {
+    param([string]$Scope, [string[]]$ContentTypes, [string]$Label, [int]$TimeoutSeconds = 180)
+    # One content export of $ContentTypes in $Scope (CUSTOM or ALL);
+    # read-only: it creates no content.  Every failure throws (never
+    # Write-Fail), named with $Label.  Same sequence as install.py
+    # Client.export_zip: wait for any export in flight, snapshot
     # startTime, POST, poll for a newer FINISHED run.
+    #
+    # The instance keeps one "last export" for everyone.  So the download is
+    # retried briefly (it answered 400 for a few seconds after FINISHED on
+    # 9.1.1, 2027-01-01), and the status is read again afterwards: when it
+    # is no longer this run, another export replaced it and the bytes may be
+    # that one's, so the call throws.
     $deadline = [System.DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($true) {
         $g = Invoke-Api -Method GET -Path "/api/content/operations/export"
@@ -3700,12 +3729,12 @@ function Export-DashboardsZip {
         if ($raw) { $priorStart = [long]$raw }
     }
     $r = Invoke-Api -Method POST -Path "/api/content/operations/export" `
-        -Body @{ scope = "CUSTOM"; contentTypes = @("DASHBOARDS") }
+        -Body @{ scope = $Scope; contentTypes = @($ContentTypes) }
     $sc = Get-StatusCode $r
     if ($sc -ne 200 -and $sc -ne 202) {
         $body = [string](Get-PropValue $r "__body")
         if ($body.Length -gt 300) { $body = $body.Substring(0, 300) }
-        throw "dashboard export failed ($sc): $body"
+        throw "$Label failed ($sc): $body"
     }
     $deadline = [System.DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ($true) {
@@ -3717,9 +3746,11 @@ function Export-DashboardsZip {
         $start = [long]0
         if ($startRaw) { $start = [long]$startRaw }
         if ($start -gt $priorStart -and $st.StartsWith("FINI", [System.StringComparison]::Ordinal)) { break }
-        if ([System.DateTime]::UtcNow -gt $deadline) { throw "dashboard export timed out; state=$st" }
+        if ([System.DateTime]::UtcNow -gt $deadline) { throw "$Label timed out; state=$st" }
         Start-Sleep -Seconds 2
     }
+    $mineId = [string](Get-PropValue $g "id")
+    $mineStart = $start
     $zipParams = @{ Uri = "$script:BaseUrl/api/content/operations/export/zip"; Method = "GET"; UseBasicParsing = $true }
     if ($script:Token) { $zipParams["Headers"] = @{ Authorization = "vRealizeOpsToken $script:Token" } }
     if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) { $zipParams["SkipCertificateCheck"] = $true }
@@ -3731,25 +3762,47 @@ function Export-DashboardsZip {
     try {
         try {
             $ProgressPreference = 'SilentlyContinue'
-            Invoke-WebRequest @zipParams -OutFile $tmpZip
-        } catch {
-            # Same text as install.py ("export zip download failed (404)")
-            # when the server answered; the exception message otherwise.
-            # Both runtimes expose .Response.StatusCode (HttpResponseMessage on
-            # pwsh 7, HttpWebResponse on 5.1); probed StrictMode-safely.
-            $detail = $_.Exception.Message
-            $respProp = $_.Exception.PSObject.Properties["Response"]
-            if ($null -ne $respProp -and $null -ne $respProp.Value) {
-                $codeProp = $respProp.Value.PSObject.Properties["StatusCode"]
-                if ($null -ne $codeProp -and $null -ne $codeProp.Value) { $detail = [string][int]$codeProp.Value }
+            for ($try = 1; $true; $try++) {
+                try {
+                    Invoke-WebRequest @zipParams -OutFile $tmpZip
+                    break
+                } catch {
+                    if ($try -lt $script:ExportZipTries) {
+                        Start-Sleep -Seconds $script:ExportZipRetryS
+                        continue
+                    }
+                    # Same text as install.py ("export zip download failed (404)")
+                    # when the server answered; the exception message otherwise.
+                    # Both runtimes expose .Response.StatusCode (HttpResponseMessage on
+                    # pwsh 7, HttpWebResponse on 5.1); probed StrictMode-safely.
+                    $detail = $_.Exception.Message
+                    $respProp = $_.Exception.PSObject.Properties["Response"]
+                    if ($null -ne $respProp -and $null -ne $respProp.Value) {
+                        $codeProp = $respProp.Value.PSObject.Properties["StatusCode"]
+                        if ($null -ne $codeProp -and $null -ne $codeProp.Value) { $detail = [string][int]$codeProp.Value }
+                    }
+                    throw "export zip download failed ($detail)"
+                }
             }
-            throw "export zip download failed ($detail)"
         } finally {
             $ProgressPreference = $savedProgress
         }
         $bytes = [System.IO.File]::ReadAllBytes($tmpZip)
     } finally {
         Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+    }
+    $g = Invoke-Api -Method GET -Path "/api/content/operations/export"
+    $afterId = $null; $afterStart = [long]-1; $afterState = ""
+    if ((Get-StatusCode $g) -eq 200) {
+        $afterId = [string](Get-PropValue $g "id")
+        $raw = Get-PropValue $g "startTime"
+        if ($raw) { $afterStart = [long]$raw }
+        $afterState = [string](Get-PropValue $g "state")
+    }
+    if ($afterId -cne $mineId -or $afterStart -ne $mineStart -or
+            -not $afterState.StartsWith("FINI", [System.StringComparison]::Ordinal)) {
+        throw ("$Label was replaced by another content export before it could be read " +
+            "(the instance keeps one at a time)")
     }
     return ,$bytes
 }
@@ -3869,11 +3922,70 @@ function Invoke-MaterializationReport {
     }
     foreach ($st in $statuses) {
         if ($st.State -eq $script:MatComplete) { continue }
+        if (Test-MatPending $st) {
+            # Not yet built with nothing missing: the normal state for about
+            # 12 minutes after an import, so a NOTE, not a WARNING.
+            $line = $script:MatPendingPrefix + (Get-MatPendingSentence $st)
+            Write-Host "NOTE: $line"
+            $result.Notes.Add($line)
+            continue
+        }
         $line = "MATERIALIZATION $($st.State.ToUpperInvariant()): $(Get-MatDescription $st)"
         Write-Host "WARNING: $line"
         if ($st.State -eq $script:MatStalled) { $result.Warnings.Add($line) } else { $result.Notes.Add($line) }
     }
     return $result
+}
+
+# A dashboard that had not finished building when the installer stopped
+# waiting, with every adapter kind it needs installed (install.py
+# _MAT_PENDING_PREFIX).
+$script:MatPendingPrefix = "MATERIALIZATION PENDING: "
+
+function Get-MatPendingSentence {
+    param($Status)
+    # install.py _mat_pending_sentence: what to say about a dashboard that is
+    # only "not yet built" (Test-MatPending): that this is the normal state,
+    # for how long, and how to re-check.
+    $resources = @($Status.Resources)
+    $later = "open it once in the UI"
+    if ($resources.Count -gt 0) {
+        $verb = "exist"
+        if ($resources.Count -eq 1) { $verb = "exists" }
+        $later = "check that $(Get-MatTheResources $resources) $verb on this instance"
+    }
+    return ("dashboard '$($Status.Name)' is installed but was not yet built " +
+        "$($Status.After) s after the import. This is normal for about 12 " +
+        "minutes: VCF Operations builds imported dashboards on a background " +
+        "job that runs roughly every 10 minutes, and every adapter kind this " +
+        "dashboard needs is installed. To check, open it in the UI (that " +
+        "also builds it at once), or install with a wait of 720 seconds " +
+        "(install.py --materialization-wait 720, install.ps1 " +
+        "-MaterializationWait 720). If it is still not built after about 20 " +
+        "minutes, $later.")
+}
+
+function Test-MatPending {
+    param($Status)
+    # install.py _mat_is_pending: only "not yet built": incomplete, the
+    # installed adapter kinds were read, and none it waits on is missing.
+    return ($Status.State -eq $script:MatIncomplete -and [bool]$Status.KindsKnown -and
+            @($Status.Missing).Count -eq 0)
+}
+
+function Get-MatNotesHeading {
+    param([object[]]$Notes)
+    # install.py _mat_notes_heading.
+    $allPending = $true
+    foreach ($n in $Notes) {
+        if (-not ([string]$n).StartsWith($script:MatPendingPrefix, [System.StringComparison]::Ordinal)) { $allPending = $false }
+    }
+    if ($allPending) {
+        return ("$($Notes.Count) dashboard(s) were still building when the installer stopped " +
+            "waiting (installed; normal for about 12 minutes after an import):")
+    }
+    return ("$($Notes.Count) dashboard(s) need a later look " +
+        "(installed, but not confirmed finished building):")
 }
 
 function Write-MaterializationTrailer {
@@ -3882,9 +3994,12 @@ function Write-MaterializationTrailer {
     # as install.py's _print_advisories does.  Notes never touch the exit code.
     if ($null -eq $Notes -or $Notes.Count -eq 0) { return }
     Write-Host ""
-    Write-Host ("$($Notes.Count) dashboard(s) need a later look " +
-        "(installed, but not confirmed finished building):")
-    foreach ($n in $Notes) { Write-Host "  ATTENTION  $n" }
+    Write-Host (Get-MatNotesHeading $Notes)
+    foreach ($n in $Notes) {
+        $tag = "ATTENTION"
+        if (([string]$n).StartsWith($script:MatPendingPrefix, [System.StringComparison]::Ordinal)) { $tag = "NOTE" }
+        Write-Host "  $tag  $n"
+    }
 }
 
 function New-ReportsZip {
@@ -4090,7 +4205,7 @@ function Get-UiRefusalMessage {
 $script:UiHttp = $null
 
 function Invoke-UiHttp {
-    param([string]$Method, [string]$Uri, [string]$Body)
+    param([string]$Method, [string]$Uri, [string]$Body, [int]$TimeoutSeconds = 0)
     # The /ui/ login's HTTP seam: one request that never follows a redirect
     # (a 307/308 would re-send the password to the Location), sharing the
     # session's cookie container.  Start-UISession follows the seed GET's
@@ -4149,7 +4264,17 @@ function Invoke-UiHttp {
         $req.Content.Headers.ContentType =
             New-Object System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded")
     }
-    $resp = $script:UiHttp.SendAsync($req).GetAwaiter().GetResult()
+    if ($TimeoutSeconds -gt 0) {
+        # A bound on this one request (the logout); a request that runs past
+        # it throws, like any transport error.
+        $cts = New-Object System.Threading.CancellationTokenSource
+        try {
+            $cts.CancelAfter([TimeSpan]::FromSeconds($TimeoutSeconds))
+            $resp = $script:UiHttp.SendAsync($req, $cts.Token).GetAwaiter().GetResult()
+        } finally { $cts.Dispose() }
+    } else {
+        $resp = $script:UiHttp.SendAsync($req).GetAwaiter().GetResult()
+    }
     $setCookie = @()
     $vals = $null
     if ($resp.Headers.TryGetValues("Set-Cookie", [ref]$vals)) { $setCookie = @($vals) }
@@ -4507,20 +4632,55 @@ function Start-UISession {
     $script:CsrfToken = $token
 }
 
+# Seconds the uninstall's logout may take (install.py _UI_LOGOUT_TIMEOUT_S).
+$script:UiLogoutTimeoutS = 10
+
 function Stop-UISession {
-    if (-not $script:WebSession) { return }
+    # Log the /ui/ session out and say whether the server confirmed it
+    # (install.py UIClient.logout).  $true: the logout answered 302 (the
+    # redirect to the login page, the test the login's own cleanup uses), or
+    # there was no session.  $false: any other status, or no answer within
+    # $script:UiLogoutTimeoutS; the session may still be open and hold the
+    # account's slot.  Never throws: it runs on every way out of an uninstall.
+    #
+    # Through Invoke-UiHttp, which follows no redirect and reads the status
+    # on both editions.  Invoke-WebRequest -MaximumRedirection 0 throws on
+    # the 302 on PowerShell 7, which made a confirmed logout and a failed
+    # one look the same.
+    if (-not $script:WebSession) { return $true }
+    $done = $false
     try {
-        $p = @{ UseBasicParsing = $true; WebSession = $script:WebSession }
-        if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) {
-            $p["SkipCertificateCheck"] = $true
-        }
-        Invoke-WebRequest @p `
+        $r = Invoke-UiHttp -Method GET `
             -Uri "https://$($script:OpsHost)/ui/login.action?mainAction=logout" `
-            -MaximumRedirection 0 `
-            -ErrorAction SilentlyContinue | Out-Null
-    } catch {}
+            -TimeoutSeconds $script:UiLogoutTimeoutS
+        $done = ($r.Status -eq 302)
+    } catch { $done = $false }
+    try { Close-UiHttp } catch {}
     $script:WebSession = $null
     $script:CsrfToken  = $null
+    return $done
+}
+
+# The consequence of a /ui/ session that was not confirmed closed
+# (install.py _UI_LOGOUT_UNCONFIRMED).
+function Get-UiLogoutUnconfirmedMessage {
+    param([string]$OpsHost, [string]$User)
+    return ("the UI logout was not confirmed (no HTTP 302 from /ui/login.action?" +
+        "mainAction=logout on $OpsHost). The session may still be open: until the " +
+        "console times it out, UI logins as $(Format-PyRepr $User) may be refused " +
+        "(concurrentSessionDetected), and so may the next uninstall. If that " +
+        "happens, wait for the session timeout or end the session from the UI.")
+}
+
+function Write-UiLogoutResult {
+    param([bool]$Confirmed)
+    # install.py _report_ui_logout: OK only when the logout was confirmed,
+    # else a WARNING naming the consequence.
+    if ($Confirmed) {
+        Write-Ok "UI session closed"
+    } else {
+        Write-Host ("WARNING: " + (Get-UiLogoutUnconfirmedMessage -OpsHost $script:OpsHost -User $script:User))
+    }
 }
 
 function Invoke-DashboardActionRaw {
@@ -4942,12 +5102,28 @@ $script:ContentRegistry = @(
     @{
         ContentType    = "alerts"
         ManifestKey    = "alerts"
+        # Or by recommendations alone: they install in this step, before the
+        # alerts that attach them (issue #393).
+        AlsoKeys       = @("recommendations")
         InstallLabel   = "Upserting alert definition(s)..."
         InstallFn      = "Install-Alerts"
         InstallOrder   = 7
         UninstallLabel = "Deleting alert definition(s)..."
         UninstallFn    = "Uninstall-Alerts"
         UninstallOrder = 35
+        NeedsUi        = $false
+    },
+    @{
+        ContentType    = "recommendations"
+        ManifestKey    = $null    # uninstall-only; installed by the alerts step
+        InstallLabel   = $null
+        InstallFn      = $null
+        InstallOrder   = $null
+        UninstallLabel = "Deleting recommendation(s)..."
+        UninstallFn    = "Uninstall-Recommendations"
+        # 36: straight after the alerts (35) that used them; the instance
+        # refuses a recommendation an alert still uses.
+        UninstallOrder = 36
         NeedsUi        = $false
     },
     # Uninstall-only entries for dashboards, reports, and views.
@@ -5423,9 +5599,1103 @@ function Install-Symptoms($Ctx) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Deliberately-left items (exit 3), shared by the uninstall steps
+# ---------------------------------------------------------------------------
+
+function Write-Kept($Ctx, [string]$Msg) {
+    # install.py _kept: an uninstall line for an item left on the instance on
+    # purpose (still used by other content, or not this bundle's to delete).
+    # Not a failure: the run exits 3 when nothing failed and something was kept.
+    Write-Host "  KEPT  $Msg"
+    if ($null -eq $Ctx["Kept"]) { $Ctx["Kept"] = [System.Collections.Generic.List[string]]::new() }
+    $Ctx["Kept"].Add($Msg)
+}
+
+function Test-FactoryName {
+    param($Name)
+    # install.py _is_factory_name: either spelling of the factory name prefix.
+    if (-not ($Name -is [string])) { return $false }
+    return ($Name.StartsWith("[VCF CF] ", [System.StringComparison]::Ordinal) -or
+            $Name.StartsWith("[VCF Content Factory]", [System.StringComparison]::Ordinal))
+}
+
+function New-OrdinalTable {
+    # A case-sensitive hashtable: names and keys compare as install.py's
+    # dict and set do (a PowerShell @{} is case-insensitive).
+    return (New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal))
+}
+
+function Invoke-ApiText {
+    param([string]$Method, [string]$Path, [object]$Body = $null)
+    # One Suite API call whose status and answer text are both read:
+    # @{ Status; Text }.  Invoke-Api keeps no error body on PowerShell 7 (its
+    # exception carries no response stream there), and the recommendation
+    # delete is decided by the text of a 500.  Status 0: no HTTP answer.
+    $params = @{
+        Method          = $Method
+        Uri             = "$script:BaseUrl$Path"
+        Headers         = @{ "Accept" = "application/json"; "Content-Type" = "application/json" }
+        UseBasicParsing = $true
+    }
+    if ($script:Token) { $params.Headers["Authorization"] = "vRealizeOpsToken $script:Token" }
+    if ($null -ne $Body) {
+        # Bytes, not a string: Windows PowerShell 5.1 sends a string body in
+        # ISO-8859-1, which mangles a non-ASCII alert name.
+        $params["Body"] = [System.Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20 -Compress))
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $params["SkipHttpErrorCheck"] = $true
+        if ($SkipSslVerify) { $params["SkipCertificateCheck"] = $true }
+    }
+    try {
+        $r = Invoke-WebRequest @params
+        return @{ Status = [int]$r.StatusCode; Text = [string]$r.Content }
+    } catch {
+        $err = $_
+        $status = 0
+        $text = ""
+        $respProp = $err.Exception.PSObject.Properties["Response"]
+        if ($null -ne $respProp -and $null -ne $respProp.Value) {
+            try { $status = [int]$respProp.Value.StatusCode } catch { $status = 0 }
+            if ($null -ne $err.ErrorDetails -and $err.ErrorDetails.Message) {
+                $text = [string]$err.ErrorDetails.Message
+            } else {
+                try {
+                    $reader = New-Object System.IO.StreamReader($respProp.Value.GetResponseStream())
+                    $text = $reader.ReadToEnd()
+                } catch { $text = "" }
+            }
+        }
+        if ($status -eq 0) { $text = [string]$err.Exception.Message }
+        return @{ Status = $status; Text = $text }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Recommendations (issue #393)
+#
+# The mechanism "python3 -m vcfcf_alerts sync" uses, re-stated because this
+# script ships standalone, and the same as install.py's: recommendations go in
+# by content zip, which keeps the bundle's key and updates in place (REST POST
+# refuses any id); the alert carries them in
+# states[0].recommendationPriorityMap on POST and PUT, and a PUT replaces the
+# attachment with exactly the map sent; each key and each attachment is read
+# back.  Delete is never forced: a forced delete leaves a dangling key in
+# every alert that used it.  Wire format:
+# knowledge/context/wire-formats/recommendation_sync_wire_format.md.
+# tests/test_install_recommendations.py pins this to install.py.
+# ---------------------------------------------------------------------------
+$script:RecContentType = "RECOMMENDATION_DEFINITIONS"
+$script:RecMember = "recommendationdefs.xml"
+$script:RecXmlHead = "<?xml version=`"1.0`" encoding=`"UTF-8`"?>`n<alertContent>`n    <Recommendations>`n"
+$script:RecXmlTail = "    </Recommendations>`n</alertContent>`n"
+$script:RecReferencedPattern = 'is referenced by Alert Definition\(s\)\s*\[\s*(.*?)\s*\]'
+
+function Get-BundleRecommendations($Ctx) {
+    # install.py _bundle_recommendations: the bundle's recommendations,
+    # @{ key; name; xml } each (content/recommendations.json, written by the
+    # bundle builder); empty when the bundle ships none.
+    $out = [System.Collections.Generic.List[object]]::new()
+    $content = Get-PropValue $Ctx.Manifest "content"
+    $entry = Get-PropValue $content "recommendations"
+    $rel = Get-PropValue $entry "file"
+    if (-not $rel) { return ,$out.ToArray() }
+    $path = Join-Path $Ctx.BundleDir $rel
+    if (-not (Test-Path -LiteralPath $path)) { return ,$out.ToArray() }
+    $data = Load-JsonFile $path
+    foreach ($r in @($data)) {
+        if ($null -eq $r) { continue }
+        if ((Get-PropValue $r "key") -and (Get-PropValue $r "xml")) { $out.Add($r) }
+    }
+    return ,$out.ToArray()
+}
+
+function Get-RecommendationsXml {
+    param($Recs)
+    $sb = New-Object System.Text.StringBuilder
+    $null = $sb.Append($script:RecXmlHead)
+    foreach ($r in $Recs) {
+        $null = $sb.Append("        " + ([string](Get-PropValue $r "xml")).Trim() + "`n")
+    }
+    $null = $sb.Append($script:RecXmlTail)
+    return $sb.ToString()
+}
+
+function New-RecommendationsZip {
+    param($Recs, [string]$Marker, [string]$OwnerId)
+    # The content zip a recommendation import takes: the marker (owner
+    # uuid), configuration.json with the count, and recommendationdefs.xml.
+    $count = 0
+    foreach ($r in $Recs) { $count++ }
+    $entries = @{
+        $Marker              = $OwnerId
+        "configuration.json" = (@{ recommendations = $count; type = "CUSTOM" } | ConvertTo-Json -Compress)
+    }
+    $entries[$script:RecMember] = (Get-RecommendationsXml $Recs)
+    return New-ZipBytes $entries
+}
+
+function Get-AlertPriorityMap {
+    param($AlertData, $KnownKeys)
+    # install.py _alert_priority_map: ordered key -> priority for an alert
+    # payload's recommendations ([{name, priority, key}]).  Throws for a
+    # reference the bundle does not define, a repeated key, or priorities
+    # that do not start at 1 and run without a gap (the Suite API answers
+    # 400 apiErrorCode 1501 for those); the caller skips the alert.
+    # Ordered and case-sensitive, as install.py's dict is ([ordered]@{} is
+    # case-insensitive: two keys differing only in case would collapse).
+    $out = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
+    $seen = New-OrdinalTable
+    foreach ($ref in (Get-PropList $AlertData "recommendations")) {
+        if (-not (Test-MatMapping $ref)) { throw "a recommendations entry is not an object" }
+        $key = Get-PropValue $ref "key"
+        $prio = Get-PropValue $ref "priority"
+        $label = Format-PyRepr ([string](Get-PropValue $ref "name"))
+        if (-not ($key -is [string]) -or -not $key -or -not $KnownKeys.ContainsKey($key)) {
+            throw "recommendation $label is not in this bundle's recommendations"
+        }
+        if (-not ($prio -is [int] -or $prio -is [long]) -or $prio -lt 1) {
+            throw "recommendation $label has a priority that is not a whole number from 1"
+        }
+        if ($seen.ContainsKey($key)) { throw "recommendation $label is referenced twice" }
+        $seen[$key] = $true
+        $out[$key] = [int]$prio
+    }
+    $all = @($out.Values | Sort-Object)
+    $levels = @($all | Select-Object -Unique)
+    for ($i = 0; $i -lt $levels.Count; $i++) {
+        if ($levels[$i] -ne ($i + 1)) {
+            throw "recommendation priorities [$($all -join ', ')] must start at 1 and leave no gap"
+        }
+    }
+    return $out
+}
+
+function Get-AttachedRecommendationKeys {
+    param($Alert)
+    # install.py _attached_recommendation_keys: every recommendation key
+    # attached to an alert body, in any state.
+    $keys = [System.Collections.Generic.List[string]]::new()
+    foreach ($state in (Get-PropList $Alert "states")) {
+        $got = Get-PropValue $state "recommendationPriorityMap"
+        if (Test-MatMapping $got) {
+            foreach ($m in (Get-MatMembers $got)) {
+                if (-not $keys.Contains([string]$m[0])) { $keys.Add([string]$m[0]) }
+            }
+        }
+    }
+    return ,$keys.ToArray()
+}
+
+function Format-PriorityMap {
+    param($Map)
+    # Python json.dumps(map, sort_keys=True) for a key -> number map.
+    $pairs = New-OrdinalTable
+    if ($null -ne $Map -and (Test-MatMapping $Map)) {
+        foreach ($m in (Get-MatMembers $Map)) { $pairs[[string]$m[0]] = $m[1] }
+    }
+    $names = [string[]]@($pairs.Keys)
+    [Array]::Sort($names, [System.StringComparer]::Ordinal)
+    $parts = foreach ($n in $names) { '"' + $n + '": ' + [string]$pairs[$n] }
+    return "{" + (@($parts) -join ", ") + "}"
+}
+
+function Get-PriorityMapMismatch {
+    param($Sent, $Alert)
+    # install.py _priority_map_mismatch: why the read-back alert does not
+    # carry exactly the sent map, or $null.  The installer writes one state.
+    $states = Get-PropList $Alert "states"
+    if ($states.Count -ne 1 -or -not (Test-MatMapping $states[0])) {
+        return "the read-back alert has $($states.Count) state(s), the installer writes one"
+    }
+    $got = Get-PropValue $states[0] "recommendationPriorityMap"
+    if (-not (Test-MatMapping $got)) { $got = @{} }
+    $a = Format-PriorityMap $got
+    $b = Format-PriorityMap $Sent
+    if ($a -ceq $b) { return $null }
+    return "recommendationPriorityMap read back $a, sent $b"
+}
+
+function Get-RecsDropRefusedOnly {
+    param($Recs, $Refs, $Sendable)
+    # install.py _recs_drop_refused_only: @{ Keep; Skipped } where Skipped is
+    # each recommendation only refused alerts reference, with those alerts.
+    # $Refs: alert name -> keys it references; $Sendable: the alerts that
+    # will be sent.  A recommendation no alert references stays.
+    $used = New-OrdinalTable
+    $refused = New-OrdinalTable
+    foreach ($n in $Refs.Keys) {
+        foreach ($k in @($Refs[$n])) {
+            if ($Sendable.ContainsKey($n)) { $used[$k] = $true }
+            else {
+                if (-not $refused.ContainsKey($k)) { $refused[$k] = [System.Collections.Generic.List[string]]::new() }
+                $refused[$k].Add([string]$n)
+            }
+        }
+    }
+    $keep = [System.Collections.Generic.List[object]]::new()
+    $skipped = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $Recs) {
+        $key = [string](Get-PropValue $r "key")
+        if ($refused.ContainsKey($key) -and -not $used.ContainsKey($key)) {
+            $users = [string[]]@($refused[$key])
+            [Array]::Sort($users, [System.StringComparer]::Ordinal)
+            $skipped.Add(@{ Rec = $r; Users = $users })
+        } else {
+            $keep.Add($r)
+        }
+    }
+    return @{ Keep = $keep.ToArray(); Skipped = $skipped.ToArray() }
+}
+
+function Get-AllAlertDefinitions {
+    # Every alert definition.  Throws on a failed page: a partial list must
+    # never read as "nobody uses this key".
+    $out = [System.Collections.Generic.List[object]]::new()
+    $page = 0
+    while ($true) {
+        $r = Invoke-Api -Method GET -Path "/api/alertdefinitions" -Query @{ page = "$page"; pageSize = "1000" }
+        $sc = Get-StatusCode $r
+        if ($sc -ne 200) { throw "alert definition list answered HTTP $sc" }
+        foreach ($ad in (Get-PropList $r "alertDefinitions")) {
+            if ($null -ne $ad) { $out.Add($ad) }
+        }
+        $total = Get-PageTotalCount $r
+        if ((($page + 1) * 1000) -ge $total) { break }
+        $page++
+    }
+    return ,$out.ToArray()
+}
+
+function Get-RecommendationPath {
+    param([string]$Key)
+    return "/api/recommendations/" + [uri]::EscapeDataString($Key)
+}
+
+function Test-RecommendationPresent {
+    param([string]$Key)
+    # $true on 200, $false on 404; any other status throws (it is never read
+    # as present or as absent).
+    $r = Invoke-ApiText -Method GET -Path (Get-RecommendationPath $Key)
+    if ($r.Status -eq 200) { return $true }
+    if ($r.Status -eq 404) { return $false }
+    throw ("GET recommendation $Key answered HTTP $($r.Status), neither " +
+        "200 (present) nor 404 (absent)")
+}
+
+function Add-InstallFailure($Ctx, [string]$Msg) {
+    Write-Warn $Msg
+    $Ctx.Warnings.Add($Msg)
+}
+
+function Install-Recommendations {
+    param($Ctx, $Recs, $BundleAlertNames)
+    # install.py _install_recommendations: import $Recs and read each key
+    # back.  Returns the set (ordinal hashtable) of keys that are not
+    # confirmed on the instance; every reason is printed and recorded.
+    $notInstalled = New-OrdinalTable
+    $keys = New-OrdinalTable
+    foreach ($r in $Recs) { $keys[[string](Get-PropValue $r "key")] = $true }
+    $bare = [string[]]@($keys.Keys | Where-Object {
+        -not $_.StartsWith("Recommendation-df-", [System.StringComparison]::Ordinal) -and
+        -not $_.StartsWith("Recommendation-ud-", [System.StringComparison]::Ordinal) })
+    if ($bare.Count -gt 0) {
+        [Array]::Sort($bare, [System.StringComparer]::Ordinal)
+        Add-InstallFailure $Ctx ("Recommendations not imported: key(s) $($bare -join ', ') have no " +
+            "Recommendation-df- or Recommendation-ud- prefix, and a content import fails " +
+            "the whole file on such a key while reporting failed=0. Nothing was sent")
+        return $keys
+    }
+    # A key already attached to an alert that is neither a factory alert nor
+    # one of this bundle's is someone else's recommendation: the import
+    # (force=true, upsert by key) would rewrite its text.
+    $existing = $null
+    try {
+        $existing = Get-AllAlertDefinitions
+    } catch {
+        Add-InstallFailure $Ctx ("Recommendations not imported: cannot check who already uses their keys " +
+            "($($_.Exception.Message)). Nothing was sent")
+        return $keys
+    }
+    $foreign = New-OrdinalTable
+    foreach ($ad in $existing) {
+        $adName = [string](Get-PropValue $ad "name")
+        if ((Test-FactoryName $adName) -or $BundleAlertNames.ContainsKey($adName)) { continue }
+        foreach ($key in (Get-AttachedRecommendationKeys $ad)) {
+            if (-not $keys.ContainsKey($key)) { continue }
+            if (-not $foreign.ContainsKey($key)) { $foreign[$key] = [System.Collections.Generic.List[string]]::new() }
+            $who = $adName
+            if (-not $who) { $who = [string](Get-PropValue $ad "id") }
+            if (-not $who) { $who = "?" }
+            $foreign[$key].Add($who)
+        }
+    }
+    $send = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $Recs) {
+        $key = [string](Get-PropValue $r "key")
+        if ($foreign.ContainsKey($key)) {
+            $who = [string[]]@($foreign[$key])
+            [Array]::Sort($who, [System.StringComparer]::Ordinal)
+            Add-InstallFailure $Ctx ("Recommendation '$(Get-PropValue $r "name")' ($key) not imported: the key is " +
+                "already attached to $($who -join ', '), an alert this " +
+                "bundle does not define; importing would rewrite that recommendation")
+            $notInstalled[$key] = $true
+        } else {
+            $send.Add($r)
+        }
+    }
+    if ($send.Count -eq 0) { return $notInstalled }
+    $zipBytes = New-RecommendationsZip -Recs $send -Marker $Ctx.Marker -OwnerId $Ctx.OwnerId
+    $result = Import-ContentZip -ZipBytes $zipBytes -Label "recommendations"
+    $short = Add-ImportShortfalls -Ctx $Ctx -Result $result
+    $failedImport = ($short -contains $script:RecContentType)
+    if (-not $failedImport) {
+        $v = Get-ImportTypeVerdict -Result $result -ContentType $script:RecContentType -Sent $send.Count `
+            -LicenseHint (Get-CtxLicenseHint $Ctx)
+        $null = Add-ImportVerdict -Ctx $Ctx -Verdict $v -OkText "Imported {n} recommendation(s)"
+        # A key found now would be one from an earlier install, with its old
+        # text: not this bundle's recommendation.
+        $failedImport = ($v.Verdict -ceq "error")
+    }
+    if ($failedImport) {
+        foreach ($r in $send) { $notInstalled[[string](Get-PropValue $r "key")] = $true }
+        return $notInstalled
+    }
+    # Presence is decided by reading each key back, never by the counters.
+    foreach ($r in $send) {
+        $key = [string](Get-PropValue $r "key")
+        $name = [string](Get-PropValue $r "name")
+        $present = $false
+        try {
+            $present = Test-RecommendationPresent $key
+        } catch {
+            Add-InstallFailure $Ctx "Recommendation '$name' ($key) not confirmed: $($_.Exception.Message)"
+            $notInstalled[$key] = $true
+            continue
+        }
+        if ($present) {
+            Write-Ok "Recommendation present: $name ($key)"
+        } else {
+            Add-InstallFailure $Ctx ("Recommendation '$name' ($key) is not on the instance " +
+                "after the import (GET answered 404)")
+            $notInstalled[$key] = $true
+        }
+    }
+    return $notInstalled
+}
+
+function Uninstall-Recommendations($Ctx) {
+    # install.py _uninstall_recommendations: delete the recommendations this
+    # bundle owns, after its alerts.  A factory bundle deletes only a
+    # recommendation whose name carries the factory prefix (no override); a
+    # third-party bundle (factory_native: false) keeps one the builder marked
+    # stock (its key is in the stock-content baseline) unless -Force.  Never
+    # forced on the wire: a recommendation another alert still uses is
+    # refused by the instance (500 "is referenced by") and kept, the alerts
+    # named.
+    $nativeRaw = Get-PropValue $Ctx.Manifest "factory_native"
+    $factoryNative = -not ($nativeRaw -is [bool] -and -not $nativeRaw)
+    $entry = Get-PropValue (Get-PropValue $Ctx.Manifest "content") "recommendations"
+    foreach ($item in (Get-PropList $entry "items")) {
+        $name = Get-PropValue $item "name"
+        $key = Get-PropValue $item "key"
+        if (-not $name -or -not $key) { continue }
+        $label = "'$name' ($key)"
+        if ($factoryNative -and -not (Test-FactoryName $name)) {
+            Write-Kept $Ctx ("Recommendation ${label}: a factory bundle deletes a recommendation " +
+                "only when its name carries the factory prefix, and this one does not")
+            continue
+        }
+        if (-not $factoryNative -and (Get-PropValue $item "stock") -and -not $Ctx.Force) {
+            Write-Kept $Ctx ("Recommendation ${label}: its key is a VCF Operations stock " +
+                "recommendation key; use -Force if it is this bundle's own")
+            continue
+        }
+        try {
+            if (-not (Test-RecommendationPresent $key)) {
+                Write-Warn "Recommendation not found (already removed?): $name"
+                $Ctx.Warnings.Add("Recommendation not found: $name")
+                continue
+            }
+            $r = Invoke-ApiText -Method DELETE -Path (Get-RecommendationPath $key)
+            if ($r.Status -eq 500 -and $r.Text.Contains("is referenced by")) {
+                $who = "another alert"
+                $m = [regex]::Match($r.Text, $script:RecReferencedPattern)
+                if ($m.Success -and $m.Groups[1].Value) { $who = $m.Groups[1].Value }
+                Write-Kept $Ctx ("Recommendation ${label}: still used by alert definition(s) " +
+                    "$who, which this uninstall does not remove")
+                continue
+            }
+            if ($r.Status -ne 200 -and $r.Status -ne 204) { throw "DELETE answered HTTP $($r.Status)" }
+            if (Test-RecommendationPresent $key) {
+                throw "DELETE answered success but it is still on the instance"
+            }
+        } catch {
+            $warn = "Recommendation delete failed for ${label}: $($_.Exception.Message)"
+            Write-Warn $warn
+            $Ctx.Warnings.Add($warn)
+            continue
+        }
+        Write-OkRemoved $Ctx "Deleted: $name"
+    }
+}
+
+# ---------------------------------------------------------------------------
+# In-use check before a view or custom group is deleted (issue #396)
+#
+# The instance deletes a view a dashboard or report still uses, and a custom
+# group a policy, a dashboard or another group still uses, without a word
+# (the group delete measured on 8.18.7, 9.0.2 and 9.1.1: policy assigned and
+# named by another group's rule, DELETE answered 200).  So the uninstall
+# looks first.
+#
+# Referrers are read from one scope-ALL content export of DASHBOARDS and
+# REPORT_DEFINITIONS (about 10 s; stock content included), taken after this
+# bundle's own dashboards and reports are gone, plus two Suite API lists for
+# custom groups.  The export is believed only when it is whole: its
+# configuration.json counts dashboards per owner and reports, and each count
+# must equal what the zip holds (a broken exporter drops every dashboard of
+# an owner while still counting them).  For a view, every dashboard the UI
+# lists must also be in the export.  Any doubt leaves the object in place.
+#
+# What it cannot read: a dashboard that has not finished building exports its
+# widgets with empty configs.  One imported in the last
+# $script:InUseBuildWindowS seconds will build shortly, so views are left
+# until it has; an older one never will (it waits on an adapter that is not
+# installed), so it is named in a NOTE and does not block.
+#
+# Same rules and sentences as install.py (_inuse_*);
+# tests/test_install_in_use_check.py pins the two together.
+# ---------------------------------------------------------------------------
+$script:InUseExportTypes = @("DASHBOARDS", "REPORT_DEFINITIONS")
+$script:InUseExportScope = "ALL"
+$script:InUseExportTimeoutS = 300
+$script:InUseBuildWindowS = 1800
+$script:InUseForceHint = "use -Force to delete without this check"
+
+function Test-InUseWhole {
+    param($Value)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge 0)
+}
+
+function ConvertFrom-InUseXmlText {
+    param([string]$Text)
+    foreach ($pair in @(@("&lt;", "<"), @("&gt;", ">"), @("&quot;", '"'), @("&apos;", "'"), @("&amp;", "&"))) {
+        $Text = $Text.Replace($pair[0], $pair[1])
+    }
+    return $Text.Trim()
+}
+
+function Get-InUseMember {
+    param($Object, [string]$Name)
+    # A JSON member read in place: $null when absent.  Not Get-PropValue,
+    # whose return unwraps a one-element array.
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return ,$Object[$Name] }
+        return ,$null
+    }
+    if ($null -eq $Object) { return ,$null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return ,$null }
+    return ,$prop.Value
+}
+
+function Read-InUseZipEntryText {
+    param($Archive, [string]$Name)
+    # The member's text (UTF-8, BOM detected), or $null when there is none.
+    $entry = $Archive.GetEntry($Name)
+    if ($null -eq $entry) { return $null }
+    $s = $entry.Open()
+    try {
+        $reader = New-Object System.IO.StreamReader($s, [System.Text.Encoding]::UTF8, $true)
+        return $reader.ReadToEnd()
+    } finally { $s.Dispose() }
+}
+
+function Read-InUseInnerZipText {
+    param($OuterEntry, [string]$InnerName)
+    # Text of one member of a zip stored as a member of the export zip.
+    $buf = New-Object System.IO.MemoryStream
+    $es = $OuterEntry.Open()
+    try { $es.CopyTo($buf) } finally { $es.Dispose() }
+    $buf.Position = 0
+    $inner = New-Object System.IO.Compression.ZipArchive($buf, [System.IO.Compression.ZipArchiveMode]::Read)
+    try {
+        $text = Read-InUseZipEntryText -Archive $inner -Name $InnerName
+        if ($null -eq $text) { throw "it holds no $InnerName" }
+        return $text
+    } finally { $inner.Dispose() }
+}
+
+function Read-InUseExport {
+    param([byte[]]$ZipBytes)
+    # install.py _inuse_read_export: dashboards and reports of a scope-ALL
+    # export; throws "the content export is not whole: ..." when it is not.
+    # Returns @{ Dashboards; Reports; Owners }.  A dashboard is @{ Id; Name;
+    # Owner; Obj; Unbuilt; UpdatedMs; Pending } (its text is made on demand,
+    # Get-InUseDashboardText); Owners maps an owner id to @{ Raw; Tokens }:
+    # the owner's dashboard.json lower-cased, and its resource-name ->
+    # @{ Token; Adapter; Resource } table.  A report is @{ Id; Name; Text }.
+    $prefix = "the content export is not whole: "
+    $dashboards = [System.Collections.Generic.List[object]]::new()
+    $reports = [System.Collections.Generic.List[object]]::new()
+    $owners = New-OrdinalTable
+    $perOwner = New-OrdinalTable
+    $outer = $null
+    $fail = $null
+    try {
+        try {
+            $ms = New-Object System.IO.MemoryStream(,$ZipBytes)
+            $outer = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
+        } catch {
+            $fail = "it does not open as a zip ($($_.Exception.Message))"
+        }
+        $cfg = $null
+        if (-not $fail) {
+            try {
+                $cfgText = Read-InUseZipEntryText -Archive $outer -Name "configuration.json"
+                if ($null -eq $cfgText) { throw "there is none" }
+                $cfg = ConvertFrom-MatJson $cfgText
+            } catch {
+                $fail = "configuration.json does not read ($($_.Exception.Message))"
+            }
+            if (-not $fail -and (-not (Test-MatMapping $cfg) -or
+                    -not ([string]$cfgText).TrimStart().StartsWith("{", [System.StringComparison]::Ordinal))) {
+                $fail = "configuration.json is not an object"
+            }
+            if (-not $fail) {
+                $scope = Get-InUseMember $cfg "type"
+                if ($scope -isnot [string] -or $scope -cne $script:InUseExportScope) {
+                    $fail = ("configuration.json does not say it is a scope-ALL export (another " +
+                        "content export may have replaced this one)")
+                }
+            }
+        }
+        if (-not $fail) {
+            foreach ($entry in $outer.Entries) {
+                $name = $entry.FullName
+                if (-not $name.StartsWith("dashboards/", [System.StringComparison]::Ordinal) -or
+                    $name.EndsWith("/", [System.StringComparison]::Ordinal)) { continue }
+                $owner = $name.Substring("dashboards/".Length).Trim().ToLowerInvariant()
+                $text = $null
+                $dj = $null
+                try {
+                    $text = Read-InUseInnerZipText -OuterEntry $entry -InnerName "dashboard/dashboard.json"
+                    $dj = ConvertFrom-MatJson $text
+                } catch {
+                    $fail = "$name does not read ($($_.Exception.Message))"
+                    break
+                }
+                $owned = $null
+                if (([string]$text).TrimStart().StartsWith("{", [System.StringComparison]::Ordinal)) {
+                    $owned = Get-InUseMember $dj "dashboards"
+                }
+                $isList = ($owned -is [System.Array] -or $owned -is [System.Collections.IList])
+                if ($isList) {
+                    foreach ($d in $owned) { if (-not (Test-MatMapping $d)) { $isList = $false; break } }
+                }
+                if (-not $isList) { $fail = "$name holds no dashboards list"; break }
+                $tokens = New-OrdinalTable
+                $entries = Get-InUseMember $dj "entries"
+                if (Test-MatMapping $entries) {
+                    foreach ($item in (Get-MatJsonArray $entries "resource")) {
+                        if (-not (Test-MatMapping $item)) { continue }
+                        $iname = Get-InUseMember $item "name"
+                        $itoken = Get-InUseMember $item "internalId"
+                        if (-not ($iname -is [string]) -or -not ($itoken -is [string])) { continue }
+                        if (-not $tokens.ContainsKey($iname)) { $tokens[$iname] = [System.Collections.Generic.List[object]]::new() }
+                        $tokens[$iname].Add(@{
+                            Token    = $itoken.ToLowerInvariant()
+                            Adapter  = [string](Get-InUseMember $item "adapterKindKey")
+                            Resource = [string](Get-InUseMember $item "resourceKindKey")
+                        })
+                    }
+                }
+                if (-not $owners.ContainsKey($owner)) {
+                    $owners[$owner] = @{ Raw = $text.ToLowerInvariant(); Tokens = $tokens }
+                    $perOwner[$owner] = 0
+                }
+                foreach ($d in $owned) {
+                    $perOwner[$owner] = [int]$perOwner[$owner] + 1
+                    $rawId = Get-InUseMember $d "id"
+                    $did = ""
+                    if ($rawId) { $did = ([string]$rawId).Trim().ToLowerInvariant() }
+                    $dname = [string](Get-InUseMember $d "name")
+                    if (-not $dname) { $dname = [string]$rawId }
+                    if (-not $dname) { $dname = "?" }
+                    $path = [string](Get-InUseMember $d "namePath")
+                    if ($path -and $dname.StartsWith($path + "/", [System.StringComparison]::Ordinal)) {
+                        $dname = $dname.Substring($path.Length + 1)
+                    }
+                    $pending = [System.Collections.Generic.List[object]]::new()
+                    $ek = Get-InUseMember $d "entryKeys"
+                    if (Test-MatMapping $ek) {
+                        foreach ($item in (Get-MatJsonArray $ek "resource")) {
+                            if (-not (Test-MatMapping $item)) { continue }
+                            $pname = Get-InUseMember $item "name"
+                            if (-not $pname) { continue }
+                            $pending.Add(@{
+                                Name     = [string]$pname
+                                Adapter  = [string](Get-InUseMember $item "adapterKindKey")
+                                Resource = [string](Get-InUseMember $item "resourceKindKey")
+                            })
+                        }
+                    }
+                    $updated = Get-InUseMember $d "lastUpdateTime"
+                    if (-not (Test-InUseWhole $updated)) { $updated = $null }
+                    $dashboards.Add(@{
+                        Id = $did; Name = $dname; Owner = $owner; Obj = $d; Text = $null
+                        Unbuilt = [bool](Test-MatIncomplete $d); UpdatedMs = $updated
+                        Pending = $pending.ToArray()
+                    })
+                }
+            }
+        }
+        if (-not $fail) {
+            $total = Get-InUseMember $cfg "dashboards"
+            if (-not (Test-InUseWhole $total)) {
+                $fail = "configuration.json does not say how many dashboards it exported"
+            } elseif ($total -ne $dashboards.Count) {
+                $fail = "configuration.json counts $total dashboard(s) and the zip holds $($dashboards.Count)"
+            }
+        }
+        if (-not $fail) {
+            foreach ($row in (Get-MatJsonArray $cfg "dashboardsByOwner")) {
+                if (-not (Test-MatMapping $row)) { continue }
+                $owner = ([string](Get-InUseMember $row "owner")).Trim().ToLowerInvariant()
+                $want = Get-InUseMember $row "count"
+                $have = 0
+                if ($perOwner.ContainsKey($owner)) { $have = [int]$perOwner[$owner] }
+                if (-not (Test-InUseWhole $want) -or $have -ne $want) {
+                    $fail = ("configuration.json counts $want dashboard(s) for " +
+                        "owner $owner and the zip holds $have (an " +
+                        "exporter that cannot read one dashboard drops every dashboard " +
+                        "of its owner)")
+                    break
+                }
+            }
+        }
+        if (-not $fail) {
+            $xml = ""
+            $repEntry = $outer.GetEntry("reports.zip")
+            if ($null -ne $repEntry) {
+                try {
+                    $xml = Read-InUseInnerZipText -OuterEntry $repEntry -InnerName "content.xml"
+                } catch {
+                    $fail = "reports.zip does not read ($($_.Exception.Message))"
+                }
+            }
+        }
+        if (-not $fail) {
+            $opts = [System.Text.RegularExpressions.RegexOptions]::Singleline
+            foreach ($m in [regex]::Matches($xml, '<ReportDef\b[^>]*>.*?</ReportDef>', $opts)) {
+                $block = $m.Value
+                $rid = ""
+                $im = [regex]::Match($block, '<ReportDef\b[^>]*?\bid="([^"]*)"')
+                if ($im.Success) { $rid = $im.Groups[1].Value.Trim().ToLowerInvariant() }
+                $rname = ""
+                $tm = [regex]::Match($block, '<Title\b[^>]*>(.*?)</Title>', $opts)
+                if ($tm.Success) { $rname = ConvertFrom-InUseXmlText $tm.Groups[1].Value }
+                if (-not $rname) { $rname = $rid }
+                if (-not $rname) { $rname = "?" }
+                $reports.Add(@{ Id = $rid; Name = $rname; Text = $block.ToLowerInvariant() })
+            }
+            # Required like the dashboard count: an export that asked for
+            # report definitions always has the product's own, so no count
+            # means the reports were not exported, not that there are none.
+            $wantReports = Get-InUseMember $cfg "reports"
+            if (-not (Test-InUseWhole $wantReports)) {
+                $fail = "configuration.json does not say how many reports it exported"
+            } elseif ($wantReports -ne $reports.Count) {
+                $fail = "configuration.json counts $wantReports report(s) and the zip holds $($reports.Count)"
+            }
+        }
+    } finally {
+        if ($null -ne $outer) { $outer.Dispose() }
+    }
+    if ($fail) { throw "$prefix$fail" }
+    return @{ Dashboards = $dashboards.ToArray(); Reports = $reports.ToArray(); Owners = $owners; NowMs = $null }
+}
+
+function Get-InUseDashboardText {
+    param($Dashboard)
+    # The dashboard's JSON lower-cased, made once (an id is searched in it).
+    if ($null -eq $Dashboard.Text) {
+        $Dashboard.Text = ($Dashboard.Obj | ConvertTo-Json -Depth 100 -Compress).ToLowerInvariant()
+    }
+    return $Dashboard.Text
+}
+
+function Get-InUseViewReferrers {
+    param($Data, [string]$ViewId, $SkipIds)
+    # install.py _inuse_view_referrers: dashboards and reports that carry
+    # $ViewId, as "dashboard '<name>'" / "report '<name>'"; ids in $SkipIds
+    # (what this run removes) are not referrers.
+    $out = [System.Collections.Generic.List[string]]::new()
+    $needle = ([string]$ViewId).Trim().ToLowerInvariant()
+    if (-not $needle) { return ,$out.ToArray() }
+    # An owner whose whole file does not hold the id has no referrer; only
+    # the others have their dashboards looked at one by one.
+    $hitOwners = New-OrdinalTable
+    foreach ($o in $Data.Owners.Keys) {
+        if ($Data.Owners[$o].Raw.Contains($needle)) { $hitOwners[$o] = $true }
+    }
+    foreach ($d in $Data.Dashboards) {
+        if (-not $hitOwners.ContainsKey($d.Owner) -or $SkipIds.ContainsKey($d.Id)) { continue }
+        if ((Get-InUseDashboardText $d).Contains($needle)) { $out.Add("dashboard '$($d.Name)'") }
+    }
+    foreach ($r in $Data.Reports) {
+        if ($SkipIds.ContainsKey($r.Id)) { continue }
+        if ($r.Text.Contains($needle)) { $out.Add("report '$($r.Name)'") }
+    }
+    return ,$out.ToArray()
+}
+
+function Get-InUseUnbuilt {
+    param($Data, $SkipIds, $NowMs)
+    # install.py _inuse_unbuilt: @{ Recent; Stalled } names of the unbuilt
+    # dashboards this run does not remove.  Recent: last updated within
+    # $script:InUseBuildWindowS of $NowMs, or either time unknown.
+    $recent = [System.Collections.Generic.List[string]]::new()
+    $stalled = [System.Collections.Generic.List[string]]::new()
+    foreach ($d in $Data.Dashboards) {
+        if (-not $d.Unbuilt -or $SkipIds.ContainsKey($d.Id)) { continue }
+        if ($null -eq $NowMs -or $null -eq $d.UpdatedMs -or
+                (([long]$NowMs - [long]$d.UpdatedMs) -lt ([long]$script:InUseBuildWindowS * 1000))) {
+            $recent.Add($d.Name)
+        } else {
+            $stalled.Add($d.Name)
+        }
+    }
+    return @{ Recent = $recent.ToArray(); Stalled = $stalled.ToArray() }
+}
+
+function Test-InUseSameKind {
+    param($Kind, [string]$Adapter, [string]$Resource)
+    # install.py _inuse_same_kind: an unknown side matches.
+    if ($null -eq $Kind -or -not $Kind[0] -or -not $Kind[1] -or -not $Adapter -or -not $Resource) { return $true }
+    return ($Adapter -ceq [string]$Kind[0] -and $Resource -ceq [string]$Kind[1])
+}
+
+function Get-InUseGroupDashboards {
+    param($Data, [string]$GroupName, $SkipIds, $Kind = $null)
+    # install.py _inuse_group_dashboards: dashboards bound to the custom
+    # group: a built one carries the export token of that resource, an
+    # unbuilt one lists it among the resources it waits to bind.
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($d in $Data.Dashboards) {
+        if ($SkipIds.ContainsKey($d.Id)) { continue }
+        $hit = $false
+        if ($d.Unbuilt) {
+            foreach ($p in $d.Pending) {
+                if ($p.Name -ceq $GroupName -and (Test-InUseSameKind $Kind $p.Adapter $p.Resource)) { $hit = $true; break }
+            }
+        } else {
+            $tokens = $Data.Owners[$d.Owner].Tokens
+            if ($tokens.ContainsKey($GroupName)) {
+                foreach ($t in $tokens[$GroupName]) {
+                    if (-not (Test-InUseSameKind $Kind $t.Adapter $t.Resource)) { continue }
+                    if ((Get-InUseDashboardText $d).Contains($t.Token)) { $hit = $true; break }
+                }
+            }
+        }
+        if ($hit) { $out.Add("dashboard '$($d.Name)'") }
+    }
+    return ,$out.ToArray()
+}
+
+function Test-InUseMentions {
+    param($Value, $Needles)
+    # install.py _inuse_mentions: any string anywhere in $Value equals one
+    # of $Needles.
+    if ($Value -is [string]) { return $Needles.ContainsKey($Value) }
+    if ($null -eq $Value) { return $false }
+    if (Test-MatMapping $Value) {
+        foreach ($m in (Get-MatMembers $Value)) {
+            if (Test-InUseMentions $m[1] $Needles) { return $true }
+        }
+        return $false
+    }
+    if ($Value -is [System.Array] -or $Value -is [System.Collections.IList]) {
+        foreach ($v in $Value) {
+            if (Test-InUseMentions $v $Needles) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-InUseGroupRestReferrers {
+    param($Groups, $Policies, [string]$GroupId, [string]$GroupName, $Removing)
+    # install.py _inuse_group_rest_referrers: the policy assigned to the
+    # group, and every other custom group (not in $Removing) whose membership
+    # definition names it or its id.
+    $out = [System.Collections.Generic.List[string]]::new()
+    $gid = $GroupId.Trim().ToLowerInvariant()
+    $needles = New-OrdinalTable
+    $needles[$GroupName] = $true; $needles[$gid] = $true; $needles[$GroupId] = $true
+    foreach ($g in $Groups) {
+        $thisId = ([string](Get-PropValue $g "id")).Trim().ToLowerInvariant()
+        $name = [string](Get-PropValue (Get-PropValue $g "resourceKey") "name")
+        if ($thisId -ceq $gid) {
+            $policyId = Get-PropValue $g "policy"
+            if ($policyId) {
+                $policyName = [string]$policyId
+                if ($Policies.ContainsKey([string]$policyId)) { $policyName = [string]$Policies[[string]$policyId] }
+                $out.Add("policy '$policyName'")
+            }
+            continue
+        }
+        if ($Removing.ContainsKey($name)) { continue }
+        if (Test-InUseMentions (Get-InUseMember $g "membershipDefinition") $needles) {
+            $out.Add("custom group '$name'")
+        }
+    }
+    return ,$out.ToArray()
+}
+
+function Get-InUseGroupKind {
+    param($Groups, [string]$GroupId)
+    $gid = $GroupId.Trim().ToLowerInvariant()
+    foreach ($g in $Groups) {
+        if (([string](Get-PropValue $g "id")).Trim().ToLowerInvariant() -ceq $gid) {
+            $key = Get-PropValue $g "resourceKey"
+            return @([string](Get-PropValue $key "adapterKindKey"), [string](Get-PropValue $key "resourceKindKey"))
+        }
+    }
+    return $null
+}
+
+function Get-CustomGroupsWithPolicy {
+    # Every custom group, each with the id of the policy assigned to it under
+    # "policy" when one is (GET /api/resources/groups?includePolicy=true;
+    # without the parameter, and on the by-id GET, the field is absent:
+    # measured 8.18.7, 9.0.2, 9.1.1).  Throws on any answer that is not a 200.
+    $out = [System.Collections.Generic.List[object]]::new()
+    $page = 0; $pageSize = 1000; $seen = 0
+    while ($true) {
+        $r = Invoke-Api -Method GET -Path "/api/resources/groups" `
+            -Query @{ includePolicy = "true"; page = "$page"; pageSize = "$pageSize" }
+        $sc = Get-StatusCode $r
+        if ($sc -ne 200) { throw "custom group list answered HTTP $sc" }
+        if ($null -eq $r -or $null -eq (Get-InUseMember $r "groups")) {
+            throw "custom group list answer has no 'groups' list"
+        }
+        $groups = Get-PropList $r "groups"
+        foreach ($g in $groups) { if ($null -ne $g) { $out.Add($g) } }
+        $seen += $groups.Count
+        # By rows collected, not by page arithmetic: a server that returns
+        # fewer rows per page than asked must not read as whole.
+        $total = Get-PageTotalCount $r
+        if ($total -le 0 -or $seen -ge $total) { break }
+        if ($groups.Count -eq 0) { throw "custom group list ended at $seen of $total group(s)" }
+        $page++
+    }
+    return ,$out.ToArray()
+}
+
+function Get-PolicyNames {
+    # policy id -> name (GET /api/policies).  Throws on any answer that is
+    # not a 200 with a policySummaries list.
+    $r = Invoke-Api -Method GET -Path "/api/policies"
+    $sc = Get-StatusCode $r
+    if ($sc -ne 200) { throw "policy list answered HTTP $sc" }
+    if ($null -eq $r -or $null -eq (Get-InUseMember $r "policySummaries")) {
+        throw "policy list answer has no 'policySummaries' list"
+    }
+    $out = New-OrdinalTable
+    foreach ($p in (Get-PropList $r "policySummaries")) {
+        $id = Get-PropValue $p "id"
+        if (-not $id) { continue }
+        $name = Get-PropValue $p "name"
+        if (-not $name) { $name = $id }
+        $out[[string]$id] = [string]$name
+    }
+    return $out
+}
+
+function Get-ServerTimeMs {
+    # The instance's clock as epoch ms, from the Date header of
+    # GET /api/versions/current; $null when it cannot be read.
+    try {
+        $params = @{
+            Method          = "GET"
+            Uri             = "$script:BaseUrl/api/versions/current"
+            Headers         = @{ "Accept" = "application/json"
+                                 "Authorization" = "vRealizeOpsToken $script:Token" }
+            UseBasicParsing = $true
+        }
+        if ($SkipSslVerify -and $PSVersionTable.PSVersion.Major -ge 6) { $params["SkipCertificateCheck"] = $true }
+        $r = Invoke-WebRequest @params
+        $date = $r.Headers["Date"]
+        if ($date -is [System.Array]) { $date = if ($date.Count -gt 0) { [string]$date[0] } else { $null } }
+        return (ConvertFrom-HttpDate $date)
+    } catch {
+        return $null
+    }
+}
+
+function Get-InUseSkipIds($Ctx) {
+    # Dashboard ids this run has verified gone (re-listed after the delete).
+    # Nothing is excused for being listed for removal.
+    $skip = New-OrdinalTable
+    $set = $Ctx["GoneIds"]
+    if ($null -ne $set) { foreach ($k in $set.Keys) { $skip[[string]$k] = $true } }
+    return $skip
+}
+
+function Get-InUseData {
+    param($Ctx, $ListedDashboards = $null)
+    # install.py _inuse_data: the export for this bundle's in-use checks,
+    # taken once per bundle.  Every dashboard in $ListedDashboards (the UI
+    # listing) must be in it.  Throws on any doubt; the caller leaves the
+    # objects in place.
+    $data = $Ctx["InUseData"]
+    if ($null -eq $data) {
+        $zip = Export-ContentZip -Scope $script:InUseExportScope -ContentTypes $script:InUseExportTypes `
+            -Label "in-use check export" -TimeoutSeconds $script:InUseExportTimeoutS
+        $data = Read-InUseExport -ZipBytes $zip
+        $data.NowMs = Get-ServerTimeMs
+        $Ctx["InUseData"] = $data
+    }
+    if ($null -ne $ListedDashboards) {
+        $have = New-OrdinalTable
+        foreach ($d in $data.Dashboards) { $have[$d.Id] = $true }
+        $missing = [System.Collections.Generic.List[string]]::new()
+        foreach ($d in $ListedDashboards) {
+            $id = [string](Get-PropValue $d "id")
+            if (-not $id) { continue }
+            if (-not $have.ContainsKey($id.Trim().ToLowerInvariant())) {
+                $n = [string](Get-PropValue $d "name")
+                if (-not $n) { $n = $id }
+                $missing.Add($n)
+            }
+        }
+        if ($missing.Count -gt 0) {
+            $shown = @($missing | Select-Object -First 3) -join ", "
+            $more = ""
+            if ($missing.Count -gt 3) { $more = ", ..." }
+            throw ("the content export is not whole: $($missing.Count) dashboard(s) " +
+                "the UI lists are not in it ($shown$more)")
+        }
+    }
+    return $data
+}
+
+function Get-InUseUncheckedReason {
+    param([string]$Detail)
+    return ("the in-use check could not be completed ($(ConvertTo-OneLine $Detail)), so nothing " +
+        "shows it is unused; run the uninstall again, or $($script:InUseForceHint)")
+}
+
+function Get-InUseViewBlocks {
+    param($Ctx, $Found)
+    # install.py _inuse_view_blocks: view name -> why it is left, for the
+    # views in $Found (@{ Name; Id } each) that must not be deleted.  Empty
+    # with -Force.
+    $out = New-OrdinalTable
+    $count = 0
+    foreach ($f in $Found) { $count++ }
+    if ($Ctx.Force -or $count -eq 0) { return $out }
+    $data = $null
+    try {
+        $listed = @(Get-AllDashboards -Strict)
+        $data = Get-InUseData -Ctx $Ctx -ListedDashboards $listed
+    } catch {
+        $why = Get-InUseUncheckedReason $_.Exception.Message
+        foreach ($f in $Found) { $out[$f.Name] = $why }
+        return $out
+    }
+    $skip = Get-InUseSkipIds $Ctx
+    $unbuilt = Get-InUseUnbuilt -Data $data -SkipIds $skip -NowMs $data.NowMs
+    if ($unbuilt.Recent.Count -gt 0) {
+        $why = ("$($unbuilt.Recent.Count) dashboard(s) imported in the last " +
+            "$([int]($script:InUseBuildWindowS / 60)) minutes have not finished building " +
+            "($(Get-MatQuoted $unbuilt.Recent)), and the views an unbuilt dashboard uses cannot be " +
+            "read; run the uninstall again once they have built (about 12 minutes " +
+            "after an import, or open each once in the UI), or $($script:InUseForceHint)")
+        foreach ($f in $Found) { $out[$f.Name] = $why }
+        return $out
+    }
+    if ($unbuilt.Stalled.Count -gt 0) {
+        Write-Host ("  NOTE  in-use check: $($unbuilt.Stalled.Count) dashboard(s) never finished building " +
+            "and cannot be read ($(Get-MatQuoted $unbuilt.Stalled)); a view one of them uses is " +
+            "not detected")
+    }
+    foreach ($f in $Found) {
+        $users = Get-InUseViewReferrers -Data $data -ViewId $f.Id -SkipIds $skip
+        if ($users.Count -gt 0) {
+            $out[$f.Name] = ("still used by $($users -join ', '), which this uninstall does not " +
+                "remove; $($script:InUseForceHint)")
+        }
+    }
+    return $out
+}
+
+function Get-InUseGroupBlocks {
+    param($Ctx, $Found)
+    # install.py _inuse_group_blocks: group name -> why it is left, for the
+    # custom groups in $Found (@{ Name; Id } each).  Empty with -Force.
+    $out = New-OrdinalTable
+    $count = 0
+    foreach ($f in $Found) { $count++ }
+    if ($Ctx.Force -or $count -eq 0) { return $out }
+    $groups = $null; $policies = $null; $data = $null
+    try {
+        $groups = Get-CustomGroupsWithPolicy
+        $policies = Get-PolicyNames
+        $data = Get-InUseData -Ctx $Ctx
+    } catch {
+        $why = Get-InUseUncheckedReason $_.Exception.Message
+        foreach ($f in $Found) { $out[$f.Name] = $why }
+        return $out
+    }
+    $skip = Get-InUseSkipIds $Ctx
+    $removing = New-OrdinalTable
+    foreach ($f in $Found) { $removing[$f.Name] = $true }
+    # To a fixpoint: a group that is left stops being "removed by this run",
+    # so a group its rules name is then still in use, and is left too.
+    # Repeated until a round leaves no further group.
+    $changed = $true
+    while ($changed) {
+        $changed = $false
+        foreach ($f in $Found) {
+            if ($out.ContainsKey($f.Name)) { continue }
+            $users = [System.Collections.Generic.List[string]]::new()
+            foreach ($u in (Get-InUseGroupRestReferrers -Groups $groups -Policies $policies `
+                    -GroupId $f.Id -GroupName $f.Name -Removing $removing)) { $users.Add($u) }
+            foreach ($u in (Get-InUseGroupDashboards -Data $data -GroupName $f.Name -SkipIds $skip `
+                    -Kind (Get-InUseGroupKind $groups $f.Id))) { $users.Add($u) }
+            if ($users.Count -gt 0) {
+                $out[$f.Name] = ("still used by $($users -join ', '), which this uninstall does not " +
+                    "remove; $($script:InUseForceHint)")
+                $removing.Remove($f.Name)
+                $changed = $true
+            }
+        }
+    }
+    return $out
+}
+
 function Install-Alerts($Ctx) {
-    $alertFile = Join-Path $Ctx.BundleDir $Ctx.Manifest.content.alerts.file
-    $alerts = Load-JsonFile $alertFile
+    # Install the bundle's recommendations (content zip), then each alert
+    # with its recommendations attached, then read each attachment back
+    # (issue #393; install.py _install_alerts, the order and checks of
+    # vcfcf_alerts.sync.sync_alerts).  The bundle owns the attachment: the PUT
+    # replaces it with exactly the map sent, so a recommendation attached on
+    # the instance that the bundle does not name is detached, and said so.
+    $alerts = @()
+    $alertEntry = Get-PropValue (Get-PropValue $Ctx.Manifest "content") "alerts"
+    $alertRel = Get-PropValue $alertEntry "file"
+    if ($alertRel) {
+        # One assignment, then @(): Windows PowerShell 5.1 emits a top-level
+        # JSON array as one object, which @() around the call would wrap whole.
+        $loaded = Load-JsonFile (Join-Path $Ctx.BundleDir $alertRel)
+        if ($null -ne $loaded) { $alerts = @($loaded) }
+    }
+    $recs = Get-BundleRecommendations $Ctx
+    $knownKeys = New-OrdinalTable
+    foreach ($r in $recs) { $knownKeys[[string](Get-PropValue $r "key")] = $true }
 
     # Build symptom name -> id map
     $symptomMap = @{}
@@ -5445,20 +6715,66 @@ function Install-Alerts($Ctx) {
         $page++
     } while (($page * $pageSize) -lt $total)
 
+    # Every alert's body is built before anything is imported: an alert that
+    # cannot be sent (a symptom not on the instance) is refused here, and a
+    # recommendation only refused alerts use is not imported, so a refused
+    # alert leaves nothing behind.
+    $wires = New-OrdinalTable
+    $maps = New-OrdinalTable
+    $refs = New-OrdinalTable
+    $bundleAlertNames = New-OrdinalTable
     foreach ($alertData in $alerts) {
-        $name = $alertData.name
+        $name = [string]$alertData.name
+        $bundleAlertNames[$name] = $true
+        $refKeys = [System.Collections.Generic.List[string]]::new()
+        foreach ($ref in (Get-PropList $alertData "recommendations")) {
+            $k = Get-PropValue $ref "key"
+            if ($k -is [string] -and $knownKeys.ContainsKey($k)) { $refKeys.Add($k) }
+        }
+        $refs[$name] = $refKeys.ToArray()
         # Build wire format with resolved symptom IDs
+        $wire = $null
+        $pmap = $null
         try {
             $wire = ConvertTo-AlertWire -AlertData $alertData -SymptomMap $symptomMap
+            $pmap = Get-AlertPriorityMap -AlertData $alertData -KnownKeys $knownKeys
         } catch {
-            $warn = "Alert '$name' wire conversion failed: $($_.Exception.Message)"
-            Write-Warn $warn
-            $Ctx.Warnings.Add($warn)
+            Add-InstallFailure $Ctx "Alert '$name' wire conversion failed: $($_.Exception.Message)"
             continue
         }
         if (-not $wire) {
             Write-Warn "Alert '$name': could not resolve symptom references"
             $Ctx.Warnings.Add("Alert '$name': symptom resolution failed")
+            continue
+        }
+        if ($pmap.Count -gt 0) { $wire.states[0]["recommendationPriorityMap"] = $pmap }
+        $wires[$name] = $wire
+        $maps[$name] = $pmap
+    }
+
+    $split = Get-RecsDropRefusedOnly -Recs $recs -Refs $refs -Sendable $wires
+    foreach ($sk in $split.Skipped) {
+        $users = @($sk.Users)
+        $verb = "use"; $they = "they are"
+        if ($users.Count -eq 1) { $verb = "uses"; $they = "it is" }
+        Write-Warn ("Recommendation '$(Get-PropValue $sk.Rec "name")' ($(Get-PropValue $sk.Rec "key")) not imported: only " +
+            "$($users -join ', ') $verb it, and $they not installed (above)")
+    }
+    $notInstalled = New-OrdinalTable
+    if (@($split.Keep).Count -gt 0) {
+        $notInstalled = Install-Recommendations -Ctx $Ctx -Recs $split.Keep -BundleAlertNames $bundleAlertNames
+    }
+
+    foreach ($alertData in $alerts) {
+        $name = [string]$alertData.name
+        if (-not $wires.ContainsKey($name)) { continue }   # refused above
+        $wire = $wires[$name]
+        $want = $maps[$name]
+        $blocked = [string[]]@($want.Keys | Where-Object { $notInstalled.ContainsKey($_) })
+        if ($blocked.Count -gt 0) {
+            [Array]::Sort($blocked, [System.StringComparer]::Ordinal)
+            Add-InstallFailure $Ctx ("Alert '$name' not installed: recommendation(s) $($blocked -join ', ') " +
+                "did not install")
             continue
         }
 
@@ -5480,13 +6796,57 @@ function Install-Alerts($Ctx) {
             $page++
         } while (($page * 1000) -lt $total)
 
+        $alertId = $null
         if ($existing) {
-            $wire | Add-Member -NotePropertyName "id" -NotePropertyValue (Get-PropValue $existing "id") -Force
-            $r = Invoke-Api -Method PUT -Path "/api/alertdefinitions" -Body $wire
+            $wire["id"] = Get-PropValue $existing "id"
+            $r = Invoke-ApiText -Method PUT -Path "/api/alertdefinitions" -Body $wire
+            if ($r.Status -ne 200) {
+                Add-InstallFailure $Ctx "Alert update failed for '$name' ($($r.Status)): $($r.Text)"
+                continue
+            }
+            $alertId = Get-PropValue $existing "id"
             Write-Ok "Updated: $name"
+            # Assigned first: the function returns its array whole, and a
+            # pipeline straight off the call would see one object.
+            $attached = Get-AttachedRecommendationKeys $existing
+            $detached = [string[]]@($attached | Where-Object { -not $want.Contains($_) })
+            [Array]::Sort($detached, [System.StringComparer]::Ordinal)
+            foreach ($key in $detached) {
+                $note = ("Alert '$name': recommendation $key was attached on the instance " +
+                    "and is not in this bundle; the update detached it")
+                Write-Warn $note
+                if ($null -ne $Ctx["Advisories"]) { $Ctx.Advisories.Add($note) }
+            }
         } else {
-            $r = Invoke-Api -Method POST -Path "/api/alertdefinitions" -Body $wire
+            $r = Invoke-ApiText -Method POST -Path "/api/alertdefinitions" -Body $wire
+            if ($r.Status -ne 200 -and $r.Status -ne 201) {
+                Add-InstallFailure $Ctx "Alert create failed for '$name' ($($r.Status)): $($r.Text)"
+                continue
+            }
+            try { $alertId = Get-PropValue ($r.Text | ConvertFrom-Json) "id" } catch { $alertId = $null }
             Write-Ok "Created: $name"
+        }
+
+        if (@($recs).Count -eq 0) { continue }   # a bundle without recommendations: nothing to read back
+        # The attachment is what the instance says it is, not what was sent.
+        if (-not $alertId) {
+            Add-InstallFailure $Ctx ("Alert '$name': the answer carries no id, so its recommendations " +
+                "cannot be read back")
+            continue
+        }
+        $r = Invoke-ApiText -Method GET -Path "/api/alertdefinitions/$alertId"
+        if ($r.Status -ne 200) {
+            Add-InstallFailure $Ctx ("Alert '$name': the read-back answered HTTP $($r.Status), so its " +
+                "recommendations are not confirmed")
+            continue
+        }
+        $readBack = $null
+        try { $readBack = $r.Text | ConvertFrom-Json } catch { $readBack = $null }
+        $mismatch = Get-PriorityMapMismatch -Sent $want -Alert $readBack
+        if ($mismatch) {
+            Add-InstallFailure $Ctx "Alert '${name}': $mismatch"
+        } elseif ($want.Count -gt 0) {
+            Write-Ok "Recommendations attached to ${name}: $($want.Count)"
         }
     }
 }
@@ -5830,7 +7190,10 @@ function Uninstall-Dashboards($Ctx) {
         $Ctx.Warnings.Add($warn)
         return
     }
-    foreach ($d in $res.Deleted) { Write-OkRemoved $Ctx "Deleted (gone from the listing): $($d.name)" }
+    foreach ($d in $res.Deleted) {
+        Write-OkRemoved $Ctx "Deleted (gone from the listing): $($d.name)"
+        if ($null -ne $Ctx["GoneIds"]) { $Ctx["GoneIds"][([string]$d.id).Trim().ToLowerInvariant()] = $true }
+    }
     foreach ($e in $res.Remaining) {
         $eOwner = [string](Get-PropValue $e "owner")
         $why = [string](Get-DashboardDeleteBlockers -Entry $e -SessionUser $sessionUser)
@@ -5883,7 +7246,7 @@ function Get-UninstallAbsentLine([int]$Removed, [int]$NotFound) {
 
 # An uninstall warning that says the item was already absent (every
 # "<Type> not found: <name>" line the uninstall functions add).
-$script:NotFoundPattern = '^(?:Symptom|Alert|Dashboard|View|Report|Super metric|Custom group) not found: '
+$script:NotFoundPattern = '^(?:Symptom|Alert|Recommendation|Dashboard|View|Report|Super metric|Custom group) not found: '
 
 function Uninstall-Views($Ctx) {
     $names = $Ctx.Names
@@ -5901,11 +7264,25 @@ function Uninstall-Views($Ctx) {
         $vname = Get-PropValue $v "name"
         if ($vname -and $vid) { $viewByName[$vname] = @{ Id = $vid; Name = $vname } }
     }
+    $found = [System.Collections.Generic.List[object]]::new()
     foreach ($name in $names) {
         $entry = $viewByName[$name]
         if (-not $entry) {
             Write-Warn "View not found (already removed?): $name"
             $Ctx.Warnings.Add("View not found: $name")
+            continue
+        }
+        $found.Add(@{ Name = [string]$name; Id = [string]$entry.Id })
+    }
+    # Issue #396: a view a dashboard or report outside this uninstall still
+    # uses is left, the referrers named (exit 3); so is every view when the
+    # check itself cannot be completed.
+    $blocks = Get-InUseViewBlocks -Ctx $Ctx -Found $found
+    foreach ($f in $found) {
+        $name = $f.Name
+        $entry = $viewByName[$name]
+        if ($blocks.ContainsKey($name)) {
+            Write-Kept $Ctx "View '$name': $($blocks[$name])"
             continue
         }
         try {
@@ -5941,7 +7318,13 @@ function Uninstall-Reports($Ctx) {
     if ($toDelete.Count -gt 0) {
         try {
             Remove-Reports -Reports $toDelete
-            foreach ($r in $toDelete) { Write-OkRemoved $Ctx "Deleted: $($r.Name)" }
+            foreach ($r in $toDelete) {
+                Write-OkRemoved $Ctx "Deleted: $($r.Name)"
+            }
+            # Not recorded as gone for the in-use check: the batch delete's
+            # answer is not a re-listing.  A report that is really gone is
+            # not in the export taken afterwards; one that is still there
+            # must count as a referrer.
         } catch {
             $warn = "Report batch delete failed: $_"
             Write-Warn $warn
@@ -5978,11 +7361,24 @@ function Uninstall-Supermetrics($Ctx) {
 function Uninstall-CustomGroups($Ctx) {
     $names = $Ctx.Names
     $cgIds = Find-CustomGroupIds -Names $names
+    $found = [System.Collections.Generic.List[object]]::new()
     foreach ($name in $names) {
         $cgId = $cgIds[$name]
         if (-not $cgId) {
             Write-Warn "Custom group not found (already removed?): $name"
             $Ctx.Warnings.Add("Custom group not found: $name")
+            continue
+        }
+        $found.Add(@{ Name = [string]$name; Id = [string]$cgId })
+    }
+    # Issue #396: a group a policy, a dashboard or another custom group
+    # outside this uninstall still uses is left, the referrers named.
+    $blocks = Get-InUseGroupBlocks -Ctx $Ctx -Found $found
+    foreach ($f in $found) {
+        $name = $f.Name
+        $cgId = $f.Id
+        if ($blocks.ContainsKey($name)) {
+            Write-Kept $Ctx "Custom group '$name': $($blocks[$name])"
             continue
         }
         $sc = Remove-CustomGroup -GroupId $cgId
@@ -6052,14 +7448,25 @@ function Invoke-InstallBundle {
     return $warnings
 }
 
+# The content types that can use a view or a custom group.  A run removes
+# these for EVERY selected bundle before it checks any view or custom group
+# for use (issue #396): a dashboard of a later bundle is excused as a
+# referrer only by being gone, never by being listed for removal (its delete
+# can be refused, and the view it shows would already be deleted).
+$script:UninstallReferrerTypes = @("dashboards", "reports")
+
 function Invoke-UninstallBundle {
-    param($Bundle, $GlobalCtx, [ref]$Step, $TotalSteps)
+    param($Bundle, $GlobalCtx, [ref]$Step, $TotalSteps, [string]$Phase = "")
+    # install.py _uninstall_one_bundle.  -Phase "referrers" runs only the
+    # dashboard and report steps, "rest" every other step, "" all in order.
     $manifest = $Bundle.Manifest
     $bname = Get-BundleDisplayName $Bundle
 
     $active = @($script:ContentRegistry | Where-Object {
         $_.UninstallFn -ne $null -and $_.UninstallOrder -ne $null -and
-        (@(Get-BundleUninstallNames -Bundle $Bundle -ContentType $_.ContentType).Count -gt 0)
+        (@(Get-BundleUninstallNames -Bundle $Bundle -ContentType $_.ContentType).Count -gt 0) -and
+        ($Phase -eq "" -or
+            (($script:UninstallReferrerTypes -ccontains $_.ContentType) -eq ($Phase -eq "referrers")))
     } | Sort-Object { $_.UninstallOrder })
 
     $warnings = [System.Collections.Generic.List[string]]::new()
@@ -6076,6 +7483,17 @@ function Invoke-UninstallBundle {
         Names     = @()
         Removed   = $removed
     }
+    # Shared with the global ctx, like Removed: what was deliberately left
+    # (exit 3), and the dashboard ids this run has verified gone (the in-use
+    # check does not count them as referrers).
+    foreach ($shared in @("Kept", "GoneIds")) {
+        if ($null -ne $GlobalCtx -and $GlobalCtx -is [System.Collections.IDictionary] -and
+                $null -ne $GlobalCtx[$shared]) {
+            $ctx[$shared] = $GlobalCtx[$shared]
+        }
+    }
+    if ($null -eq $ctx["Kept"]) { $ctx["Kept"] = [System.Collections.Generic.List[string]]::new() }
+    if ($null -eq $ctx["GoneIds"]) { $ctx["GoneIds"] = New-OrdinalTable }
 
     foreach ($entry in $active) {
         $names = @(Get-BundleUninstallNames -Bundle $Bundle -ContentType $entry.ContentType)
@@ -6280,7 +7698,7 @@ function Invoke-Uninstall {
 
     Write-Host ""
     Write-Host "Uninstalling $($SelectedBundles.Count) bundle(s) from $($script:OpsHost)..."
-    if ($Force) { Write-Host "(-Force: skipping dependency checks)" }
+    if ($Force) { Write-Host "(-Force: views and custom groups are deleted without the in-use check)" }
     Write-Host "Content to remove:"
     foreach ($b in $SelectedBundles) {
         $bname = Get-BundleDisplayName $b
@@ -6324,22 +7742,50 @@ function Invoke-Uninstall {
         Write-Ok "UI session established"
     }
 
-    $globalCtx = @{ Force = $Force; Removed = [System.Collections.Generic.List[string]]::new() }
+    $globalCtx = @{
+        Force   = $Force
+        Removed = [System.Collections.Generic.List[string]]::new()
+        # Every item deliberately left on the instance (exit 3).
+        Kept    = [System.Collections.Generic.List[string]]::new()
+        # Dashboard ids this run has verified gone (in-use check).
+        GoneIds = (New-OrdinalTable)
+    }
     $stepRef = [ref]$step
-    foreach ($b in $SelectedBundles) {
-        $warnings = Invoke-UninstallBundle -Bundle $b -GlobalCtx $globalCtx -Step $stepRef -TotalSteps $TOTAL
-        $step = $stepRef.Value
-        foreach ($w in $warnings) { $allWarnings.Add($w) }
+    # Everything from the login on runs under try/finally: an open /ui/
+    # session holds the account's slot (the next login answers
+    # concurrentSessionDetected), so every way out, an unhandled error, a
+    # fatal exit and Ctrl-C included, logs out and says how that went.
+    try {
+        # Every bundle's dashboards and reports first, then everything
+        # else: see $script:UninstallReferrerTypes.
+        foreach ($phase in @("referrers", "rest")) {
+            foreach ($b in $SelectedBundles) {
+                $warnings = Invoke-UninstallBundle -Bundle $b -GlobalCtx $globalCtx -Step $stepRef `
+                    -TotalSteps $TOTAL -Phase $phase
+                $step = $stepRef.Value
+                foreach ($w in $warnings) { $allWarnings.Add($w) }
+            }
+        }
+    } finally {
+        if ($needUi) {
+            # Always the last step, also when an error cut the deletes short.
+            Write-Step $TOTAL $TOTAL "Closing UI session..."
+            Write-UiLogoutResult (Stop-UISession)
+        }
     }
 
-    if ($needUi) {
-        $step++
-        Write-Step $step $TOTAL "Closing UI session..."
-        Stop-UISession
-        Write-Ok "UI session closed"
-    }
-
+    $kept = $globalCtx.Kept
+    $failures = @($allWarnings | Where-Object { $_ -cnotmatch $script:NotFoundPattern })
     Write-Host ""
+    if ($kept.Count -gt 0 -and $failures.Count -eq 0) {
+        # Nothing failed, but something listed is still there on purpose.
+        $lead = ""
+        if ($globalCtx.Removed.Count -eq 0) { $lead = "NOTHING REMOVED: " }
+        Write-Host ("Done. $lead$($kept.Count) item(s) were deliberately left on the instance " +
+            "(removed $($globalCtx.Removed.Count)):")
+        foreach ($k in $kept) { Write-Host "  KEPT  $k" }
+        exit 3
+    }
     if ($allWarnings.Count -gt 0) {
         # By the "<Type> not found: " prefix, never a substring: a failure line
         # quoting a content name that contains "not found" must not read as
@@ -6349,6 +7795,7 @@ function Invoke-Uninstall {
         if ($realFailures.Count -gt 0) {
             Write-Host "Done with errors ($($realFailures.Count) delete failure(s)):"
             foreach ($w in $realFailures) { Write-Host "  WARN  $w" }
+            foreach ($k in $kept) { Write-Host "  KEPT  $k" }
             if ($notFound.Count -gt 0) {
                 Write-Host "  ($($notFound.Count) item(s) were already absent)"
             }

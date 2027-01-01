@@ -29,6 +29,10 @@ Exit codes:
     0 -- success (all content installed/removed)
     1 -- fatal error (auth failure, unexpected API error)
     2 -- partial failure (some items skipped or failed; others succeeded)
+    3 -- uninstall only: nothing failed, but at least one listed item was
+         deliberately left on the instance (a view or custom group other
+         content still uses, a recommendation another alert still uses or
+         that is not this bundle's to delete). Each is named on a KEPT line.
 
 Requires Python 3.8+. Uses only stdlib plus `requests` (auto-installed
 into a temporary venv if not already available).
@@ -388,6 +392,11 @@ def _resolve_auth_source(raw: str) -> str:
     return raw.strip()
 
 
+#: Tries, and seconds between them, for the export zip download.
+_EXPORT_ZIP_TRIES = 5
+_EXPORT_ZIP_RETRY_S = 2
+
+
 # ---------------------------------------------------------------------------
 # VCF Ops Suite API client (thin wrapper around requests.Session)
 # ---------------------------------------------------------------------------
@@ -583,9 +592,22 @@ class Client:
 
         Used only by the post-install materialization check, which is
         advisory, so every failure raises RuntimeError instead of _die().
-        Same sequence as the factory's export_content_zip: wait for any
-        export in flight, snapshot startTime, POST, poll for a newer
-        FINISHED run.
+        """
+        return self.export_zip("CUSTOM", ["DASHBOARDS"], "dashboard export", timeout_s)
+
+    def export_zip(self, scope: str, content_types: List[str], label: str,
+                   timeout_s: int = 180) -> bytes:
+        """One content export of *content_types* in *scope* (CUSTOM or ALL);
+        read-only: it creates no content. Every failure raises RuntimeError
+        (never _die()), named with *label*. Same sequence as the factory's
+        export_content_zip: wait for any export in flight, snapshot
+        startTime, POST, poll for a newer FINISHED run.
+
+        The instance keeps one "last export" for everyone. So the download
+        is retried briefly (it answered 400 for a few seconds after
+        FINISHED on 9.1.1, 2027-01-01), and the status is read again
+        afterwards: when it is no longer this run, another export replaced
+        it and the bytes may be that one's, so the call raises.
         """
         deadline = time.monotonic() + timeout_s
         while True:
@@ -601,9 +623,9 @@ class Client:
         if g.status_code == 200:
             prior_start = (g.json() or {}).get("startTime") or 0
         r = self._req("POST", "/api/content/operations/export",
-                      json={"scope": "CUSTOM", "contentTypes": ["DASHBOARDS"]})
+                      json={"scope": scope, "contentTypes": list(content_types)})
         if r.status_code not in (200, 202):
-            raise RuntimeError(f"dashboard export failed ({r.status_code}): {r.text[:300]}")
+            raise RuntimeError(f"{label} failed ({r.status_code}): {r.text[:300]}")
         deadline = time.monotonic() + timeout_s
         while True:
             g = self._req("GET", "/api/content/operations/export")
@@ -614,12 +636,75 @@ class Client:
                     str(body.get("state", "")).startswith("FINI"):
                 break
             if time.monotonic() > deadline:
-                raise RuntimeError(f"dashboard export timed out; state={body.get('state')}")
+                raise RuntimeError(f"{label} timed out; state={body.get('state')}")
             time.sleep(2)
-        z = self._session.get(f"{self.base}/api/content/operations/export/zip")
+        mine = (body.get("id"), body.get("startTime"))
+        for attempt in range(_EXPORT_ZIP_TRIES):
+            z = self._session.get(f"{self.base}/api/content/operations/export/zip")
+            if z.status_code == 200:
+                break
+            if attempt + 1 < _EXPORT_ZIP_TRIES:
+                time.sleep(_EXPORT_ZIP_RETRY_S)
         if z.status_code != 200:
             raise RuntimeError(f"export zip download failed ({z.status_code})")
+        g = self._req("GET", "/api/content/operations/export")
+        after = (g.json() or {}) if g.status_code == 200 else {}
+        if (after.get("id"), after.get("startTime")) != mine or \
+                not str(after.get("state", "")).startswith("FINI"):
+            raise RuntimeError(f"{label} was replaced by another content export before it "
+                               f"could be read (the instance keeps one at a time)")
         return z.content
+
+    def list_custom_groups_with_policy(self) -> List[Dict[str, Any]]:
+        """Every custom group, each with the id of the policy assigned to it
+        under ``policy`` when one is (``GET /api/resources/groups?
+        includePolicy=true``; without the parameter, and on the by-id GET,
+        the field is absent: measured 8.18.7, 9.0.2, 9.1.1). Raises
+        RuntimeError on any answer that is not a 200 with a groups list."""
+        out: List[Dict[str, Any]] = []
+        page, page_size, seen = 0, 1000, 0
+        while True:
+            r = self._req("GET", "/api/resources/groups",
+                          params={"includePolicy": "true", "page": page, "pageSize": page_size})
+            if r.status_code != 200:
+                raise RuntimeError(f"custom group list answered HTTP {r.status_code}")
+            body = r.json()
+            groups = body.get("groups") if isinstance(body, dict) else None
+            if not isinstance(groups, list):
+                raise RuntimeError("custom group list answer has no 'groups' list")
+            out.extend(g for g in groups if isinstance(g, dict))
+            seen += len(groups)
+            # By rows collected, not by page arithmetic: a server that
+            # returns fewer rows per page than asked must not read as whole.
+            total = _inuse_whole((body.get("pageInfo") or {}).get("totalCount")
+                                 if isinstance(body.get("pageInfo"), dict) else None)
+            if not total or seen >= total:
+                return out
+            if not groups:
+                raise RuntimeError(f"custom group list ended at {seen} of {total} group(s)")
+            page += 1
+
+    def list_policy_names(self) -> Dict[str, str]:
+        """``{policy id: name}`` (``GET /api/policies``). Raises RuntimeError
+        on any answer that is not a 200 with a policySummaries list."""
+        r = self._req("GET", "/api/policies")
+        if r.status_code != 200:
+            raise RuntimeError(f"policy list answered HTTP {r.status_code}")
+        body = r.json()
+        rows = body.get("policySummaries") if isinstance(body, dict) else None
+        if not isinstance(rows, list):
+            raise RuntimeError("policy list answer has no 'policySummaries' list")
+        return {str(p.get("id")): str(p.get("name") or p.get("id"))
+                for p in rows if isinstance(p, dict) and p.get("id")}
+
+    def server_time_ms(self):
+        """The instance's clock as epoch ms, from the Date header of
+        ``GET /api/versions/current``; None when it cannot be read."""
+        try:
+            r = self._req("GET", "/api/versions/current")
+            return _http_date_ms(r.headers.get("Date"))
+        except Exception:  # noqa: BLE001
+            return None
 
     def list_adapter_kind_keys(self) -> set:
         """Adapter-kind keys installed on the target (GET /api/adapterkinds)."""
@@ -1453,17 +1538,27 @@ class UIClient:
         self._session = s
         self._csrf_token = csrf_token
 
-    def logout(self) -> None:
+    def logout(self) -> bool:
+        """Log the /ui/ session out and say whether the server confirmed it.
+
+        True: the logout answered 302 (the redirect to the login page, the
+        same test the login's own cleanup uses), or there was no session.
+        False: any other status, or no answer within _UI_LOGOUT_TIMEOUT_S;
+        the session may still be open and hold the account's slot. Never
+        raises: it runs on every way out of an uninstall.
+        """
         if self._session is None:
-            return
+            return True
         try:
-            self._session.get(
+            r = self._session.get(
                 f"https://{self._host}/ui/login.action",
                 params={"mainAction": "logout"},
                 allow_redirects=False,
+                timeout=_UI_LOGOUT_TIMEOUT_S,
             )
-        except Exception:
-            pass
+            return r.status_code == 302
+        except Exception:  # noqa: BLE001
+            return False
         finally:
             self._session = None
             self._csrf_token = None
@@ -3266,10 +3361,63 @@ def _report_materialization(client: "Client", dashboards: List[Tuple[str, str]],
     for st in statuses:
         if st["state"] == _MAT_COMPLETE:
             continue
+        if _mat_is_pending(st):
+            # Not yet built with nothing missing: the normal state for about
+            # 12 minutes after an import, so a NOTE, not a WARNING.
+            line = _MAT_PENDING_PREFIX + _mat_pending_sentence(st)
+            print(f"NOTE: {line}")
+            notes.append(line)
+            continue
         line = f"MATERIALIZATION {st['state'].upper()}: {_mat_describe(st)}"
         print(f"WARNING: {line}")
         (warnings if st["state"] == _MAT_STALLED else notes).append(line)
     return warnings, notes
+
+
+#: A dashboard that had not finished building when the installer stopped
+#: waiting, with every adapter kind it needs installed.
+_MAT_PENDING_PREFIX = "MATERIALIZATION PENDING: "
+
+
+def _mat_pending_sentence(st: dict) -> str:
+    """What to say about a dashboard that is only "not yet built"
+    (:func:`_mat_is_pending`). The installer's own wording (the factory's
+    sync prints describe_status under a WARNING): it says this is the
+    normal state, for how long, and how to re-check. install.ps1
+    Get-MatPendingSentence is the same text."""
+    if st["resources"]:
+        verb = "exists" if len(st["resources"]) == 1 else "exist"
+        later = f"check that {_mat_the_resources(st['resources'])} {verb} on this instance"
+    else:
+        later = "open it once in the UI"
+    return (
+        f"dashboard '{st['name']}' is installed but was not yet built "
+        f"{st['after']} s after the import. This is normal for about 12 "
+        f"minutes: VCF Operations builds imported dashboards on a background "
+        f"job that runs roughly every 10 minutes, and every adapter kind this "
+        f"dashboard needs is installed. To check, open it in the UI (that "
+        f"also builds it at once), or install with a wait of 720 seconds "
+        f"(install.py --materialization-wait 720, install.ps1 "
+        f"-MaterializationWait 720). If it is still not built after about 20 "
+        f"minutes, {later}."
+    )
+
+
+def _mat_is_pending(st: dict) -> bool:
+    """True for a status that is only "not yet built": incomplete, the
+    installed adapter kinds were read, and none it waits on is missing."""
+    return (st["state"] == _MAT_INCOMPLETE and bool(st.get("kinds_known"))
+            and not st.get("missing"))
+
+
+def _mat_notes_heading(notes: List[str]) -> str:
+    """The attention-list heading for the materialization notes."""
+    n = len(notes)
+    if all(a.startswith(_MAT_PENDING_PREFIX) for a in notes):
+        return (f"{n} dashboard(s) were still building when the installer stopped "
+                f"waiting (installed; normal for about 12 minutes after an import):")
+    return (f"{n} dashboard(s) need a later look "
+            f"(installed, but not confirmed finished building):")
 
 
 # ---------------------------------------------------------------------------
@@ -3765,10 +3913,24 @@ def _install_symptoms(ctx: Dict) -> None:
 
 
 def _install_alerts(ctx: Dict) -> None:
+    """Install the bundle's recommendations (content zip), then each alert
+    with its recommendations attached, then read each attachment back
+    (issue #393; the order and checks of vcfcf_alerts.sync.sync_alerts).
+
+    The bundle owns the attachment: the PUT replaces it with exactly the
+    map sent, so a recommendation attached on the instance that the bundle
+    does not name is detached, and said so (a line in the attention list).
+    """
     bundle_dir = ctx["bundle_dir"]
     manifest = ctx["manifest"]
-    alert_file = bundle_dir / manifest["content"]["alerts"]["file"]
-    alerts = _load_json_from_path(alert_file)
+    alert_rel = ((manifest.get("content") or {}).get("alerts") or {}).get("file")
+    alerts = _load_json_from_path(bundle_dir / alert_rel) if alert_rel else []
+    recs = _bundle_recommendations(ctx)
+    known_keys = {r["key"] for r in recs}
+
+    def fail(msg: str) -> None:
+        _warn(msg)
+        ctx["warnings"].append(msg)
 
     # Resolve symptom name → server ID map
     symptom_map: Dict[str, str] = {}
@@ -3789,16 +3951,48 @@ def _install_alerts(ctx: Dict) -> None:
             break
         page += 1
 
+    # Every alert's body is built before anything is imported: an alert that
+    # cannot be sent (a symptom not on the instance) is refused here, and a
+    # recommendation only refused alerts use is not imported, so a refused
+    # alert leaves nothing behind.
+    wires: Dict[str, dict] = {}
+    maps: Dict[str, Dict[str, int]] = {}
+    refs: Dict[str, set] = {}
     for alert_data in alerts:
         name = alert_data.get("name", "unknown")
-
-        # Build wire format with resolved symptom IDs
+        refs[name] = {ref.get("key") for ref in alert_data.get("recommendations") or []
+                      if isinstance(ref, dict) and ref.get("key") in known_keys}
         try:
             wire = _alert_to_wire(alert_data, symptom_map)
+            pmap = _alert_priority_map(alert_data, known_keys)
         except Exception as exc:
-            warn = f"Alert '{name}' wire conversion failed: {exc}"
-            _warn(warn)
-            ctx["warnings"].append(warn)
+            fail(f"Alert '{name}' wire conversion failed: {exc}")
+            continue
+        if pmap:
+            wire["states"][0]["recommendationPriorityMap"] = pmap
+        wires[name] = wire
+        maps[name] = pmap
+
+    to_install, skipped = _recs_drop_refused_only(recs, refs, set(wires))
+    for rec, users in skipped:
+        _warn(f"Recommendation '{rec.get('name')}' ({rec['key']}) not imported: only "
+              f"{', '.join(users)} use{'s' if len(users) == 1 else ''} it, and "
+              f"{'it is' if len(users) == 1 else 'they are'} not installed (above)")
+    not_installed: set = set()
+    if to_install:
+        not_installed = _install_recommendations(
+            ctx, to_install, {a.get("name") for a in alerts})
+
+    for alert_data in alerts:
+        name = alert_data.get("name", "unknown")
+        if name not in wires:
+            continue  # refused above
+        wire = wires[name]
+        want = maps[name]
+        blocked = sorted(k for k in want if k in not_installed)
+        if blocked:
+            fail(f"Alert '{name}' not installed: recommendation(s) {', '.join(blocked)} "
+                 f"did not install")
             continue
 
         # Upsert by name
@@ -3826,19 +4020,43 @@ def _install_alerts(ctx: Dict) -> None:
             wire["id"] = existing["id"]
             r = ctx["client"]._req("PUT", "/api/alertdefinitions", json=wire)
             if r.status_code != 200:
-                warn = f"Alert update failed for '{name}' ({r.status_code}): {r.text}"
-                _warn(warn)
-                ctx["warnings"].append(warn)
+                fail(f"Alert update failed for '{name}' ({r.status_code}): {r.text}")
                 continue
+            alert_id = existing["id"]
             _ok(f"Updated: {name}")
+            for key in sorted(_attached_recommendation_keys(existing) - set(want)):
+                note = (f"Alert '{name}': recommendation {key} was attached on the instance "
+                        f"and is not in this bundle; the update detached it")
+                _warn(note)
+                ctx.setdefault("advisories", []).append(note)
         else:
             r = ctx["client"]._req("POST", "/api/alertdefinitions", json=wire)
             if r.status_code not in (200, 201):
-                warn = f"Alert create failed for '{name}' ({r.status_code}): {r.text}"
-                _warn(warn)
-                ctx["warnings"].append(warn)
+                fail(f"Alert create failed for '{name}' ({r.status_code}): {r.text}")
                 continue
+            try:
+                alert_id = (r.json() or {}).get("id")
+            except ValueError:
+                alert_id = None
             _ok(f"Created: {name}")
+
+        if not recs:
+            continue  # a bundle without recommendations: nothing to read back
+        # The attachment is what the instance says it is, not what was sent.
+        if not alert_id:
+            fail(f"Alert '{name}': the answer carries no id, so its recommendations "
+                 f"cannot be read back")
+            continue
+        r = ctx["client"]._req("GET", f"/api/alertdefinitions/{alert_id}")
+        if r.status_code != 200:
+            fail(f"Alert '{name}': the read-back answered HTTP {r.status_code}, so its "
+                 f"recommendations are not confirmed")
+            continue
+        mismatch = _priority_map_mismatch(want, r.json())
+        if mismatch:
+            fail(f"Alert '{name}': {mismatch}")
+        elif want:
+            _ok(f"Recommendations attached to {name}: {len(want)}")
 
 
 # Alert subType enum.  Restated from vcfcf_core.alerts.loader.VALID_SUBTYPES
@@ -4191,7 +4409,8 @@ def _ok_removed(ctx: Dict, msg: str) -> None:
 #: An uninstall warning that says the item was already absent (every
 #: ``<Type> not found: <name>`` line the uninstall functions append).
 _NOT_FOUND_RE = re.compile(
-    r"^(?:Symptom|Alert|Dashboard|View|Report|Super metric|Custom group) not found: ")
+    r"^(?:Symptom|Alert|Recommendation|Dashboard|View|Report|Super metric|Custom group) "
+    r"not found: ")
 
 
 def _uninstall_dashboards(ctx: Dict) -> None:
@@ -4242,8 +4461,9 @@ def _uninstall_dashboards(ctx: Dict) -> None:
         _warn(warn)
         warnings.append(warn)
         return
-    for _, name in res["deleted"]:
+    for uid, name in res["deleted"]:
         _ok_removed(ctx, f"Deleted (gone from the listing): {name}")
+        ctx.setdefault("gone_ids", set()).add(str(uid).strip().lower())
     for e in res["remaining"]:
         why = _dashboard_delete_blockers(e, session_user)
         if why:
@@ -4282,11 +4502,21 @@ def _uninstall_views(ctx: Dict) -> None:
         for v in all_views
         if v.get("name") and (v.get("viewDefinitionKey") or v.get("id"))
     }
+    found: List[Tuple[str, str]] = []
     for name in names:
         view_id = view_by_name.get(name)
         if not view_id:
             _warn(f"View not found (already removed?): {name}")
             warnings.append(f"View not found: {name}")
+            continue
+        found.append((name, view_id))
+    # Issue #396: a view a dashboard or report outside this uninstall still
+    # uses is left, the referrers named (exit 3); so is every view when the
+    # check itself cannot be completed.
+    blocks = _inuse_view_blocks(ctx, found)
+    for name, view_id in found:
+        if name in blocks:
+            _kept(ctx, f"View '{name}': {blocks[name]}")
             continue
         try:
             ui_client.delete_view(view_id, name)
@@ -4323,8 +4553,12 @@ def _uninstall_reports(ctx: Dict) -> None:
     if to_delete:
         try:
             ui_client.delete_reports(to_delete)
-            for _, name in to_delete:
+            for rid, name in to_delete:
                 _ok_removed(ctx, f"Deleted: {name}")
+            # Not recorded as gone for the in-use check: the batch delete's
+            # answer is not a re-listing. A report that is really gone is
+            # not in the export taken afterwards; one that is still there
+            # must count as a referrer.
         except RuntimeError as exc:
             warn = f"Report batch delete failed: {exc}"
             _warn(warn)
@@ -4387,11 +4621,20 @@ def _uninstall_customgroups(ctx: Dict) -> None:
     names: List[str] = ctx["names"]
     warnings = ctx["warnings"]
     cg_ids = ctx["client"].find_customgroup_ids(names)
+    found: List[Tuple[str, str]] = []
     for name in names:
         cg_id = cg_ids.get(name)
         if not cg_id:
             _warn(f"Custom group not found (already removed?): {name}")
             warnings.append(f"Custom group not found: {name}")
+            continue
+        found.append((name, cg_id))
+    # Issue #396: a group a policy, a dashboard or another custom group
+    # outside this uninstall still uses is left, the referrers named.
+    blocks = _inuse_group_blocks(ctx, found)
+    for name, cg_id in found:
+        if name in blocks:
+            _kept(ctx, f"Custom group '{name}': {blocks[name]}")
             continue
         sc = ctx["client"].delete_customgroup(cg_id)
         if sc in (200, 204):
@@ -4400,6 +4643,673 @@ def _uninstall_customgroups(ctx: Dict) -> None:
             warn = f"Custom group delete returned HTTP {sc} for '{name}'"
             _warn(warn)
             warnings.append(warn)
+
+
+# ---------------------------------------------------------------------------
+# Deliberately-left items (exit 3), shared by the uninstall steps
+# ---------------------------------------------------------------------------
+
+def _kept(ctx: Dict, msg: str) -> None:
+    """An uninstall line for an item left on the instance on purpose (still
+    used by other content, or not this bundle's to delete). Not a failure:
+    the run exits 3 when nothing failed and something was kept."""
+    print(f"  KEPT  {msg}")
+    ctx.setdefault("kept", []).append(msg)
+
+
+#: Both spellings of the factory name prefix (vcfcf_core.naming:
+#: has_factory_prefix or has_legacy_prefix).
+_FACTORY_NAME_PREFIXES = ("[VCF CF] ", "[VCF Content Factory]")
+
+
+def _is_factory_name(name) -> bool:
+    return isinstance(name, str) and name.startswith(_FACTORY_NAME_PREFIXES)
+
+
+# ---------------------------------------------------------------------------
+# Recommendations (issue #393)
+#
+# The mechanism `python3 -m vcfcf_alerts sync` uses (vcfcf_alerts.sync and
+# vcfcf_core.alerts.recommendation_import), re-stated because this template
+# ships standalone: recommendations go in by content zip, which keeps the
+# bundle's key and updates in place (REST POST refuses any id); the alert
+# carries them in states[0].recommendationPriorityMap on POST and PUT, and a
+# PUT replaces the attachment with exactly the map sent; each key and each
+# attachment is read back. Delete is never forced: a forced delete leaves a
+# dangling key in every alert that used it. Wire format:
+# knowledge/context/wire-formats/recommendation_sync_wire_format.md.
+# tests/test_install_recommendations.py pins the two together.
+# ---------------------------------------------------------------------------
+_REC_CONTENT_TYPE = "RECOMMENDATION_DEFINITIONS"
+_REC_MEMBER = "recommendationdefs.xml"
+_REC_KEY_PREFIXES = ("Recommendation-df-", "Recommendation-ud-")
+_REC_XML_HEAD = '<?xml version="1.0" encoding="UTF-8"?>\n<alertContent>\n    <Recommendations>\n'
+_REC_XML_TAIL = '    </Recommendations>\n</alertContent>\n'
+_REC_REFERENCED_RE = re.compile(r"is referenced by Alert Definition\(s\)\s*\[\s*(.*?)\s*\]")
+
+
+def _bundle_recommendations(ctx: Dict) -> List[Dict[str, Any]]:
+    """The bundle's recommendations, ``[{key, name, xml}, ...]``
+    (content/recommendations.json, written by the bundle builder: ``xml`` is
+    the rendered ``<Recommendation key=...>`` element). [] when the bundle
+    ships none."""
+    entry = (ctx["manifest"].get("content") or {}).get("recommendations") or {}
+    rel = entry.get("file")
+    if not rel or not (ctx["bundle_dir"] / rel).exists():
+        return []
+    data = _load_json_from_path(ctx["bundle_dir"] / rel)
+    return [r for r in (data if isinstance(data, list) else [])
+            if isinstance(r, dict) and r.get("key") and r.get("xml")]
+
+
+def _build_recommendations_zip(recs: List[Dict[str, Any]], marker: str, owner_id: str) -> bytes:
+    """The content zip a recommendation import takes: the marker (owner
+    uuid), configuration.json with the count, and recommendationdefs.xml."""
+    xml = _REC_XML_HEAD + "".join(f"        {r['xml'].strip()}\n" for r in recs) + _REC_XML_TAIL
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(marker, owner_id)
+        z.writestr("configuration.json",
+                   json.dumps({"recommendations": len(recs), "type": "CUSTOM"}, indent=3))
+        z.writestr(_REC_MEMBER, xml)
+    return buf.getvalue()
+
+
+def _alert_priority_map(alert_data: dict, known_keys) -> Dict[str, int]:
+    """``{recommendation key: priority}`` for an alert payload's
+    ``recommendations`` (``[{name, priority, key}]``). Raises ValueError for
+    a reference the bundle does not define, a repeated key, or priorities
+    that do not start at 1 and run without a gap (the Suite API answers 400
+    apiErrorCode 1501 for those); the caller skips the alert."""
+    out: Dict[str, int] = {}
+    for ref in alert_data.get("recommendations") or []:
+        if not isinstance(ref, dict):
+            raise ValueError("a recommendations entry is not an object")
+        key, prio = ref.get("key"), ref.get("priority")
+        label = repr(str(ref.get("name") or ""))
+        if not isinstance(key, str) or not key or key not in known_keys:
+            raise ValueError(f"recommendation {label} is not in this bundle's recommendations")
+        if isinstance(prio, bool) or not isinstance(prio, int) or prio < 1:
+            raise ValueError(f"recommendation {label} has a priority that is not a whole "
+                             f"number from 1")
+        if key in out:
+            raise ValueError(f"recommendation {label} is referenced twice")
+        out[key] = prio
+    levels = sorted(set(out.values()))
+    if levels and levels != list(range(1, len(levels) + 1)):
+        raise ValueError(f"recommendation priorities {sorted(out.values())} must start at 1 "
+                         f"and leave no gap")
+    return out
+
+
+def _attached_recommendation_keys(alert) -> set:
+    """Every recommendation key attached to an alert body, in any state."""
+    keys: set = set()
+    states = alert.get("states") if isinstance(alert, dict) else None
+    for state in states if isinstance(states, list) else []:
+        got = state.get("recommendationPriorityMap") if isinstance(state, dict) else None
+        if isinstance(got, dict):
+            keys.update(got)
+    return keys
+
+
+def _priority_map_mismatch(sent: Dict[str, int], alert) -> Optional[str]:
+    """Why the read-back *alert* does not carry exactly the *sent* map, or
+    None. The installer writes one state; any other count is a mismatch."""
+    states = alert.get("states") if isinstance(alert, dict) else None
+    if not isinstance(states, list) or len(states) != 1 or not isinstance(states[0], dict):
+        n = len(states) if isinstance(states, list) else 0
+        return f"the read-back alert has {n} state(s), the installer writes one"
+    got = states[0].get("recommendationPriorityMap") or {}
+    if not isinstance(got, dict):
+        got = {}
+    if got == dict(sent or {}):
+        return None
+    return (f"recommendationPriorityMap read back {json.dumps(got, sort_keys=True)}, "
+            f"sent {json.dumps(dict(sent or {}), sort_keys=True)}")
+
+
+def _recs_drop_refused_only(recs: List[Dict[str, Any]], refs: Dict[str, set], sendable: set):
+    """``(to_install, skipped)``: *recs* without each one only refused
+    alerts reference (*refs*: alert name -> keys it references; *sendable*:
+    the alerts that will be sent), and those as ``(rec, [alert name, ...])``.
+    A recommendation no alert references stays: the bundle lists it."""
+    used = {k for n, keys in refs.items() if n in sendable for k in keys}
+    refused: Dict[str, List[str]] = {}
+    for n, keys in refs.items():
+        if n not in sendable:
+            for k in keys:
+                refused.setdefault(k, []).append(n)
+    keep, skipped = [], []
+    for r in recs:
+        if r["key"] in refused and r["key"] not in used:
+            skipped.append((r, sorted(refused[r["key"]])))
+        else:
+            keep.append(r)
+    return keep, skipped
+
+
+def _list_alert_definitions(client) -> List[Dict[str, Any]]:
+    """Every alert definition. Raises RuntimeError on a failed page: a
+    partial list must never read as "nobody uses this key"."""
+    out: List[Dict[str, Any]] = []
+    page = 0
+    while True:
+        r = client._req("GET", "/api/alertdefinitions", params={"page": page, "pageSize": 1000})
+        if r.status_code != 200:
+            raise RuntimeError(f"alert definition list answered HTTP {r.status_code}")
+        body = r.json()
+        rows = body.get("alertDefinitions") or []
+        out.extend(a for a in rows if isinstance(a, dict))
+        total = (body.get("pageInfo") or {}).get("totalCount", 0)
+        if (page + 1) * 1000 >= total:
+            return out
+        page += 1
+
+
+def _rec_path(key: str) -> str:
+    from urllib.parse import quote
+    return f"/api/recommendations/{quote(key, safe='')}"
+
+
+def _recommendation_present(client, key: str) -> bool:
+    """True on 200, False on 404; any other status raises RuntimeError (it
+    is never read as present or as absent)."""
+    r = client._req("GET", _rec_path(key))
+    if r.status_code == 200:
+        return True
+    if r.status_code == 404:
+        return False
+    raise RuntimeError(f"GET recommendation {key} answered HTTP {r.status_code}, neither "
+                       f"200 (present) nor 404 (absent)")
+
+
+def _install_recommendations(ctx: Dict, recs: List[Dict[str, Any]], bundle_alert_names) -> set:
+    """Import *recs* and read each key back. Returns the keys that are not
+    confirmed on the instance; every reason is printed and recorded."""
+    def fail(msg: str) -> None:
+        _warn(msg)
+        ctx["warnings"].append(msg)
+
+    keys = {r["key"] for r in recs}
+    bare = sorted(k for k in keys if not k.startswith(_REC_KEY_PREFIXES))
+    if bare:
+        fail(f"Recommendations not imported: key(s) {', '.join(bare)} have no "
+             f"Recommendation-df- or Recommendation-ud- prefix, and a content import fails "
+             f"the whole file on such a key while reporting failed=0. Nothing was sent")
+        return keys
+    # A key already attached to an alert that is neither a factory alert nor
+    # one of this bundle's is someone else's recommendation: the import
+    # (force=true, upsert by key) would rewrite its text.
+    try:
+        existing = _list_alert_definitions(ctx["client"])
+    except Exception as exc:  # noqa: BLE001
+        fail(f"Recommendations not imported: cannot check who already uses their keys "
+             f"({exc}). Nothing was sent")
+        return keys
+    foreign: Dict[str, List[str]] = {}
+    for ad in existing:
+        name = ad.get("name") or ""
+        if _is_factory_name(name) or name in bundle_alert_names:
+            continue
+        for key in _attached_recommendation_keys(ad):
+            if key in keys:
+                foreign.setdefault(key, []).append(name or str(ad.get("id") or "?"))
+    not_installed: set = set()
+    for r in recs:
+        if r["key"] in foreign:
+            fail(f"Recommendation '{r.get('name')}' ({r['key']}) not imported: the key is "
+                 f"already attached to {', '.join(sorted(foreign[r['key']]))}, an alert this "
+                 f"bundle does not define; importing would rewrite that recommendation")
+            not_installed.add(r["key"])
+    recs = [r for r in recs if r["key"] not in foreign]
+    if not recs:
+        return not_installed
+    zip_bytes = _build_recommendations_zip(recs, ctx["marker"], ctx["owner_id"])
+    result = ctx["client"].import_content_zip(zip_bytes, "recommendations") or {}
+    if _REC_CONTENT_TYPE in _record_import_shortfalls(ctx, result):
+        return not_installed | {r["key"] for r in recs}
+    verdict = _import_type_verdict(result, _REC_CONTENT_TYPE, len(recs),
+                                   ctx.get("license_hint", True))
+    _record_verdict(ctx, verdict, "Imported {n} recommendation(s)")
+    if verdict[0] == "error":
+        # A key found now would be one from an earlier install, with its
+        # old text: not this bundle's recommendation.
+        return not_installed | {r["key"] for r in recs}
+    # Presence is decided by reading each key back, never by the counters.
+    for r in recs:
+        try:
+            present = _recommendation_present(ctx["client"], r["key"])
+        except Exception as exc:  # noqa: BLE001
+            fail(f"Recommendation '{r.get('name')}' ({r['key']}) not confirmed: {exc}")
+            not_installed.add(r["key"])
+            continue
+        if present:
+            _ok(f"Recommendation present: {r.get('name')} ({r['key']})")
+        else:
+            fail(f"Recommendation '{r.get('name')}' ({r['key']}) is not on the instance "
+                 f"after the import (GET answered 404)")
+            not_installed.add(r["key"])
+    return not_installed
+
+
+def _uninstall_recommendations(ctx: Dict) -> None:
+    """Delete the recommendations this bundle owns, after its alerts.
+
+    Ownership (the bundle-uninstall rule of `vcfcf_packaging sync
+    --uninstall`): a factory bundle deletes only a recommendation whose
+    name carries the factory prefix (no override); a third-party bundle
+    (``factory_native: false``) keeps one the builder marked ``stock`` (its
+    key is in the stock-content baseline) unless --force. Never forced on
+    the wire: a recommendation another alert still uses is refused by the
+    instance (500 "is referenced by") and kept, the alerts named.
+    """
+    client = ctx["client"]
+    warnings = ctx["warnings"]
+    manifest = ctx["manifest"]
+    factory_native = manifest.get("factory_native", True) is not False
+    entry = (manifest.get("content") or {}).get("recommendations") or {}
+    for item in entry.get("items") or []:
+        name, key = item.get("name"), item.get("key")
+        if not name or not key:
+            continue
+        label = f"'{name}' ({key})"
+        if factory_native and not _is_factory_name(name):
+            _kept(ctx, f"Recommendation {label}: a factory bundle deletes a recommendation "
+                       f"only when its name carries the factory prefix, and this one does not")
+            continue
+        if not factory_native and item.get("stock") and not ctx.get("force"):
+            _kept(ctx, f"Recommendation {label}: its key is a VCF Operations stock "
+                       f"recommendation key; use --force if it is this bundle's own")
+            continue
+        try:
+            if not _recommendation_present(client, key):
+                _warn(f"Recommendation not found (already removed?): {name}")
+                warnings.append(f"Recommendation not found: {name}")
+                continue
+            r = client._req("DELETE", _rec_path(key))
+            if r.status_code == 500 and "is referenced by" in (r.text or ""):
+                m = _REC_REFERENCED_RE.search(r.text or "")
+                who = m.group(1) if m and m.group(1) else "another alert"
+                _kept(ctx, f"Recommendation {label}: still used by alert definition(s) "
+                           f"{who}, which this uninstall does not remove")
+                continue
+            if r.status_code not in (200, 204):
+                raise RuntimeError(f"DELETE answered HTTP {r.status_code}")
+            if _recommendation_present(client, key):
+                raise RuntimeError("DELETE answered success but it is still on the instance")
+        except Exception as exc:  # noqa: BLE001
+            warn = f"Recommendation delete failed for {label}: {exc}"
+            _warn(warn)
+            warnings.append(warn)
+            continue
+        _ok_removed(ctx, f"Deleted: {name}")
+
+
+# ---------------------------------------------------------------------------
+# In-use check before a view or custom group is deleted (issue #396)
+#
+# The instance deletes a view a dashboard or report still uses, and a custom
+# group a policy, a dashboard or another group still uses, without a word
+# (the group delete measured on 8.18.7, 9.0.2 and 9.1.1: policy assigned and
+# named by another group's rule, DELETE answered 200). So the uninstall
+# looks first.
+#
+# Referrers are read from one scope-ALL content export of DASHBOARDS and
+# REPORT_DEFINITIONS (about 10 s; stock content included), taken after this
+# bundle's own dashboards and reports are gone, plus two Suite API lists for
+# custom groups. The export is believed only when it is whole: its
+# configuration.json counts dashboards per owner and reports, and each count
+# must equal what the zip holds (a broken exporter drops every dashboard of
+# an owner while still counting them). For a view, every dashboard the UI
+# lists must also be in the export. Any doubt leaves the object in place.
+#
+# What it cannot read: a dashboard that has not finished building exports
+# its widgets with empty configs. One imported in the last
+# _INUSE_BUILD_WINDOW_S seconds will build shortly, so views are left until
+# it has; an older one never will (it waits on an adapter that is not
+# installed), so it is named in a NOTE and does not block.
+# ---------------------------------------------------------------------------
+_INUSE_EXPORT_TYPES = ["DASHBOARDS", "REPORT_DEFINITIONS"]
+_INUSE_EXPORT_SCOPE = "ALL"
+_INUSE_EXPORT_TIMEOUT_S = 300
+_INUSE_BUILD_WINDOW_S = 1800
+_INUSE_REPORT_RE = re.compile(r"<ReportDef\b[^>]*>.*?</ReportDef>", re.S)
+_INUSE_REPORT_ID_RE = re.compile(r'<ReportDef\b[^>]*?\bid="([^"]*)"')
+_INUSE_TITLE_RE = re.compile(r"<Title\b[^>]*>(.*?)</Title>", re.S)
+
+
+def _inuse_xml_text(text: str) -> str:
+    for a, b in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")):
+        text = text.replace(a, b)
+    return text.strip()
+
+
+def _inuse_whole(value) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _inuse_read_export(outer_zip: bytes) -> Dict[str, Any]:
+    """Dashboards and reports of a scope-ALL export, or ValueError when the
+    export is not whole (see the section comment).
+
+    Returns ``{"dashboards": [...], "reports": [...]}``. A dashboard is
+    ``{id, name, text, unbuilt, updated_ms, pending, tokens}``: ``text`` its
+    JSON lower-cased (an id is searched in it), ``unbuilt`` True while its
+    widget configs are not written, ``pending`` the resources an unbuilt
+    dashboard waits to bind as ``(name, adapter kind, resource kind)``,
+    ``tokens`` the export's ``{resource name: [(internalId, adapter kind,
+    resource kind), ...]}`` table for its owner (a built dashboard refers
+    to a resource by that token). A report is ``{id, name, text}``.
+    """
+    def bad(msg: str) -> ValueError:
+        return ValueError(f"the content export is not whole: {msg}")
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(outer_zip))
+    except Exception as exc:  # noqa: BLE001
+        raise bad(f"it does not open as a zip ({exc})") from None
+    dashboards: List[Dict[str, Any]] = []
+    reports: List[Dict[str, Any]] = []
+    per_owner: Dict[str, int] = {}
+    with zf:
+        names = zf.namelist()
+        try:
+            cfg = json.loads(zf.read("configuration.json"))
+        except Exception as exc:  # noqa: BLE001
+            raise bad(f"configuration.json does not read ({exc})") from None
+        if not isinstance(cfg, dict):
+            raise bad("configuration.json is not an object")
+        if cfg.get("type") != _INUSE_EXPORT_SCOPE:
+            raise bad("configuration.json does not say it is a scope-ALL export (another "
+                      "content export may have replaced this one)")
+        for name in names:
+            if not name.startswith("dashboards/") or name.endswith("/"):
+                continue
+            owner = name[len("dashboards/"):].strip().lower()
+            try:
+                with zipfile.ZipFile(io.BytesIO(zf.read(name))) as inner:
+                    dj = json.loads(inner.read("dashboard/dashboard.json"))
+            except Exception as exc:  # noqa: BLE001
+                raise bad(f"{name} does not read ({exc})") from None
+            owned = dj.get("dashboards") if isinstance(dj, dict) else None
+            if not isinstance(owned, list) or not all(isinstance(d, dict) for d in owned):
+                raise bad(f"{name} holds no dashboards list")
+            tokens: Dict[str, List[Tuple[str, str, str]]] = {}
+            entries = dj.get("entries")
+            for item in (entries.get("resource") if isinstance(entries, dict) else None) or []:
+                if (isinstance(item, dict) and isinstance(item.get("name"), str)
+                        and isinstance(item.get("internalId"), str)):
+                    tokens.setdefault(item["name"], []).append(
+                        (item["internalId"].lower(), str(item.get("adapterKindKey") or ""),
+                         str(item.get("resourceKindKey") or "")))
+            per_owner[owner] = per_owner.get(owner, 0) + len(owned)
+            for d in owned:
+                name_ = str(d.get("name") or d.get("id") or "?")
+                path = str(d.get("namePath") or "")
+                if path and name_.startswith(path + "/"):
+                    name_ = name_[len(path) + 1:]
+                ek = d.get("entryKeys")
+                pending = [(str(i.get("name")), str(i.get("adapterKindKey") or ""),
+                            str(i.get("resourceKindKey") or ""))
+                           for i in (ek.get("resource") or [])
+                           if isinstance(i, dict) and i.get("name")] if isinstance(ek, dict) else []
+                dashboards.append({
+                    "id": str(d.get("id") or "").strip().lower(),
+                    "name": name_,
+                    "text": json.dumps(d).lower(),
+                    "unbuilt": _mat_is_incomplete(d),
+                    "updated_ms": _inuse_whole(d.get("lastUpdateTime")),
+                    "pending": pending,
+                    "tokens": tokens,
+                })
+        total = _inuse_whole(cfg.get("dashboards"))
+        if total is None:
+            raise bad("configuration.json does not say how many dashboards it exported")
+        if total != len(dashboards):
+            raise bad(f"configuration.json counts {total} dashboard(s) and the zip holds "
+                      f"{len(dashboards)}")
+        by_owner = cfg.get("dashboardsByOwner")
+        for row in by_owner if isinstance(by_owner, list) else []:
+            if not isinstance(row, dict):
+                continue
+            owner = str(row.get("owner") or "").strip().lower()
+            want = _inuse_whole(row.get("count"))
+            if want is None or per_owner.get(owner, 0) != want:
+                raise bad(f"configuration.json counts {row.get('count')} dashboard(s) for "
+                          f"owner {owner} and the zip holds {per_owner.get(owner, 0)} (an "
+                          f"exporter that cannot read one dashboard drops every dashboard "
+                          f"of its owner)")
+        xml = ""
+        if "reports.zip" in names:
+            try:
+                with zipfile.ZipFile(io.BytesIO(zf.read("reports.zip"))) as inner:
+                    xml = inner.read("content.xml").decode("utf-8", "replace")
+            except Exception as exc:  # noqa: BLE001
+                raise bad(f"reports.zip does not read ({exc})") from None
+        for block in _INUSE_REPORT_RE.findall(xml):
+            rid = _INUSE_REPORT_ID_RE.search(block)
+            title = _INUSE_TITLE_RE.search(block)
+            rid_text = rid.group(1).strip().lower() if rid else ""
+            reports.append({
+                "id": rid_text,
+                "name": (_inuse_xml_text(title.group(1)) if title else "") or rid_text or "?",
+                "text": block.lower(),
+            })
+        # Required like the dashboard count: an export that asked for report
+        # definitions always has the product's own, so no count means the
+        # reports were not exported, not that there are none.
+        want_reports = _inuse_whole(cfg.get("reports"))
+        if want_reports is None:
+            raise bad("configuration.json does not say how many reports it exported")
+        if want_reports != len(reports):
+            raise bad(f"configuration.json counts {want_reports} report(s) and the zip "
+                      f"holds {len(reports)}")
+    return {"dashboards": dashboards, "reports": reports}
+
+
+def _inuse_view_referrers(data: Dict[str, Any], view_id: str, skip_ids) -> List[str]:
+    """Dashboards and reports in *data* that carry *view_id*, as
+    ``dashboard '<name>'`` / ``report '<name>'``; ids in *skip_ids* (what
+    this run removes) are not referrers."""
+    needle = str(view_id).strip().lower()
+    out: List[str] = []
+    if not needle:
+        return out
+    for d in data["dashboards"]:
+        if d["id"] not in skip_ids and needle in d["text"]:
+            out.append(f"dashboard '{d['name']}'")
+    for r in data["reports"]:
+        if r["id"] not in skip_ids and needle in r["text"]:
+            out.append(f"report '{r['name']}'")
+    return out
+
+
+def _inuse_unbuilt(data: Dict[str, Any], skip_ids, now_ms) -> Tuple[List[str], List[str]]:
+    """``(still building, never built)`` names of the unbuilt dashboards in
+    *data* that this run does not remove. Still building: last updated
+    within _INUSE_BUILD_WINDOW_S of *now_ms*, or either time unknown."""
+    recent: List[str] = []
+    stalled: List[str] = []
+    for d in data["dashboards"]:
+        if not d["unbuilt"] or d["id"] in skip_ids:
+            continue
+        age_ms = None if now_ms is None or d["updated_ms"] is None else now_ms - d["updated_ms"]
+        if age_ms is None or age_ms < _INUSE_BUILD_WINDOW_S * 1000:
+            recent.append(d["name"])
+        else:
+            stalled.append(d["name"])
+    return recent, stalled
+
+
+def _inuse_same_kind(kind, adapter: str, resource: str) -> bool:
+    """True when an export resource entry's kinds are the group's *kind*
+    ``(adapter kind, resource kind)``; an unknown side matches."""
+    if not kind or not kind[0] or not kind[1] or not adapter or not resource:
+        return True
+    return (adapter, resource) == tuple(kind)
+
+
+def _inuse_group_dashboards(data: Dict[str, Any], group_name: str, skip_ids,
+                            kind=None) -> List[str]:
+    """Dashboards in *data* bound to the custom group *group_name* (a
+    resource of *kind*): a built one carries the export token of that
+    resource, an unbuilt one lists it among the resources it waits to bind."""
+    out: List[str] = []
+    for d in data["dashboards"]:
+        if d["id"] in skip_ids:
+            continue
+        if d["unbuilt"]:
+            hit = any(n == group_name and _inuse_same_kind(kind, a, r)
+                      for n, a, r in d["pending"])
+        else:
+            hit = any(t in d["text"] and _inuse_same_kind(kind, a, r)
+                      for t, a, r in d["tokens"].get(group_name, ()))
+        if hit:
+            out.append(f"dashboard '{d['name']}'")
+    return out
+
+
+def _inuse_group_kind(groups, group_id: str):
+    """``(adapter kind, resource kind)`` of the group in the list, or None."""
+    gid = str(group_id).strip().lower()
+    for g in groups:
+        if str(g.get("id") or "").strip().lower() == gid:
+            key = g.get("resourceKey") or {}
+            return (str(key.get("adapterKindKey") or ""), str(key.get("resourceKindKey") or ""))
+    return None
+
+
+def _inuse_mentions(value, needles) -> bool:
+    """True when any string anywhere in *value* equals one of *needles*."""
+    if isinstance(value, str):
+        return value in needles
+    if isinstance(value, dict):
+        return any(_inuse_mentions(v, needles) for v in value.values())
+    if isinstance(value, list):
+        return any(_inuse_mentions(v, needles) for v in value)
+    return False
+
+
+def _inuse_group_rest_referrers(groups, policies: Dict[str, str], group_id: str,
+                                group_name: str, removing_names) -> List[str]:
+    """The policy assigned to the group, and every other custom group (not
+    in *removing_names*) whose membership definition names it or its id."""
+    out: List[str] = []
+    gid = str(group_id).strip().lower()
+    needles = {group_name, gid, str(group_id)}
+    for g in groups:
+        this_id = str(g.get("id") or "").strip().lower()
+        name = str((g.get("resourceKey") or {}).get("name") or "")
+        if this_id == gid:
+            pid = g.get("policy")
+            if pid:
+                out.append(f"policy '{policies.get(str(pid), str(pid))}'")
+            continue
+        if name in removing_names:
+            continue
+        if _inuse_mentions(g.get("membershipDefinition"), needles):
+            out.append(f"custom group '{name}'")
+    return out
+
+
+def _inuse_skip_ids(ctx: Dict) -> set:
+    """Dashboard ids this run has verified gone (re-listed after the
+    delete). Nothing is excused for being listed for removal."""
+    return set(ctx.get("gone_ids") or ())
+
+
+def _inuse_data(ctx: Dict, listed_dashboards=None) -> Dict[str, Any]:
+    """The export for this bundle's in-use checks, taken once per bundle.
+    *listed_dashboards* (the UI listing) must all be in it. Raises on any
+    doubt; the caller leaves the objects in place."""
+    data = ctx.get("inuse_data")
+    if data is None:
+        data = _inuse_read_export(ctx["client"].export_zip(
+            _INUSE_EXPORT_SCOPE, _INUSE_EXPORT_TYPES, "in-use check export",
+            _INUSE_EXPORT_TIMEOUT_S))
+        data["now_ms"] = ctx["client"].server_time_ms()
+        ctx["inuse_data"] = data
+    if listed_dashboards is not None:
+        have = {d["id"] for d in data["dashboards"]}
+        missing = [str(d.get("name") or d.get("id")) for d in listed_dashboards
+                   if d.get("id") and str(d["id"]).strip().lower() not in have]
+        if missing:
+            raise ValueError(f"the content export is not whole: {len(missing)} dashboard(s) "
+                             f"the UI lists are not in it ({', '.join(missing[:3])}"
+                             f"{', ...' if len(missing) > 3 else ''})")
+    return data
+
+
+_INUSE_FORCE_HINT = "use --force to delete without this check"
+
+
+def _inuse_view_blocks(ctx: Dict, found: List[Tuple[str, str]]) -> Dict[str, str]:
+    """``{view name: why it is left}`` for the views in *found* ``[(name,
+    id)]`` that must not be deleted. Empty with --force."""
+    if ctx.get("force") or not found:
+        return {}
+    try:
+        data = _inuse_data(ctx, ctx["ui_client"].list_dashboards())
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        why = (f"the in-use check could not be completed ({_one_line(str(exc))}), so nothing "
+               f"shows it is unused; run the uninstall again, or {_INUSE_FORCE_HINT}")
+        return {name: why for name, _ in found}
+    skip = _inuse_skip_ids(ctx)
+    recent, stalled = _inuse_unbuilt(data, skip, data.get("now_ms"))
+    if recent:
+        why = (f"{len(recent)} dashboard(s) imported in the last "
+               f"{_INUSE_BUILD_WINDOW_S // 60} minutes have not finished building "
+               f"({_mat_quoted(recent)}), and the views an unbuilt dashboard uses cannot be "
+               f"read; run the uninstall again once they have built (about 12 minutes "
+               f"after an import, or open each once in the UI), or {_INUSE_FORCE_HINT}")
+        return {name: why for name, _ in found}
+    if stalled:
+        print(f"  NOTE  in-use check: {len(stalled)} dashboard(s) never finished building "
+              f"and cannot be read ({_mat_quoted(stalled)}); a view one of them uses is "
+              f"not detected")
+    out: Dict[str, str] = {}
+    for name, view_id in found:
+        users = _inuse_view_referrers(data, view_id, skip)
+        if users:
+            out[name] = (f"still used by {', '.join(users)}, which this uninstall does not "
+                         f"remove; {_INUSE_FORCE_HINT}")
+    return out
+
+
+def _inuse_group_blocks(ctx: Dict, found: List[Tuple[str, str]]) -> Dict[str, str]:
+    """``{group name: why it is left}`` for the custom groups in *found*
+    ``[(name, id)]`` that must not be deleted. Empty with --force."""
+    if ctx.get("force") or not found:
+        return {}
+    try:
+        groups = ctx["client"].list_custom_groups_with_policy()
+        policies = ctx["client"].list_policy_names()
+        data = _inuse_data(ctx)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        why = (f"the in-use check could not be completed ({_one_line(str(exc))}), so nothing "
+               f"shows it is unused; run the uninstall again, or {_INUSE_FORCE_HINT}")
+        return {name: why for name, _ in found}
+    skip = _inuse_skip_ids(ctx)
+    # To a fixpoint: a group that is left stops being "removed by this
+    # run", so a group its rules name is then still in use, and is left
+    # too. Repeated until a round leaves no further group.
+    removing = {name for name, _ in found}
+    out: Dict[str, str] = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, gid in found:
+            if name in out:
+                continue
+            users = (_inuse_group_rest_referrers(groups, policies, gid, name, removing)
+                     + _inuse_group_dashboards(data, name, skip, _inuse_group_kind(groups, gid)))
+            if users:
+                out[name] = (f"still used by {', '.join(users)}, which this uninstall does "
+                             f"not remove; {_INUSE_FORCE_HINT}")
+                removing.discard(name)
+                changed = True
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -4536,12 +5446,28 @@ _CONTENT_REGISTRY: List[Dict] = [
     {
         "content_type": "alerts",
         "manifest_key": "alerts",
+        # Or by recommendations alone: they install in this step, before the
+        # alerts that attach them (issue #393).
+        "also_keys": ("recommendations",),
         "install_label": "Upserting alert definition(s)...",
         "install_fn": _install_alerts,
         "install_order": 7,
         "uninstall_label": "Deleting alert definition(s)...",
         "uninstall_fn": _uninstall_alerts,
         "uninstall_order": 35,
+        "needs_ui": False,
+    },
+    {
+        "content_type": "recommendations",
+        "manifest_key": None,    # uninstall-only; installed by the alerts step
+        "install_label": None,
+        "install_fn": None,
+        "install_order": None,
+        "uninstall_label": "Deleting recommendation(s)...",
+        "uninstall_fn": _uninstall_recommendations,
+        # 36: straight after the alerts (35) that used them; the instance
+        # refuses a recommendation an alert still uses.
+        "uninstall_order": 36,
         "needs_ui": False,
     },
     # Uninstall-only entries for dashboards, reports, and views (reverse of install):
@@ -4625,9 +5551,20 @@ def _install_one_bundle(bundle: Dict, global_ctx: Dict, step_base: int,
     return step - step_base, warnings, [f"[{name}] {a}" for a in advisories]
 
 
+#: The content types that can use a view or a custom group. A run removes
+#: these for EVERY selected bundle before it checks any view or custom
+#: group for use (issue #396): a dashboard of a later bundle is excused as
+#: a referrer only by being gone, never by being listed for removal (its
+#: delete can be refused, and the view it shows would already be deleted).
+_UNINSTALL_REFERRER_TYPES = ("dashboards", "reports")
+
+
 def _uninstall_one_bundle(bundle: Dict, global_ctx: Dict, step_base: int,
-                          total_steps: int) -> Tuple[int, List[str]]:
-    """Uninstall one bundle.  Returns (steps_used, warnings)."""
+                          total_steps: int, phase: Optional[str] = None) -> Tuple[int, List[str]]:
+    """Uninstall one bundle.  Returns (steps_used, warnings).
+
+    *phase* ``"referrers"`` runs only the dashboard and report steps,
+    ``"rest"`` every other step, None all of them in order."""
     manifest = bundle["manifest"]
     name = _bundle_display_name(bundle)
 
@@ -4636,6 +5573,8 @@ def _uninstall_one_bundle(bundle: Dict, global_ctx: Dict, step_base: int,
         if e["uninstall_fn"] is not None
         and e["uninstall_order"] is not None
         and _bundle_uninstall_names(bundle, e["content_type"])
+        and (phase is None
+             or (e["content_type"] in _UNINSTALL_REFERRER_TYPES) == (phase == "referrers"))
     ]
     active.sort(key=lambda e: e["uninstall_order"])
 
@@ -4755,10 +5694,9 @@ def _run_install(args: argparse.Namespace, host: str, user: str,
         """
         if mat_notes:
             print()
-            print(f"{len(mat_notes)} dashboard(s) need a later look "
-                  f"(installed, but not confirmed finished building):")
+            print(_mat_notes_heading(mat_notes))
             for a in mat_notes:
-                print(f"  ATTENTION  {a}")
+                print(f"  {'NOTE' if a.startswith(_MAT_PENDING_PREFIX) else 'ATTENTION'}  {a}")
         if not all_advisories:
             return
         print()
@@ -4870,7 +5808,7 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
 
     print(f"\nUninstalling {len(selected_bundles)} bundle(s) from {host}...")
     if force:
-        print("(--force: skipping dependency checks)")
+        print("(--force: views and custom groups are deleted without the in-use check)")
     print("Content to remove:")
     for bundle in selected_bundles:
         bname = _bundle_display_name(bundle)
@@ -4918,20 +5856,40 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
         "force": force,
         # Every item this run removed (shared by every bundle's ctx).
         "removed": [],
+        # Every item deliberately left on the instance (exit 3).
+        "kept": [],
+        # Dashboard ids this run has verified gone (in-use check).
+        "gone_ids": set(),
     }
 
-    for bundle in selected_bundles:
-        used, warnings = _uninstall_one_bundle(bundle, global_ctx, step, n_steps)
-        step += used
-        warnings_all.extend(warnings)
+    # Everything from the login on runs under try/finally: an open /ui/
+    # session holds the account's slot (the next login answers
+    # concurrentSessionDetected), so every way out, an unhandled error, a
+    # fatal exit and Ctrl-C included, logs out and says how that went.
+    try:
+        # Every bundle's dashboards and reports first, then everything
+        # else: see _UNINSTALL_REFERRER_TYPES.
+        for phase in ("referrers", "rest"):
+            for bundle in selected_bundles:
+                used, warnings = _uninstall_one_bundle(bundle, global_ctx, step, n_steps, phase)
+                step += used
+                warnings_all.extend(warnings)
+    finally:
+        if needs_ui:
+            # Always the last step, also when an error cut the deletes short.
+            _step(n_steps, n_steps, "Closing UI session...")
+            _report_ui_logout(ui_client.logout(), user, host)
 
-    if needs_ui:
-        step += 1
-        _step(step, n_steps, "Closing UI session...")
-        ui_client.logout()
-        _ok("UI session closed")
-
+    kept = global_ctx["kept"]
     print()
+    if kept and not [w for w in warnings_all if not _NOT_FOUND_RE.match(w)]:
+        # Nothing failed, but something listed is still there on purpose.
+        lead = "NOTHING REMOVED: " if not global_ctx["removed"] else ""
+        print(f"Done. {lead}{len(kept)} item(s) were deliberately left on the instance "
+              f"(removed {len(global_ctx['removed'])}):")
+        for k in kept:
+            print(f"  KEPT  {k}")
+        sys.exit(3)
     if warnings_all:
         # By the "<Type> not found: " prefix, never a substring: a failure
         # line quoting a content name that contains "not found" must not
@@ -4942,6 +5900,8 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
             print(f"Done with errors ({len(real_failures)} delete failure(s)):")
             for w in real_failures:
                 print(f"  WARN  {w}")
+            for k in kept:
+                print(f"  KEPT  {k}")
             if not_found:
                 print(f"  ({len(not_found)} item(s) were already absent)")
             sys.exit(2)
@@ -4949,6 +5909,24 @@ def _run_uninstall(args: argparse.Namespace, host: str, user: str,
             print(_uninstall_absent_line(len(global_ctx["removed"]), len(not_found)))
     else:
         print("Done. All content removed successfully.")
+
+
+#: The consequence of a /ui/ session that was not confirmed closed.
+_UI_LOGOUT_UNCONFIRMED = (
+    "the UI logout was not confirmed (no HTTP 302 from /ui/login.action?"
+    "mainAction=logout on {host}). The session may still be open: until the "
+    "console times it out, UI logins as {user!r} may be refused "
+    "(concurrentSessionDetected), and so may the next uninstall. If that "
+    "happens, wait for the session timeout or end the session from the UI.")
+
+
+def _report_ui_logout(confirmed: bool, user: str, host: str) -> None:
+    """The closing line of the UI session: OK only when the logout was
+    confirmed, else a WARNING naming the consequence."""
+    if confirmed:
+        _ok("UI session closed")
+    else:
+        print("WARNING: " + _UI_LOGOUT_UNCONFIRMED.format(host=host, user=user))
 
 
 def _uninstall_absent_line(removed: int, not_found: int) -> str:
@@ -4974,7 +5952,11 @@ def main() -> None:
     ap.add_argument("--uninstall", action="store_true",
                     help="Uninstall mode: delete all content in selected bundles from the instance")
     ap.add_argument("--force", action="store_true",
-                    help="With --uninstall: skip dependency checks and delete unconditionally")
+                    help="With --uninstall: skip the in-use check on views and custom "
+                         "groups (issue #396) and delete a third-party bundle's "
+                         "recommendation even when its key is a stock key. Without it, a "
+                         "view or custom group other content still uses is left in place "
+                         "and named, and the uninstall exits 3")
     ap.add_argument("--host",
                     default=os.environ.get("VCFOPS_HOST"),
                     help="VCF Ops hostname or IP (env: VCFOPS_HOST)")
@@ -5005,7 +5987,11 @@ def main() -> None:
     ap.add_argument("--materialization-wait", type=int, default=None, metavar="SECONDS",
                     help="(install mode) Seconds to wait before the one re-check of "
                          "dashboards still building (default 180, or "
-                         "VCFCF_MATERIALIZATION_WAIT_S; capped at 900; 0 reports at once)")
+                         "VCFCF_MATERIALIZATION_WAIT_S; capped at 900; 0 reports at once). "
+                         "The server builds imported dashboards on a job that runs roughly "
+                         "every 10 minutes, so 720 waits one out; a dashboard still "
+                         "building after the wait is a NOTE (MATERIALIZATION PENDING), "
+                         "not a failure")
     args = ap.parse_args()
 
     if args.uninstall and args.install:

@@ -55,7 +55,8 @@ $want = @(
     "ConvertFrom-DashboardExportZip", "Get-MatPendingResources", "Get-MatPendingKinds",
     "Test-MatIncomplete", "Test-MatOwnerExportEmpty", "Get-MatClassification", "Complete-MatStatuses",
     "Get-MatQuoted", "Get-MatTheResources", "Get-MatDescription", "Get-DashboardIdNames",
-    "Export-DashboardsZip", "Get-AdapterKindKeys", "Read-MatState",
+    "Export-DashboardsZip", "Export-ContentZip", "Get-AdapterKindKeys", "Read-MatState",
+    "Test-MatPending", "Get-MatNotesHeading", "Get-MatPendingSentence",
     "Invoke-MaterializationCheck", "Invoke-MaterializationReport",
     "Write-MaterializationTrailer", "Write-AdvisoryTrailer",
     "Install-Dashboard", "Get-AllSkippedSummaries", "Get-DashboardAdvisoryNames",
@@ -270,12 +271,21 @@ switch ($scenario.mode) {
         # The two real Suite API readers, against a stubbed Invoke-Api.  Their
         # harness stubs above are replaced by the template's own definitions.
         foreach ($f in $fns) {
-            if ($f.Name -eq "Export-DashboardsZip" -or $f.Name -eq "Get-AdapterKindKeys") {
+            if ($f.Name -eq "Export-DashboardsZip" -or $f.Name -eq "Export-ContentZip" -or
+                $f.Name -eq "Get-AdapterKindKeys") {
                 Invoke-Expression $f.Extent.Text
             }
         }
         $script:Calls = New-Object System.Collections.Generic.List[string]
         $script:ExportPolls = 0
+        # The template's own try count; no pause between tries here.
+        $script:ExportZipTries = 5
+        $script:ExportZipRetryS = 0
+        $script:Downloads = 0
+        function Get-ScenarioInt($Name, $Default) {
+            if ($null -eq $scenario.PSObject.Properties[$Name]) { return $Default }
+            return [int]$scenario.$Name
+        }
         $script:BaseUrl = "https://ops.example.test/suite-api"
         $script:Token = "t"
         $SkipSslVerify = $false
@@ -292,14 +302,36 @@ switch ($scenario.mode) {
                 return ('{}' | ConvertFrom-Json)
             }
             $script:ExportPolls++
-            if ($script:ExportPolls -le 2) { return ('{"state":"FINISHED","startTime":100}' | ConvertFrom-Json) }
-            return ('{"state":"FINISHED","startTime":200}' | ConvertFrom-Json)
+            if ($script:ExportPolls -le 2) { return ('{"state":"FINISHED","startTime":100,"id":"a"}' | ConvertFrom-Json) }
+            # After a download: the status read that shows whether the
+            # export is still this run ("replaced": another one took over).
+            if ($script:Downloads -gt 0 -and $null -ne $scenario.PSObject.Properties["replaced"]) {
+                switch ([string]$scenario.replaced) {
+                    "newer"   { return ('{"state":"FINISHED","startTime":300,"id":"c"}' | ConvertFrom-Json) }
+                    "running" { return ('{"state":"RUNNING","startTime":200,"id":"b"}' | ConvertFrom-Json) }
+                    "status"  { return @{ __statusCode = 503; __body = "no" } }
+                }
+            }
+            return ('{"state":"FINISHED","startTime":200,"id":"b"}' | ConvertFrom-Json)
         }
         $script:ProgressSeen = ""
         function Invoke-WebRequest {
             param($Uri, $Method, $Headers, [switch]$UseBasicParsing, [switch]$SkipCertificateCheck, $OutFile)
             $script:Calls.Add("DOWNLOAD $Uri basic=$UseBasicParsing")
             $script:ProgressSeen = [string]$ProgressPreference
+            $script:Downloads++
+            # "download_ok_on": the try that answers 200 (earlier ones 400).
+            $okOn = Get-ScenarioInt "download_ok_on" 0
+            if ($okOn -gt 0) {
+                if ($script:Downloads -lt $okOn) {
+                    $ex = New-Object System.Exception "Response status code does not indicate success"
+                    Add-Member -InputObject $ex -MemberType NoteProperty -Name Response `
+                        -Value ([pscustomobject]@{ StatusCode = [System.Net.HttpStatusCode]400 })
+                    throw $ex
+                }
+                [System.IO.File]::WriteAllBytes($OutFile, [byte[]](80, 75, 9))
+                return
+            }
             if ($scenario.download_status -eq -1) {
                 throw (New-Object System.Exception "connection reset")
             }

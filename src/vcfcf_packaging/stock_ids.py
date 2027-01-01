@@ -482,12 +482,102 @@ def _yaml_ids_in_git_history(repo: Path) -> Set[str]:
     return {m.lower() for m in _YAML_ID_LINE.findall(proc.stdout)}
 
 
+def _recommendation_key_of(text: str) -> Optional[str]:
+    """The key a recommendation YAML renders under (its ``id:``, else the
+    derived ``Recommendation-df-<adapter_kind>-<slug>``), or None when the
+    text is not a recommendation file. Never raises."""
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    explicit = doc.get("id")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    name, kind = doc.get("name"), doc.get("adapter_kind")
+    if not (isinstance(name, str) and name.strip() and isinstance(kind, str) and kind.strip()):
+        return None
+    from vcfcf_core.alerts.loader import Recommendation
+    return Recommendation(name=name, description="", adapter_kind=kind).id
+
+
+def _is_recommendation_path(parts: Sequence[str], name: str) -> bool:
+    return "recommendations" in parts[:-1] and name.endswith((".yaml", ".yml"))
+
+
+def _recommendation_keys_in_tree(root: Path) -> Set[str]:
+    """Keys of every recommendation YAML under a ``recommendations``
+    directory of ``root`` (issue #394). A recommendation YAML carries no
+    uuid ``id:``; its key derives from its name, so ``_yaml_ids_in_tree``
+    never sees it."""
+    keys: Set[str] = set()
+    for p in list(root.rglob("*.yaml")) + list(root.rglob("*.yml")):
+        if ".git" in p.parts or not _is_recommendation_path(p.parts, p.name):
+            continue
+        try:
+            key = _recommendation_key_of(p.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if key:
+            keys.add(_guard.normalize_id(key))
+    return keys
+
+
+def _recommendation_keys_in_git_history(repo: Path) -> Set[str]:
+    """Keys of every version of every recommendation YAML in ``repo``'s
+    history (all refs): a recommendation renamed or removed since keeps its
+    old key on every instance it was installed on."""
+    proc = subprocess.run(
+        ["git", "log", "--all", "--no-color", "--name-only", "--format=%x00%H", "--",
+         "*recommendations/*.yaml", "*recommendations/*.yml"],
+        cwd=str(repo), capture_output=True, text=True, errors="replace",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git log failed in {repo}: {proc.stderr.strip()}")
+    pairs: List[str] = []
+    for block in proc.stdout.split("\x00"):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            continue
+        commit = lines[0]
+        pairs.extend(f"{commit}:{path}" for path in lines[1:]
+                     if _is_recommendation_path(path.split("/"), path))
+    if not pairs:
+        return set()
+    # One process for every blob; a path deleted in its commit answers
+    # "<spec> missing" and is skipped.
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=str(repo),
+        input="\n".join(pairs).encode("utf-8") + b"\n", capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git cat-file failed in {repo}: "
+                           f"{proc.stderr.decode('utf-8', 'replace').strip()}")
+    keys: Set[str] = set()
+    data, pos = proc.stdout, 0
+    while pos < len(data):
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = data[pos:nl].split()
+        pos = nl + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            key = _recommendation_key_of(data[pos:pos + size].decode("utf-8", "replace"))
+            if key:
+                keys.add(_guard.normalize_id(key))
+            pos += size + 1
+    return keys
+
+
 def collect_factory_ids(
     trees: Sequence[Path], artifacts: Sequence[Path], git_repo: Optional[Path],
 ) -> Tuple[Set[str], List[str]]:
     """Ids the factory minted: YAML ``id:`` values in ``trees`` (and their git
-    history when ``git_repo`` is given) plus every definition in ``artifacts``
-    (built paks and zips). Returns (ids, notes)."""
+    history when ``git_repo`` is given), the key of every recommendation YAML
+    there (derived from its name, so it is not an ``id:`` line), plus every
+    definition in ``artifacts`` (built paks and zips). Returns (ids, notes)."""
     ids: Set[str] = set()
     notes: List[str] = []
     for t in trees:
@@ -495,7 +585,14 @@ def collect_factory_ids(
             found = _yaml_ids_in_tree(t)
             ids |= found
             notes.append(f"{len(found)} ids in YAML under {t}")
+            rec = _recommendation_keys_in_tree(t)
+            ids |= rec
+            if rec:
+                notes.append(f"{len(rec)} recommendation keys in YAML under {t}")
     if git_repo is not None:
+        rec = _recommendation_keys_in_git_history(git_repo)
+        ids |= rec
+        notes.append(f"{len(rec)} recommendation keys in the YAML history of {git_repo}")
         found = _yaml_ids_in_git_history(git_repo)
         ids |= found
         notes.append(f"{len(found)} ids in the YAML history of {git_repo}")
@@ -602,6 +699,27 @@ def _cmd_stock_id_baseline(args) -> int:
     if not observations:
         print("ERROR: no --export or --inventory given", file=sys.stderr)
         return 1
+    only = getattr(args, "only_type", None)
+    base_path = getattr(args, "base", None)
+    if bool(only) != bool(base_path):
+        print("ERROR: --only-type and --base go together (update one type of an "
+              "existing baseline)", file=sys.stderr)
+        return 1
+    base_raw = None
+    if only:
+        foreign = sorted({o.type for o in observations} - {only})
+        if foreign:
+            print(f"ERROR: --only-type {only}: the inputs also hold {', '.join(foreign)} "
+                  f"definitions; an update reads {only} sources only", file=sys.stderr)
+            return 1
+        import json as _json
+        try:
+            base_text = Path(base_path).read_text(encoding="utf-8")
+            _guard.parse_baseline(base_text, str(base_path))
+            base_raw = _json.loads(base_text)
+        except (OSError, StockIdBaselineError) as exc:
+            print(f"ERROR: --base {base_path}: {exc}", file=sys.stderr)
+            return 1
 
     custom_ids = []
     for path in args.custom_export or []:
@@ -648,11 +766,15 @@ def _cmd_stock_id_baseline(args) -> int:
     )
     for line in _presence_report(build, args.installed_threshold):
         print(line, file=sys.stderr)
-    text = _gen.render_baseline_json(build.baseline)
+    final = build.baseline
+    if only:
+        final = _gen.merge_type_update(base_raw, build.baseline, only)
+    text = _gen.render_baseline_json(final)
     _guard.parse_baseline(text, "<generated>")  # never write a file the guard refuses
     Path(args.out).write_text(text, encoding="utf-8")
-    print(f"wrote {args.out}")
-    for t, c in build.baseline["counts"].items():
+    print(f"wrote {args.out}" + (f" ({only} replaced; every other type as in {base_path})"
+                                 if only else ""))
+    for t, c in final["counts"].items():
         if c["total"]:
             per = ", ".join(f"{v}: {n}" for v, n in c["by_version"].items())
             print(f"  {t}: {c['total']} ({per})")
@@ -713,6 +835,11 @@ def add_parsers(sub) -> None:
                       default=_gen.DEFAULT_INSTALLED_THRESHOLD,
                       help="share of a known package's ids present for it to count as installed")
     pgen.add_argument("--generated", default=None, help="date stamp (default today)")
+    pgen.add_argument("--only-type", default=None, choices=list(_guard.CONTENT_TYPES),
+                      help="with --base: replace this one type's ids in an existing baseline "
+                           "from sources of that type only; every other type is kept as it is")
+    pgen.add_argument("--base", default=None, metavar="JSON",
+                      help="the baseline --only-type updates (usually the committed one)")
     pgen.add_argument("--out", required=True, metavar="JSON")
     pgen.add_argument("--candidates-out", default=None, metavar="PATH",
                       help="write the ids left out, with reasons (names content: keep out of the repo)")

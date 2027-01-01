@@ -39,7 +39,7 @@ editor, keep Step 1 (the `/internal/assign` call) Default-scoped
 because that's about resource-kind assignment, not enablement.
 Deferred until a user asks.
 
-## 3. Recommendations: live sync works, distribution installers do not
+## 3. Recommendations: installed by live sync and by the distribution installers
 
 Recommendation YAML under `recommendations/` is fully supported for
 authoring: `alert-author` writes the files, alerts reference them by
@@ -51,14 +51,35 @@ content zip under the factory's stable key and attaches them to the
 alert through `recommendationPriorityMap`. Wire format and the reason
 for the hybrid path:
 [`wire-formats/recommendation_sync_wire_format.md`](wire-formats/recommendation_sync_wire_format.md).
-Measured on 8.18.7 and 9.0.2; not measured on 9.1.1 or 9.1.2.
+`vcfcf_alerts sync` itself is measured on 8.18.7 and 9.0.2; it has not
+been run on 9.1.1 or 9.1.2. What is measured on 9.1.1 is the same wire
+calls made by the distribution installers (2027-01-01): the content-zip
+import (create and identical re-import), the key read-back, the alert
+`POST` / `PUT` with `recommendationPriorityMap` and its read-back, and the
+unforced delete. Not measured on 9.1.1: `POST` / `PUT
+/api/recommendations`, the error texts, and the sync CLI's own collision
+and delete paths. Nothing is measured on 9.1.2.
 
-**What still does not work:** the distribution install scripts
-(`install.py`, `install.ps1`) install a bundle's alerts without their
-recommendations (#393). The bundle's drag-and-drop `AlertContent.xml`
-does carry them. Related: the stock-content baseline has no
-recommendation ids, so bundle uninstall leaves third-party
-recommendations in place and exits 3 (#394).
+**The distribution installers do the same** since template 2027-01-01-3
+(#393): `install.py` and `install.ps1` import the bundle's recommendations,
+attach them, read both back, and remove on uninstall only the ones the
+bundle owns. Measured on 9.0.2 and 9.1.1 with both installers; not on
+8.18.7 through the installers, and not on 9.1.2 at all.
+
+**The stock baseline knows recommendation keys** (#394): 928 keys across
+8.18.7, 9.0.2, 9.1.1 and 9.1.2, so a third-party bundle's own
+recommendations are removed on uninstall and only one under a stock key is
+kept. Rule and holes: [`stock_id_guard.md`](stock_id_guard.md).
+
+**What still does not work:**
+
+- An alert can reference only a recommendation its bundle carries. A
+  built-in recommendation cannot be referenced by name (no name lookup
+  exists), and a bundle whose alert names a recommendation it does not
+  carry no longer builds.
+- A recommendation YAML with an explicit `id:` is refused by the bundle
+  builder's XML-only field check, so a bundle cannot define a
+  recommendation under a chosen key.
 
 ## 4. Reference source clones
 
