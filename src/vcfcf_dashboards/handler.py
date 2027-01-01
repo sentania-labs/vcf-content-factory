@@ -108,11 +108,14 @@ def _all_skipped_message(api_result: dict, content_type: str) -> str:
     )
 
 
-def _materialization_by_id(session, dashboards) -> dict:
+def _materialization_by_id(session, dashboards, owner_user_id=None) -> dict:
     """``{dashboard id: MaterializationStatus}`` after a FINISHED import (#167).
 
     ``{"__error__": message}`` when the check itself failed, so every
-    dashboard says it is unverified instead of a bare ok.
+    dashboard says it is unverified instead of a bare ok. ``owner_user_id``
+    (the importing user) lets an ABSENT status say when the export held
+    nothing at all for that owner, which means a broken export, not a
+    missing dashboard.
     """
     def _on_wait(count: int, seconds: int) -> None:
         print(
@@ -123,7 +126,7 @@ def _materialization_by_id(session, dashboards) -> dict:
 
     try:
         statuses = check_dashboard_materialization(
-            session, dashboards, on_wait=_on_wait
+            session, dashboards, on_wait=_on_wait, owner_user_id=owner_user_id,
         )
     except Exception as exc:  # noqa: BLE001  advisory check; never fail the import over it
         return {"__error__": str(exc)}
@@ -460,7 +463,8 @@ class DashboardsHandler(ContentHandler):
         if state == "FINISHED" and (shortfall or not all_skipped):
             # After a shortfall this is the by-id existence check: it says
             # which dashboards are absent.
-            materialization = _materialization_by_id(session, dashboards)
+            materialization = _materialization_by_id(
+                session, dashboards, owner_user_id=user.get("id"))
         # The views re-imported with these dashboards speak through this
         # handler only when they fell short (the views handler reports the
         # rest of their outcome).

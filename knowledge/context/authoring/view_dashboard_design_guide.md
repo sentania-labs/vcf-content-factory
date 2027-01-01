@@ -389,6 +389,42 @@ and renders the int array (`self` 0, `children` -1, `parents` 1):
   reference backing but no live run. Prefer `self`, `children` or the
   default until one is proven.
 
+### AlertList scoped to vSphere World
+
+An AlertList normally shows the alerts of the object another widget
+selects. To show the fleet's alerts with no interaction, pin it:
+
+```yaml
+- id: active_alerts
+  type: AlertList
+  pin_to_world: true             # only alerts on objects under vSphere World
+  criticality: [3, 4]
+  status: [0]
+  depth: 10                      # how far below the World to look; always write it
+```
+
+- It lists alerts on objects **under vSphere World** to `depth`, nothing
+  else. An alert on an object outside the vSphere tree (another adapter's
+  world, a pak's own singleton) is not listed. An instance-wide list has no
+  proven YAML form: by the widget's client code an unpinned AlertList with
+  `self_provider: false` and no interaction sends the instance-wide query,
+  but that was not re-tested live.
+- Always author `depth`. The default is 1, which reaches only the objects
+  directly under vSphere World (the vCenters), so a pinned list with no
+  `depth` shows almost nothing. 5 reaches VMs; 10 is the maximum.
+- The pin sets `selfProvider: true` and `mode: "resource"` on the wire
+  whatever `self_provider:` and `mode:` say; do not write them beside it.
+- vSphere World is the only target. A `pin:` block on an AlertList is
+  ignored.
+- `validate` warns (it does not fail) for each of these beside the pin: a
+  `mode` other than `resource`, `self_provider: false`, a `pin:` block, and
+  no `depth`. Treat each warning as a line to fix in the YAML.
+- Not allowed on a `summary_for` dashboard (the page supplies the object).
+- Until 2027-01-01 the pin did not scope the list (it showed every alert on
+  the instance) and its wire shape broke the dashboard export for the
+  owner. Re-sync any dashboard rendered before that. Wire detail:
+  `knowledge/context/api-surface/widget_types_survey.md` §AlertList.
+
 Source:
 `knowledge/context/investigations/2026-10-26-alertlist-depth-semantics.md`.
 

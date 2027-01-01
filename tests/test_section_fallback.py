@@ -689,10 +689,14 @@ def test_dashboards_handler_imports_the_section_less_variant(monkeypatch, tmp_pa
     monkeypatch.setattr(dash_handler, "build_import_zip",
                         lambda views, ds, **kw: sent.append([x.section_count for x in ds]) or b"zip")
     monkeypatch.setattr(dash_handler, "import_content_zip", lambda s, b: _clean_envelope(2))
-    monkeypatch.setattr(dash_handler, "_materialization_by_id", lambda s, ds: {})
+    mat_kwargs = []
+    monkeypatch.setattr(dash_handler, "_materialization_by_id",
+                        lambda s, ds, **k: mat_kwargs.append(k) or {})
     paths = sorted(str(p) for p in d.glob("*.yaml"))
     result = dash_handler.DashboardsHandler().sync(paths, _VersionSession("VCF Operations 9.0.2.0"))
     assert sent == [[0, 0]]
+    # The importing user is handed to the materialization check as the owner.
+    assert mat_kwargs == [{"owner_user_id": "u1"}]
     assert not [i for i in result.items if i.status == "failed"]
     assert "SECTIONS OMITTED" in capsys.readouterr().err
 
@@ -744,7 +748,7 @@ def test_bundle_sync_says_each_omission_once(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(dash_handler, "build_import_zip",
                         lambda views, ds, **kw: sent.append(sorted(x.section_count for x in ds)) or b"zip")
     monkeypatch.setattr(dash_handler, "import_content_zip", lambda s, b: _clean_envelope(2))
-    monkeypatch.setattr(dash_handler, "_materialization_by_id", lambda s, ds: {})
+    monkeypatch.setattr(dash_handler, "_materialization_by_id", lambda s, ds, **_k: {})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         syncer.sync_bundle(str(manifest), handlers=[dash_handler.DashboardsHandler()],

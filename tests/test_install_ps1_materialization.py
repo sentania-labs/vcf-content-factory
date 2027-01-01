@@ -379,6 +379,64 @@ def test_report_unchecked_absent_and_skip(tmp_path):
     assert (got["warnings"], got["notes"], got["export_calls"]) == ([], [], 0)
 
 
+OWNER_ID = "29c1613f-3bbe-4aa0-8236-2c74db22c661"  # the owner _export_zip writes
+OTHER_OWNER = "0a0a0a0a-0000-4000-8000-00000000000b"
+
+
+@needs_pwsh
+def test_owner_empty_classifier_matches_core(tmp_path):
+    cases = []
+    for exported, kinds, after in PARITY_CASES:
+        for owner in (OWNER_ID, ""):
+            cases.append({"exported": exported, "wanted": [[k, v] for k, v in WANTED.items()],
+                          "kinds": sorted(kinds) if kinds is not None else [],
+                          "kinds_unknown": kinds is None, "after": after,
+                          "owner_empty": True, "owner_id": owner})
+    got, _ = _run(tmp_path, {"mode": "classify", "cases": cases})
+    seen_unchecked = 0
+    for case, mine in zip(cases, got):
+        kinds = None if case["kinds_unknown"] else set(case["kinds"])
+        core = mat.finalize_statuses(mat.classify_dashboards(
+            case["exported"], dict(case["wanted"]), kinds,
+            owner_export_empty=True, owner_user_id=case["owner_id"]), case["after"])
+        for c, m in zip(core, mine):
+            assert (c.id, c.name, c.state) == (m["id"], m["name"], m["state"])
+            assert mat.describe_status(c) == m["describe"]
+            seen_unchecked += c.state == mat.UNCHECKED
+    assert seen_unchecked
+
+
+@needs_pwsh
+@pytest.mark.parametrize("owner, dashboards_in_zip", [
+    (OTHER_OWNER, [DONE]),   # the exporter dropped the importing owner
+    (OWNER_ID.upper(), [DONE]),  # the owner has dashboards: a real absence
+    ("", []),                # no owner id: an entirely empty export
+])
+def test_report_broken_export_matches_install_py(tmp_path, install_mod, capsys, owner, dashboards_in_zip):
+    """UNCHECKED, not ABSENT, when the export holds nothing for the owner;
+    every line byte for byte what install.py prints."""
+    from test_install_materialization import _ExportClient, _args
+
+    dashboards = [[ID_MSSQL, "MSSQL"], [ID_GONE, "Gone"]]
+    got, _ = _report(tmp_path, [_zip(tmp_path, "z.zip", *dashboards_in_zip)], dashboards, owner_id=owner)
+    capsys.readouterr()
+    warnings, notes = install_mod._report_materialization(
+        _ExportClient([_export_zip(*dashboards_in_zip)]), [tuple(d) for d in dashboards],
+        _args(), owner_id=owner)
+    assert (got["warnings"], got["notes"]) == (warnings, notes)
+    assert got["lines"] == capsys.readouterr().out.splitlines()
+    labels = sorted({n.split(":")[0] for n in notes})
+    if owner == OWNER_ID.upper():
+        assert labels == ["MATERIALIZATION ABSENT"]
+    else:
+        assert labels == ["MATERIALIZATION UNCHECKED"]
+        assert all("not evidence this dashboard is absent" in n for n in notes)
+
+
+def test_install_passes_the_owner_to_the_report(script_text):
+    assert "-RequestedWait $MaterializationWait -OwnerId ([string]$ownerId)" in script_text
+
+
 @needs_pwsh
 def test_report_lines_match_install_py(tmp_path, install_mod, capsys):
     """Every printed line, byte for byte, for a mixed run."""
@@ -461,6 +519,18 @@ def test_install_incomplete_run_does_not_end_on_all_successful(tmp_path):
     assert "1 dashboard(s) need a later look" in out
     lines = [ln for ln in out.splitlines() if ln.strip() and ln != "HARNESS DONE"]
     assert lines[-1].startswith("  ATTENTION  MATERIALIZATION INCOMPLETE: ")
+
+
+@needs_pwsh
+def test_install_run_hands_its_owner_to_the_check(tmp_path):
+    """Through the real Invoke-Install: the harness's owner is "u1" and the
+    export holds dashboards for another owner only, so the imported dashboard
+    is UNCHECKED for owner u1, never ABSENT."""
+    out = _install(tmp_path, [_zip(tmp_path, "o.zip", DONE)], [[ID_GONE, "Gone"]], expect_rc=0)
+    assert "MATERIALIZATION UNCHECKED: dashboard 'Gone'" in out
+    assert "returned no dashboards at all for owner u1." in out
+    assert "MATERIALIZATION ABSENT" not in out
+    assert "Done. All content installed successfully." not in out
 
 
 @needs_pwsh

@@ -326,11 +326,86 @@ Every CLI line starts `MATERIALIZATION <STATE>:`.
 | (wait) | some incomplete with every pending kind installed after the first read | `MATERIALIZATION WAIT:` | `WAIT` line |
 | incomplete | still incomplete after the re-check, every pending kind installed (or kinds unreadable) | WARNING `MATERIALIZATION INCOMPLETE:` naming pending kinds and resources | warn |
 | stalled | incomplete, a pending adapter kind not installed | WARNING `MATERIALIZATION STALLED:`, rc 1 | failed |
-| absent | in the import, not in the export | WARNING `MATERIALIZATION ABSENT:` | warn |
-| unchecked | the check itself failed | WARNING `MATERIALIZATION UNCHECKED:` | warn |
+| absent | in the import, not in the export, and the export holds other dashboards of the importing owner | WARNING `MATERIALIZATION ABSENT:` | warn |
+| unchecked | the check itself failed (one line), or the export holds no dashboards at all for the importing owner (one line per dashboard; see below) | WARNING `MATERIALIZATION UNCHECKED:` | warn |
 
 `--skip-materialization-check` turns it off. Not yet exercised against a
 live instance (fixtures only).
+
+### UNCHECKED against a broken export, and `sync --verify-export` (2027-01-01)
+
+The check reads an export, so it inherits the export's failures. A built
+dashboard whose widget config the exporter cannot read (measured: a
+`resource` array keyed `resourceId`) makes the exporter drop **every
+dashboard of that owner** while the task reports `FINISHED` and
+`configuration.json` still counts them
+(`knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md`).
+Every synced dashboard then read as `MATERIALIZATION ABSENT` on four
+instances while all of them were installed.
+
+- **A dashboard missing from an export that holds nothing for its owner is
+  `MATERIALIZATION UNCHECKED`, not ABSENT.** When the export holds no
+  dashboards at all for the importing owner (no `dashboards/<owner>` entry,
+  or an empty one; with no owner id at hand, no dashboards in the whole
+  export) each missing dashboard prints "could not be checked: the
+  DASHBOARDS export returned no dashboards at all for owner ...", names the
+  broken export as the probable cause and sends the operator to the UI.
+  ABSENT ("was in the import but is not on the instance afterwards") is
+  kept for a dashboard missing from an owner entry that holds others. The
+  state is `UNCHECKED` in `vcfcf_core.dashboards.materialization`; it is a
+  warning, never a failure. All four callers pass the owner and print the
+  same sentence: `vcfcf_dashboards sync`, the bundle-sync handler,
+  `install.py` and `install.ps1` (template `2027-01-01-1`).
+- **`sync --verify-export`** (opt-in, `--verify-export-timeout`, default
+  720 s) proves the owner's export is still whole. It polls a `DASHBOARDS`
+  export every 30 s until every synced dashboard is in the
+  `dashboards/<owner>` entry **and built** (`importComplete` not false,
+  `entryKeys` null, the export's side of `isLoading: false`), then stops.
+  The wait matters: the export works until the dashboard is built, so an
+  earlier check passes falsely; the build is a periodic server job, seen
+  about every ten minutes. Verdict and built state come from the same zip.
+  It exists only on `vcfcf_dashboards sync`: the bundle-sync handler and the
+  shipped installers have no equivalent.
+- **The timeout is a wall-clock deadline** (monotonic clock) over exports
+  and sleeps together. The first export always runs with its full 180 s
+  budget; each later one gets only the time left, and the last sleep is cut
+  to the deadline. `--verify-export-timeout 0` reads once.
+- **An owner entry missing from the first read on is not blamed on this
+  sync.** The run keeps polling to the deadline (a re-sync of a fixed
+  dashboard over its broken installed version repairs the export when the
+  rebuild lands, and then passes). If the entry never appears it fails,
+  saying the export was already broken before this sync's dashboards were
+  built and that a dashboard installed earlier may be the cause as well as
+  one of this sync's. An entry seen earlier in the run and then gone fails
+  at once: one of the synced dashboards broke the export on finishing its
+  build.
+- **Scope.** Verify and the materialization check both read
+  `export_content_zip(client, ["DASHBOARDS"])`, which posts `scope: CUSTOM`,
+  `contentTypes: ["DASHBOARDS"]`. That is the export in which every synced
+  dashboard went missing on the four instances. The investigation's own
+  measurements used `scope: ALL`; the owner-entry drop in a `CUSTOM` export
+  is inferred from the false ABSENT lines, not separately measured.
+
+| Line | Rule | rc |
+|---|---|---|
+| `EXPORT VERIFY SKIPPED:` | `--verify-export` on a sync that carried no dashboards | 0 |
+| `EXPORT VERIFY WAIT:` | some synced dashboards not yet built in the export (or the owner entry not seen yet); polling | |
+| `EXPORT VERIFY OK:` | every synced id is in `dashboards/<owner>`, built | 0 |
+| `ERROR: EXPORT VERIFY FAILED:` (owner) | the zip has no `dashboards/<owner>` entry, or an empty one: the owner's export is broken. Names the probable cause and the log signature, and says whether the entry was there earlier in the run (see above) | 1 |
+| `ERROR: EXPORT VERIFY FAILED:` (ids) | the owner's entry is there but lacks a synced id | 1 |
+| `ERROR: EXPORT VERIFY UNVERIFIED:` | still building at the deadline, or no export could be read: nothing concluded, and not a pass | 1 |
+
+When the last read failed after an earlier one succeeded, the verdict is
+the earlier reading and the line says so, with the read error ("The export
+could not be read after that, so this is the last reading, not the current
+one: ...").
+
+It judges by the zip's entries only, never by the export task's
+`state: FINISHED` / `errorCode: NONE` or by `configuration.json`, which both
+report success in the failing state. Code: `verify_dashboard_export` in
+`src/vcfcf_dashboards/client.py`, `judge_dashboard_export` in
+`src/vcfcf_core/dashboards/materialization.py`. Fixtures only; not yet run
+against a live instance.
 
 ### The shipped installers (issue #244)
 

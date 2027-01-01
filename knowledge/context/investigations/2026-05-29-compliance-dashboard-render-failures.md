@@ -176,6 +176,14 @@ Both fixes require an author-side YAML change for the AlertList widget
 (probably a new field `pin_to_world: bool` in `AlertListConfig`) plus a
 renderer change to emit the pinned resource array when set.
 
+> **Correction, 2027-01-01.** Option (B)'s shape is wrong and must not be
+> copied: `resourceId` / `resourceName` are the single-object form's keys
+> (what the sdwan ProblemAlertsList uses); inside an array they break the
+> dashboard export for the whole owner. `pin_to_world` now renders
+> `[{id, name}]` with `selfProvider: true` and `mode: "resource"`. See
+> `2027-01-01-alertlist-breaks-dashboard-export.md` and
+> `../api-surface/widget_types_survey.md` §AlertList.
+
 ## Validation step (for whoever applies the fix)
 
 After fixes are applied and rebuilt:

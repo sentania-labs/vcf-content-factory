@@ -2,6 +2,12 @@
 # managed paks (content/sdk-adapters/*, gitignored) as of 2026-10-26, copied
 # verbatim except id and coords. Golden output: alertlist_corpus_golden.json,
 # rendered by origin/main @ 1a758dc before relationship_mode existed.
+# Re-baselined 2027-01-01 for alertlist_02 only (the pin_to_world widget): the
+# old golden encoded resource: [{resourceId, resourceName}] with selfProvider
+# false and mode "all", the shape that breaks the owner's dashboard export.
+# It now expects the editor's form: resource: [{id, name}], selfProvider
+# true, mode "resource". The eight unpinned widgets are unchanged. See
+# knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
 # Sources, in widget order:
 #   alertlist_00: compliance/dashboards/compliance-environment-overview.yaml
 #   alertlist_01: compliance/dashboards/compliance-esxi-hosts.yaml

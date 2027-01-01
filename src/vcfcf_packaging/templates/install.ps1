@@ -3240,6 +3240,9 @@ $script:MatSettling   = "settling"
 $script:MatIncomplete = "incomplete"
 $script:MatStalled    = "stalled"
 $script:MatAbsent     = "absent"
+# Not in the export, and the export held no dashboards at all for the
+# importing owner: the export is broken or empty, nothing could be checked.
+$script:MatUnchecked  = "unchecked"
 
 # Same default, cap and environment override as the factory CLI.
 $script:MatWaitDefaultS = 180
@@ -3325,8 +3328,13 @@ function ConvertFrom-MatJson {
 }
 
 function ConvertFrom-DashboardExportZip {
-    param([byte[]]$ZipBytes)
-    # Dashboard objects from a DASHBOARDS export (one inner zip per owner).
+    param([byte[]]$ZipBytes, $OwnerCounts = $null)
+    # Dashboard objects from a DASHBOARDS export (one inner zip per owner,
+    # named dashboards/<owner id>).  When -OwnerCounts is a hashtable it is
+    # filled with lower-cased owner id -> dashboards read for that owner
+    # (install.py _mat_dashboards_by_owner_from_export_zip): an owner whose
+    # dashboards the exporter failed to write has no key, whatever the
+    # export task's state says.
     # Same structure as install.py _mat_dashboards_from_export_zip: a member
     # that is not a zip, or carries no dashboard/dashboard.json, is skipped;
     # anything else unreadable throws "failed to parse dashboard export zip:
@@ -3398,10 +3406,13 @@ function ConvertFrom-DashboardExportZip {
                 $prop = $dj.PSObject.Properties["dashboards"]
                 if ($null -ne $prop) { $value = $prop.Value }
             }
+            $ownerKey = $name.Substring("dashboards/".Length).Trim().ToLowerInvariant()
+            if ($null -ne $OwnerCounts -and -not $OwnerCounts.ContainsKey($ownerKey)) { $OwnerCounts[$ownerKey] = 0 }
             if ($value -is [System.Array] -or $value -is [System.Collections.IList]) {
                 foreach ($dash in $value) {
                     if (-not (Test-MatMapping $dash)) { throw "$prefix${name}: a dashboards[] element is not an object" }
                     $result.Add($dash)
+                    if ($null -ne $OwnerCounts) { $OwnerCounts[$ownerKey] = [int]$OwnerCounts[$ownerKey] + 1 }
                 }
             } elseif (Test-MatMapping $value) {
                 $members = Get-MatMembers $value
@@ -3473,11 +3484,26 @@ function Test-MatIncomplete {
     return ($ic -is [bool] -and -not $ic)
 }
 
+function Test-MatOwnerExportEmpty {
+    param($OwnerCounts, [string]$OwnerId)
+    # True when the export holds no dashboards at all for $OwnerId (no entry,
+    # or an empty one); with no owner id, when it holds none at all.
+    # install.py _mat_owner_export_empty.
+    $owner = ([string]$OwnerId).Trim().ToLowerInvariant()
+    if ($owner) {
+        return (-not ($OwnerCounts.ContainsKey($owner) -and [int]$OwnerCounts[$owner] -gt 0))
+    }
+    foreach ($k in @($OwnerCounts.Keys)) { if ([int]$OwnerCounts[$k] -gt 0) { return $false } }
+    return $true
+}
+
 function Get-MatClassification {
-    param($Exported, $Wanted, $InstalledKinds)
+    param($Exported, $Wanted, $InstalledKinds, [bool]$OwnerExportEmpty = $false, [string]$OwnerUserId = "")
     # One status hashtable per (id -> name) in $Wanted, an ordered dictionary
     # with an ordinal comparer.  $InstalledKinds $null means the adapter kinds
-    # could not be read: never stalled on a guess.
+    # could not be read: never stalled on a guess.  A dashboard missing from
+    # an export that held nothing at all for the importing owner is
+    # unchecked, not absent.
     $byId = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
     foreach ($d in @($Exported)) {
         if ($null -eq $d) { continue }
@@ -3497,11 +3523,14 @@ function Get-MatClassification {
         $st = @{
             Id = $did; Name = [string]$Wanted[$key]; State = $script:MatComplete
             Pending = [string[]]@(); Missing = [string[]]@(); Resources = [string[]]@()
-            After = 0; KindsKnown = $true
+            After = 0; KindsKnown = $true; Owner = ""
         }
         $d = $null
         if ($byId.ContainsKey($did)) { $d = $byId[$did] }
-        if ($null -eq $d) {
+        if ($null -eq $d -and $OwnerExportEmpty) {
+            $st.State = $script:MatUnchecked
+            $st.Owner = [string]$OwnerUserId
+        } elseif ($null -eq $d) {
             $st.State = $script:MatAbsent
         } elseif (Test-MatIncomplete $d) {
             $st.Pending = Get-MatPendingKinds $d
@@ -3534,9 +3563,21 @@ function Get-MatQuoted {
     return ((@($Names) | ForEach-Object { "'$_'" }) -join ", ")
 }
 
+# Same text as vcfcf_core.dashboards.materialization.EXPORT_BROKEN_CAUSE.
+$script:MatExportBrokenCause = ("A broken export drops every dashboard of one owner, stock ones " +
+    "included, while the export task still reports FINISHED with no error " +
+    "and configuration.json still counts them. Probable cause: a built " +
+    "dashboard of that owner has a widget config the exporter cannot read, " +
+    "a 'resource' array whose elements carry resourceId/resourceName " +
+    "instead of id/name (view-bridge log: 'failed to export Dashboards for " +
+    "user <id>. Error: JSONObject[`"id`"] not found'). Deleting the " +
+    "offending dashboard makes the next export whole again.")
+
 function Get-MatDescription {
     param($Status)
-    # Same sentences as vcfcf_core.dashboards.materialization.describe_status.
+    # Same sentences as vcfcf_core.dashboards.materialization.describe_status,
+    # state for state, the unchecked (export returned nothing for the owner)
+    # one included.
     $resources = ""
     if (@($Status.Resources).Count -gt 0) {
         $resources = " It also binds the resources $(Get-MatQuoted $Status.Resources)."
@@ -3572,6 +3613,16 @@ function Get-MatDescription {
             "incomplete for 19 days with every adapter installed. If it is " +
             "still incomplete later, check that the named resources exist " +
             "on this instance.")
+    }
+    if ($Status.State -eq $script:MatUnchecked) {
+        $owner = ""
+        if ($Status.Owner) { $owner = " for owner $($Status.Owner)" }
+        return ("dashboard '$($Status.Name)' ($($Status.Id)) could not be checked: " +
+            "the DASHBOARDS export returned no dashboards at all$owner. " +
+            "That is not evidence this dashboard is absent. Either the " +
+            "owner's dashboard export is broken or the owner owns no " +
+            "dashboards. $($script:MatExportBrokenCause) Look for the dashboard in " +
+            "the UI to tell the two apart.")
     }
     if ($Status.State -eq $script:MatAbsent) {
         return ("dashboard '$($Status.Name)' ($($Status.Id)) was in the import but is " +
@@ -3706,12 +3757,13 @@ function Get-AdapterKindKeys {
 }
 
 function Read-MatState {
-    param($Wanted, $Ids, $KindsCache)
+    param($Wanted, $Ids, $KindsCache, [string]$OwnerId = "")
     # One export read, classified.  The adapter kinds are read at most once
     # per check, and only when a dashboard this run imported is incomplete;
     # a failed read is cached as $null ("unknown"), never as "none".
+    $ownerCounts = @{}
     try {
-        $exported = ConvertFrom-DashboardExportZip -ZipBytes (Export-DashboardsZip)
+        $exported = ConvertFrom-DashboardExportZip -ZipBytes (Export-DashboardsZip) -OwnerCounts $ownerCounts
     } catch {
         throw $_.Exception.Message
     }
@@ -3733,12 +3785,16 @@ function Read-MatState {
     }
     $kinds = $null
     if ($KindsCache.ContainsKey("Kinds")) { $kinds = $KindsCache["Kinds"] }
-    return ,(Get-MatClassification -Exported $exported -Wanted $Wanted -InstalledKinds $kinds)
+    return ,(Get-MatClassification -Exported $exported -Wanted $Wanted -InstalledKinds $kinds `
+        -OwnerExportEmpty (Test-MatOwnerExportEmpty -OwnerCounts $ownerCounts -OwnerId $OwnerId) `
+        -OwnerUserId $OwnerId)
 }
 
 function Invoke-MaterializationCheck {
-    param($Dashboards, [int]$WaitSeconds, [scriptblock]$SleepFn = $null)
+    param($Dashboards, [int]$WaitSeconds, [scriptblock]$SleepFn = $null, [string]$OwnerId = "")
     # Final status per imported dashboard: one export, at most one re-check.
+    # -OwnerId is the importing user's id: a dashboard missing from an export
+    # that holds nothing at all for that owner is unchecked, not absent.
     # Throws when the first export fails; a failed re-check or adapter-kind
     # read degrades (first read stands, or "not ruled out").
     $wanted = New-Object System.Collections.Specialized.OrderedDictionary ([System.StringComparer]::Ordinal)
@@ -3747,7 +3803,7 @@ function Invoke-MaterializationCheck {
     foreach ($key in $wanted.Keys) { $null = $ids.Add(([string]$key).ToLowerInvariant()) }
     $kindsCache = @{}
 
-    $statuses = Read-MatState -Wanted $wanted -Ids $ids -KindsCache $kindsCache
+    $statuses = Read-MatState -Wanted $wanted -Ids $ids -KindsCache $kindsCache -OwnerId $OwnerId
     $settling = @($statuses | Where-Object { $_.State -eq $script:MatSettling })
     if ($settling.Count -eq 0 -or $WaitSeconds -le 0) {
         return ,(Complete-MatStatuses -Statuses $statuses -After 0)
@@ -3756,7 +3812,7 @@ function Invoke-MaterializationCheck {
         "re-checking once in $WaitSeconds s")
     if ($null -ne $SleepFn) { $null = & $SleepFn $WaitSeconds } else { Start-Sleep -Seconds $WaitSeconds }
     try {
-        $statuses = Read-MatState -Wanted $wanted -Ids $ids -KindsCache $kindsCache
+        $statuses = Read-MatState -Wanted $wanted -Ids $ids -KindsCache $kindsCache -OwnerId $OwnerId
     } catch {
         # The re-check is best effort: the first read stands.
         return ,(Complete-MatStatuses -Statuses $statuses -After 0)
@@ -3765,11 +3821,14 @@ function Invoke-MaterializationCheck {
 }
 
 function Invoke-MaterializationReport {
-    param($Dashboards, [switch]$Skip, $RequestedWait = $null, [scriptblock]$SleepFn = $null)
+    param($Dashboards, [switch]$Skip, $RequestedWait = $null, [scriptblock]$SleepFn = $null,
+          [string]$OwnerId = "")
     # Run the check and print its lines.  Returns @{ Warnings; Notes }.
     # Warnings (STALLED: waiting on an adapter that is not installed) fail the
     # install (exit 2).  Notes (INCOMPLETE, ABSENT, UNCHECKED) do not, but
-    # they print in the end-of-run attention list.
+    # they print in the end-of-run attention list.  UNCHECKED is the check
+    # itself failing, or (one line per dashboard) the export holding nothing
+    # at all for -OwnerId.
     $result = @{
         Warnings = [System.Collections.Generic.List[string]]::new()
         Notes    = [System.Collections.Generic.List[string]]::new()
@@ -3784,7 +3843,7 @@ function Invoke-MaterializationReport {
     if ($count -eq 0) { return $result }
     try {
         $statuses = Invoke-MaterializationCheck -Dashboards $Dashboards `
-            -WaitSeconds (Get-MaterializationWait $RequestedWait) -SleepFn $SleepFn
+            -WaitSeconds (Get-MaterializationWait $RequestedWait) -SleepFn $SleepFn -OwnerId $OwnerId
     } catch {
         $line = ("MATERIALIZATION UNCHECKED: could not check whether the " +
             "imported dashboards finished building: $($_.Exception.Message)")
@@ -5880,7 +5939,7 @@ function Invoke-Install {
     # Post-import materialization check (#255, parity with install.py #244).
     # STALLED lines join the warnings (exit 2); the rest are attention notes.
     $mat = Invoke-MaterializationReport -Dashboards $globalCtx.ImportedDashboards `
-        -Skip:$SkipMaterializationCheck -RequestedWait $MaterializationWait
+        -Skip:$SkipMaterializationCheck -RequestedWait $MaterializationWait -OwnerId ([string]$ownerId)
     foreach ($w in $mat.Warnings) { $allWarnings.Add($w) }
     $matNotes = $mat.Notes.ToArray()
     $unconfirmed = $globalCtx.Unconfirmed.Count -gt 0

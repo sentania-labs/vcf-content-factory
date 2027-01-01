@@ -140,6 +140,67 @@ def test_install_template_classifier_matches_core(install_mod, exported, kinds, 
         assert mat.describe_status(c) == install_mod._mat_describe(m)
 
 
+OWNER_ID = "29c1613f-3bbe-4aa0-8236-2c74db22c661"  # the owner _export_zip writes
+OTHER_OWNER = "0a0a0a0a-0000-4000-8000-00000000000b"
+
+
+@pytest.mark.parametrize("exported,kinds,after", PARITY_CASES)
+@pytest.mark.parametrize("owner", [OWNER_ID, ""])
+def test_install_template_owner_empty_classifier_matches_core(install_mod, exported, kinds, after, owner):
+    """The export held nothing for the importing owner: every dashboard
+    missing from it is UNCHECKED, in the same words as the core."""
+    core = mat.finalize_statuses(mat.classify_dashboards(
+        exported, WANTED, kinds, owner_export_empty=True, owner_user_id=owner), after)
+    mine = install_mod._mat_finalize(install_mod._mat_classify(
+        exported, WANTED, kinds, owner_export_empty=True, owner_user_id=owner), after)
+    for c, m in zip(core, mine):
+        assert (c.id, c.name, c.state) == (m["id"], m["name"], m["state"])
+        assert mat.describe_status(c) == install_mod._mat_describe(m)
+    assert mat.UNCHECKED == install_mod._MAT_UNCHECKED
+    assert mat.EXPORT_BROKEN_CAUSE == install_mod._MAT_EXPORT_BROKEN_CAUSE
+
+
+def test_install_template_by_owner_reader_matches_core(install_mod):
+    from vcfcf_core.extractor import dashboards_by_owner_from_export_zip
+
+    blob = _export_zip(DONE, MSSQL)
+    core = {k: [d["id"] for d in v] for k, v in dashboards_by_owner_from_export_zip(blob).items()}
+    mine = {k: [d["id"] for d in v]
+            for k, v in install_mod._mat_dashboards_by_owner_from_export_zip(blob).items()}
+    assert core == mine == {OWNER_ID: [ID_DONE, ID_MSSQL]}
+
+
+def test_install_template_broken_export_is_unchecked_not_absent(install_mod, capsys):
+    """The export has dashboards, but none for the importing owner (the
+    exporter dropped that owner): no dashboard is called absent."""
+    client = _ExportClient([_export_zip(DONE)])
+    warnings, notes = install_mod._report_materialization(
+        client, [(ID_MSSQL, "MSSQL"), (ID_GONE, "Gone")], _args(), owner_id=OTHER_OWNER)
+    assert warnings == [] and len(notes) == 2
+    for note in notes:
+        assert note.startswith("MATERIALIZATION UNCHECKED: dashboard '")
+        assert f"returned no dashboards at all for owner {OTHER_OWNER}" in note
+        assert "not evidence this dashboard is absent" in note
+        assert "was in the import but is not on the instance" not in note
+    out = capsys.readouterr().out
+    assert "MATERIALIZATION ABSENT" not in out and "MATERIALIZATION OK" not in out
+
+
+def test_install_template_absent_stays_absent_when_the_owner_has_dashboards(install_mod):
+    client = _ExportClient([_export_zip(DONE)])
+    warnings, notes = install_mod._report_materialization(
+        client, [(ID_DONE, "Done"), (ID_GONE, "Gone")], _args(), owner_id=OWNER_ID.upper())
+    assert warnings == [] and len(notes) == 1
+    assert notes[0].startswith("MATERIALIZATION ABSENT: dashboard 'Gone'")
+
+
+def test_install_template_without_an_owner_an_empty_export_is_the_signal(install_mod):
+    client = _ExportClient([_export_zip()])
+    _w, notes = install_mod._report_materialization(client, [(ID_GONE, "Gone")], _args())
+    assert notes[0].startswith("MATERIALIZATION UNCHECKED: dashboard 'Gone'")
+    assert "returned no dashboards at all. That" in notes[0]
+
+
 def test_install_template_export_reader_matches_core(install_mod):
     blob = _export_zip(DONE, MSSQL, LICENSE)
     core = [d["id"] for d in dashboards_from_export_zip(blob)]

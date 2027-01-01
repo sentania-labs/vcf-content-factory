@@ -40,8 +40,14 @@ INCOMPLETE = "incomplete"
 #: Phase 2 pending on at least one adapter kind the target does not have:
 #: it will never complete until that adapter is installed.
 STALLED = "stalled"
-#: The dashboard was in the import but is not in the export at all.
+#: The dashboard was in the import but is not in the export, which does hold
+#: other dashboards of the importing owner.
 ABSENT = "absent"
+#: The dashboard is not in the export and the export held no dashboards at
+#: all for the importing owner (or none at all when the owner is not known).
+#: The absence then says the export is broken, or the owner owns nothing,
+#: not that this dashboard is missing: nothing could be checked.
+UNCHECKED = "unchecked"
 
 
 @dataclass
@@ -58,6 +64,9 @@ class MaterializationStatus:
     #: False when the target's adapter kinds could not be read, so "every
     #: pending adapter kind is installed" is unknown rather than true.
     adapter_kinds_known: bool = True
+    #: UNCHECKED only: the owner whose export entry was looked for ("" when
+    #: not known).
+    owner_user_id: str = ""
 
 
 def pending_resource_names(dashboard: Mapping) -> List[str]:
@@ -112,6 +121,8 @@ def classify_dashboards(
     exported: Iterable[Mapping],
     wanted: Mapping[str, str],
     installed_adapter_kinds: Optional[Iterable[str]],
+    owner_export_empty: bool = False,
+    owner_user_id: str = "",
 ) -> List[MaterializationStatus]:
     """One status per dashboard in ``wanted`` (``{id: display name}``).
 
@@ -119,6 +130,10 @@ def classify_dashboards(
     ``installed_adapter_kinds`` is the target's adapter-kind keys, or None
     when they could not be read; then an incomplete dashboard is reported as
     settling with its pending kinds, never as stalled on a guess.
+    ``owner_export_empty`` says the export held no dashboards at all for the
+    importing owner ``owner_user_id``; a dashboard missing from such an
+    export is UNCHECKED, not ABSENT, so the report tells a broken export
+    from a missing dashboard.
     Ids compare case-insensitively.
     """
     by_id = {}
@@ -135,7 +150,11 @@ def classify_dashboards(
         did = str(raw_id).strip().lower()
         d = by_id.get(did)
         if d is None:
-            out.append(MaterializationStatus(id=did, name=name, state=ABSENT))
+            out.append(MaterializationStatus(
+                id=did, name=name,
+                state=UNCHECKED if owner_export_empty else ABSENT,
+                owner_user_id=str(owner_user_id or "") if owner_export_empty else "",
+            ))
             continue
         if not is_incomplete(d):
             out.append(MaterializationStatus(id=did, name=name, state=COMPLETE))
@@ -169,6 +188,21 @@ def finalize_statuses(
             st.state = INCOMPLETE
         out.append(st)
     return out
+
+
+#: What a broken owner export is and its probable (one measured) cause, shared by the
+#: ABSENT message and the export verification. Evidence:
+#: knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
+EXPORT_BROKEN_CAUSE = (
+    "A broken export drops every dashboard of one owner, stock ones "
+    "included, while the export task still reports FINISHED with no error "
+    "and configuration.json still counts them. Probable cause: a built "
+    "dashboard of that owner has a widget config the exporter cannot read, "
+    "a 'resource' array whose elements carry resourceId/resourceName "
+    "instead of id/name (view-bridge log: 'failed to export Dashboards for "
+    "user <id>. Error: JSONObject[\"id\"] not found'). Deleting the "
+    "offending dashboard makes the next export whole again."
+)
 
 
 def _quoted(names: Iterable[str]) -> str:
@@ -213,6 +247,16 @@ def describe_status(status: MaterializationStatus) -> str:
             f"still incomplete later, check that the named resources exist "
             f"on this instance."
         )
+    if status.state == UNCHECKED:
+        owner = f" for owner {status.owner_user_id}" if status.owner_user_id else ""
+        return (
+            f"dashboard '{status.name}' ({status.id}) could not be checked: "
+            f"the DASHBOARDS export returned no dashboards at all{owner}. "
+            f"That is not evidence this dashboard is absent. Either the "
+            f"owner's dashboard export is broken or the owner owns no "
+            f"dashboards. {EXPORT_BROKEN_CAUSE} Look for the dashboard in "
+            f"the UI to tell the two apart."
+        )
     if status.state == ABSENT:
         return (
             f"dashboard '{status.name}' ({status.id}) was in the import but is "
@@ -221,3 +265,143 @@ def describe_status(status: MaterializationStatus) -> str:
             f"lacks); check the instance."
         )
     return ""
+
+
+# --------------------------------------------------------------------------
+# Export verification: does the owner's DASHBOARDS export still hold every
+# synced dashboard once they are built?
+# --------------------------------------------------------------------------
+
+#: Every synced dashboard is in the owner's export entry and built.
+EXPORT_OK = "ok"
+#: The export holds no ``dashboards/<owner>`` entry (or an empty one): the
+#: owner's export is broken.
+EXPORT_OWNER_MISSING = "owner_missing"
+#: The owner's entry is there but lacks some synced dashboards.
+EXPORT_IDS_MISSING = "ids_missing"
+#: Every synced dashboard is in the export but some are still building, so
+#: nothing can be concluded yet (the export works until a dashboard is built).
+EXPORT_BUILDING = "building"
+
+
+@dataclass
+class ExportVerifyResult:
+    state: str
+    owner_user_id: str
+    #: Number of synced dashboards looked for.
+    wanted: int = 0
+    #: Dashboards in the owner's export entry, whatever their ids.
+    owner_total: int = 0
+    #: ``(id, name)`` of synced dashboards not in the owner's entry.
+    missing: List[tuple] = field(default_factory=list)
+    #: ``(id, name)`` of synced dashboards in the entry but still building.
+    building: List[tuple] = field(default_factory=list)
+    #: Seconds waited for the dashboards to build before this verdict.
+    waited_s: int = 0
+    #: True when an earlier read in the same run held the owner's entry: the
+    #: export broke while this run's dashboards were finishing their build.
+    owner_seen_earlier: bool = False
+    #: Set when the reads after the one this verdict came from failed: the
+    #: last error, so the verdict is known to be older than the wait.
+    read_error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.state == EXPORT_OK
+
+
+def judge_dashboard_export(
+    by_owner: Mapping[str, Iterable[Mapping]],
+    owner_user_id: str,
+    wanted: Mapping[str, str],
+) -> ExportVerifyResult:
+    """Judge one DASHBOARDS export by what the zip holds, nothing else.
+
+    ``by_owner`` is ``dashboards_by_owner_from_export_zip(zip)``; ``wanted``
+    is ``{dashboard id: name}`` for the dashboards just synced under
+    ``owner_user_id``. The export task's state and the zip's
+    ``configuration.json`` counts are deliberately not inputs: both report
+    success when the exporter dropped an owner.
+    Ids and the owner compare case-insensitively.
+    """
+    owner = str(owner_user_id or "").strip().lower()
+    owned: list = []
+    for key, dashboards in by_owner.items():
+        if str(key).strip().lower() == owner:
+            owned.extend(dashboards)
+    result = ExportVerifyResult(
+        state=EXPORT_OK, owner_user_id=str(owner_user_id or ""),
+        wanted=len(wanted), owner_total=len(owned),
+    )
+    if not owned:
+        result.state = EXPORT_OWNER_MISSING
+        result.missing = [(str(i).strip().lower(), n) for i, n in wanted.items()]
+        return result
+    by_id = {str(d.get("id") or "").strip().lower(): d for d in owned}
+    for raw_id, name in wanted.items():
+        did = str(raw_id).strip().lower()
+        d = by_id.get(did)
+        if d is None:
+            result.missing.append((did, name))
+        elif is_incomplete(d):
+            result.building.append((did, name))
+    if result.missing:
+        result.state = EXPORT_IDS_MISSING
+    elif result.building:
+        result.state = EXPORT_BUILDING
+    return result
+
+
+def describe_export_verify(result: ExportVerifyResult) -> str:
+    """One operator-facing paragraph for an export verification verdict."""
+    where = f"dashboards/{result.owner_user_id}"
+    waited = f" after waiting {result.waited_s} s for the build" if result.waited_s else ""
+    stale = (
+        f" The export could not be read after that, so this is the last "
+        f"reading, not the current one: {result.read_error}"
+        if result.read_error else ""
+    )
+    if result.state == EXPORT_OK:
+        return (
+            f"the DASHBOARDS export holds all {result.wanted} synced "
+            f"dashboard(s), built, under {where} "
+            f"({result.owner_total} dashboard(s) in that entry){waited}"
+        )
+    names = _quoted(n for _i, n in result.missing)
+    if result.state == EXPORT_OWNER_MISSING:
+        when = (
+            " The entry was there earlier in this run, while these "
+            "dashboards were still building, so one of them broke the export "
+            "when it finished building."
+            if result.owner_seen_earlier else
+            " The entry was missing at every read of this run, from the "
+            "first one on, so the export was already broken before this "
+            "sync's dashboards were built: a dashboard of this owner "
+            "installed earlier may be the cause, as well as one of this "
+            "sync's (a re-sync over an installed broken version included)."
+        )
+        return (
+            f"the DASHBOARDS export holds no {where} entry{waited}: the "
+            f"export of every dashboard this owner has is broken. Backups, "
+            f"/extract, content migration and the factory's own post-import "
+            f"checks see none of them. {EXPORT_BROKEN_CAUSE}{when} Synced: "
+            f"{names}.{stale}"
+        )
+    if result.state == EXPORT_IDS_MISSING:
+        ids = ", ".join(f"'{n}' ({i})" for i, n in result.missing)
+        return (
+            f"the DASHBOARDS export holds {where} with {result.owner_total} "
+            f"dashboard(s){waited}, but not {len(result.missing)} of the "
+            f"{result.wanted} synced: {ids}. Probable cause: the importer "
+            f"dropped the dashboard without a word (for example a widget "
+            f"type this Ops build lacks), or it was deleted or is owned by "
+            f"another account. The owner's export itself works.{stale}"
+        )
+    names = _quoted(n for _i, n in result.building)
+    return (
+        f"{len(result.building)} of {result.wanted} synced dashboard(s) "
+        f"had not finished building{waited}: {names}. The export works "
+        f"until a dashboard is built, so a check now would pass falsely and "
+        f"nothing is concluded. The build is a periodic server job (about "
+        f"every ten minutes); verify again later or raise the timeout.{stale}"
+    )

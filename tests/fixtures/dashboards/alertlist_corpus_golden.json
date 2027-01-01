@@ -102,7 +102,7 @@
       },
       "depth": 5,
       "filterMode": "tagPicker",
-      "mode": "all",
+      "mode": "resource",
       "refreshContent": {
         "refreshContent": false
       },
@@ -115,12 +115,12 @@
       },
       "resource": [
         {
-          "resourceId": "resource:id:0_::_",
-          "resourceName": "vSphere World"
+          "id": "resource:id:0_::_",
+          "name": "vSphere World"
         }
       ],
       "selfProvider": {
-        "selfProvider": false
+        "selfProvider": true
       },
       "state": [],
       "status": [],

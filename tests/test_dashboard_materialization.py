@@ -315,7 +315,7 @@ def _final(states):
 
 
 def test_cli_lines_per_outcome(monkeypatch, capsys):
-    def _fake(c, d, recheck_wait_s=None, on_wait=None):
+    def _fake(c, d, recheck_wait_s=None, on_wait=None, **_k):
         on_wait(1, 180)
         return _final([mat.COMPLETE, mat.STALLED, mat.INCOMPLETE])
 

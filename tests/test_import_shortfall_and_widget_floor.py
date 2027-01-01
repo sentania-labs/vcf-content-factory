@@ -273,7 +273,8 @@ class TestHandlersShortfall:
         from vcfcf_core.dashboards.materialization import ABSENT, MaterializationStatus
         _dashboards_dir(tmp_path)
         self._stub(monkeypatch, LOST_BATCH)
-        monkeypatch.setattr(dash_handler, "_materialization_by_id", lambda s, ds: {
+        seen = []
+        monkeypatch.setattr(dash_handler, "_materialization_by_id", lambda s, ds, **k: seen.append(k) or {
             d.id: MaterializationStatus(id=d.id, name=d.name, state=ABSENT) for d in ds})
         paths = sorted(str(p) for p in (tmp_path / "content" / "dashboards").glob("*.yaml"))
         result = dash_handler.DashboardsHandler().sync(paths, _VersionSession("VCF Operations 9.1.1.0"))
@@ -282,6 +283,9 @@ class TestHandlersShortfall:
             assert item.message.startswith("IMPORT SHORTFALL: DASHBOARDS: the import accounted for 0 of 2")
             assert "On the instance: MATERIALIZATION ABSENT." in item.message
         assert result.has_failures
+        # The importing user (get_current_user's id) is the owner the check
+        # looks for in the export; without it a broken export reads as ABSENT.
+        assert seen == [{"owner_user_id": "u1"}]
 
     def test_a_failed_task_never_gets_the_shortfall_text(self, monkeypatch, tmp_path):
         _dashboards_dir(tmp_path)
@@ -668,7 +672,9 @@ class TestInstallPyEntryPoints:
         monkeypatch.setattr(install_mod, "Client", _StubInstallClient)
         monkeypatch.setattr(install_mod, "_install_one_bundle",
                             one_bundle or (lambda *a: pytest.fail("nothing may be imported")))
-        monkeypatch.setattr(install_mod, "_report_materialization", lambda *a: ([], []))
+        self.mat_kwargs = []
+        monkeypatch.setattr(install_mod, "_report_materialization",
+                            lambda *a, **k: self.mat_kwargs.append(k) or ([], []))
         bundles = [{"dir": bundle_dir, "name": "b",
                     "manifest": {"content": {"dashboards": {"file": "content/dashboard.json"}}}}]
         return install_mod._run_install(argparse.Namespace(skip_enable=True, force=False),
@@ -688,6 +694,9 @@ class TestInstallPyEntryPoints:
                           one_bundle=lambda *a: ran.append(1) or (0, [], []))
         assert ran == [1]
         assert "WARN  this instance is VCF Operations 9.1.0, which is unverified" in capsys.readouterr().out
+        # The importing user's id is the owner the materialization check looks
+        # for in the export (a broken export must not read as ABSENT).
+        assert self.mat_kwargs == [{"owner_id": "u1"}]
 
     def test_a_lost_batch_ends_on_not_imported(self, install_mod, monkeypatch, tmp_path, capsys):
         """W4: no "expected, refresh after ~5 minutes" over a lost batch."""

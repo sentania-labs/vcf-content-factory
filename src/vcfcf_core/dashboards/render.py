@@ -23,7 +23,7 @@ from typing import Callable, Iterable, Mapping, Optional
 from xml.sax.saxutils import escape
 
 from .loader import (
-    Dashboard, Interaction, MetricSpec, ViewDef, ViewColumn, ViewTimeWindow, Widget,
+    Dashboard, DashboardValidationError, Interaction, MetricSpec, ViewDef, ViewColumn, ViewTimeWindow, Widget,
     WidgetResourceRef,
     SubjectFilterCondition,
     MetricChartConfig, ScoreboardConfig, TextDisplayConfig,
@@ -46,6 +46,18 @@ class UnresolvedDashboardNavigationError(ValueError):
     The product imports a dangling target without complaint and the jump
     then goes nowhere, so the renderer refuses instead. Pass every
     dashboard a target may resolve to through ``known_dashboards``.
+    """
+
+
+class WidgetResourceShapeError(DashboardValidationError):
+    """A rendered widget ``config.resource`` mixes the array and object forms.
+
+    Product rule (every stock widget on 9.0.2 and 9.1.1): an array element
+    is ``{id, name}``; a single object is ``{resourceId, resourceName}``. An
+    array element keyed ``resourceId`` imports and draws, then makes the
+    exporter throw ``JSONObject["id"] not found`` and drop every dashboard of
+    that owner from the export while the export task reports FINISHED. See
+    knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
     """
 
 
@@ -2295,7 +2307,15 @@ def _pareto_analysis_widget(
     return widget_json
 
 
-def _alert_list_widget(w: Widget) -> dict:
+#: The resource a ``pin_to_world`` AlertList is scoped to, as the
+#: ``entries.resource`` key (adapter kind, resource kind, display name).
+ALERT_LIST_WORLD_PIN = ("VMWARE", "vSphere World", "vSphere World")
+
+
+def _alert_list_widget(
+    w: Widget,
+    resource_index: dict[tuple[str, str, str], int],
+) -> dict:
     """Render an AlertList (alert grid) widget.
 
     Typically interaction-driven, receives a resource selection from another
@@ -2307,15 +2327,25 @@ def _alert_list_widget(w: Widget) -> dict:
     the loader stores it as ``alert_types``.
 
     ``pin_to_world`` mode (cfg.pin_to_world=True):
-        Emits selfProvider:false + resource:[{resourceId:"resource:id:0_::_",
-        resourceName:"vSphere World"}].  Required when the widget has a
-        definition pin (alertDefinitions filter) AND needs to query the full
-        fleet without an interaction-driven resource binding.  The
-        selfProvider:true + resource:[] combination silently issues zero
-        backend queries in this scenario (no heatMap.action call observed in
-        the access log).  Corpus reference: sdwan ProblemAlertsList widgets
-        use the same resource shape; adapted for AlertList per investigation
-        knowledge/context/investigations/2026-05-29-compliance-dashboard-render-failures.md.
+        Emits the shape the product's own editor saves for "selected
+        objects": ``selfProvider: true``, ``mode: "resource"`` and
+        ``resource: [{"name": "vSphere World", "id": "resource:id:N_::_"}]``,
+        where N is the vSphere World slot in ``resource_index`` (the bundle
+        renderer registers it, so ``entries.resource`` carries the row).
+        The list then shows only alerts on objects under vSphere World, to
+        ``depth``. ``config.resource`` is read by the widget only in mode
+        "resource", so the pin overrides the authored ``mode`` and
+        ``self_provider``. Confirmed against a widget authored in the 9.1.1
+        editor (same three keys, same element; it exported cleanly once
+        built). ``depth``, criticality and status stay as authored: the
+        editor's own default depth of 1 reaches only the World's direct
+        children.
+
+        The array form takes ``id`` / ``name``. ``resourceId`` /
+        ``resourceName`` are the single-object form's keys (View,
+        ProblemAlertsList); inside an array they break the dashboard export
+        for the whole owner. See
+        knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
 
     ``relationshipMode`` is an int array (parents=1, children=-1, self=0);
     default ``[-1, 0]``. ``depth`` is 1 to 10 (the loader enforces it; the
@@ -2328,13 +2358,17 @@ def _alert_list_widget(w: Widget) -> dict:
     assert cfg is not None
 
     if cfg.pin_to_world:
-        # World-pinned mode: selfProvider:false, resource bound to vSphere World.
-        # This triggers real backend queries; selfProvider:true + resource:[] does not.
-        self_provider_obj = {"selfProvider": False}
-        resource_obj: list = [{"resourceId": "resource:id:0_::_", "resourceName": "vSphere World"}]
+        res_idx = resource_index[ALERT_LIST_WORLD_PIN]
+        self_provider_obj = {"selfProvider": True}
+        # name then id: the element as the 9.1.1 editor saves it.
+        resource_obj: list = [
+            {"name": ALERT_LIST_WORLD_PIN[2], "id": f"resource:id:{res_idx}_::_"}
+        ]
+        mode = "resource"
     else:
         self_provider_obj = {"selfProvider": w.self_provider}
         resource_obj = []
+        mode = cfg.mode
 
     return {
         "collapsed": False,
@@ -2349,7 +2383,7 @@ def _alert_list_widget(w: Widget) -> dict:
             "relationshipMode": {"relationshipMode": list(cfg.relationship_mode)},
             "selfProvider": self_provider_obj,
             "title": w.title,
-            "mode": cfg.mode,
+            "mode": mode,
             "filterMode": "tagPicker",
             "tagFilter": None,
             "depth": cfg.depth,
@@ -2893,7 +2927,7 @@ def _build_dashboard_obj(
         elif w.type == "ParetoAnalysis":
             widgets_json.append(_pareto_analysis_widget(w, kind_index))
         elif w.type == "AlertList":
-            widgets_json.append(_alert_list_widget(w))
+            widgets_json.append(_alert_list_widget(w, resource_index))
         elif w.type == "ProblemAlertsList":
             widgets_json.append(_problem_alerts_list_widget(w, resource_index))
         elif w.type == "Heatmap":
@@ -3000,6 +3034,68 @@ def _build_dashboard_obj(
     if "widget_interactions" in dashboard.omit:
         obj.pop("widgetInteractions")
     return obj
+
+
+def widget_resource_shape_problems(dashboards_json: Iterable[Mapping]) -> "list[str]":
+    """Widget ``config.resource`` values that mix the array and object forms.
+
+    ``dashboards_json`` is rendered (or exported) dashboard dicts. Returns one
+    sentence per offending widget, empty when all are well formed. The rule,
+    without exception across the stock dashboards of 9.0.2 and 9.1.1:
+
+    - an array element is ``{id, name}``: it must be an object whose
+      ``id`` is a non-empty string (the exporter reads it as a value;
+      inferred from its ``JSONObject["id"] not found``, not measured for
+      null or "") and must carry neither ``resourceId`` nor
+      ``resourceName``;
+    - a single object is ``{resourceId, resourceName}`` (stock View pins add
+      an ``id`` beside ``resourceId``; a stock TopologyGraph carries
+      ``resourceName`` alone): it must not carry ``id`` or ``name`` without
+      ``resourceId``.
+
+    ``null``, ``[]`` and a missing key are fine. Evidence:
+    knowledge/context/investigations/2027-01-01-alertlist-breaks-dashboard-export.md.
+    """
+    problems: list[str] = []
+    for d in dashboards_json:
+        for w in d.get("widgets") or []:
+            cfg = w.get("config")
+            if not isinstance(cfg, Mapping) or "resource" not in cfg:
+                continue
+            res = cfg["resource"]
+            where = (
+                f"dashboard {d.get('name')!r} widget {w.get('title')!r} "
+                f"({w.get('type')})"
+            )
+            if isinstance(res, list):
+                for i, el in enumerate(res):
+                    if not isinstance(el, Mapping):
+                        problems.append(
+                            f"{where}: resource[{i}] is {el!r}, not an {{id, name}} object"
+                        )
+                        continue
+                    wrong = [k for k in ("resourceId", "resourceName") if k in el]
+                    if wrong:
+                        problems.append(
+                            f"{where}: resource[{i}] carries {', '.join(wrong)} "
+                            f"(the single-object form's keys; an array element "
+                            f"takes id and name)"
+                        )
+                    elif not isinstance(el.get("id"), str) or not el["id"]:
+                        problems.append(
+                            f"{where}: resource[{i}] has no id (a non-empty "
+                            f"string is required; got {el.get('id')!r})"
+                        )
+            elif isinstance(res, Mapping):
+                wrong = [k for k in ("id", "name") if k in res]
+                if wrong and "resourceId" not in res:
+                    problems.append(
+                        f"{where}: resource is a single object carrying "
+                        f"{', '.join(wrong)} without resourceId (the array "
+                        f"form's keys; a single object takes resourceId and "
+                        f"resourceName)"
+                    )
+    return problems
 
 
 def render_dashboards_bundle_json(
@@ -3115,10 +3211,11 @@ def render_dashboards_bundle_json(
                     if key not in kind_index:
                         kind_index[key] = len(kind_index)
     # Build resource index for self-provider pinned View, ProblemAlertsList,
-    # AlertVolume, and HealthChart widgets.  Those are the widget types that reference
+    # AlertVolume, and HealthChart widgets, pinned Scoreboards and
+    # ``pin_to_world`` AlertLists.  Those are the widgets that reference
     # entries.resource[] in their widget configs; other self-provider types
-    # (Scoreboard, MetricChart, Heatmap, AlertList) use "resource": [] and
-    # don't need an entry here.
+    # (MetricChart, Heatmap, an unpinned Scoreboard or AlertList) use
+    # "resource": [] and don't need an entry here.
     #
     # IMPORTANT: the key is the CONTAINER resource, not the raw pin target.
     # When the YAML pins a View to a leaf kind (e.g. VMWARE/HostSystem), the
@@ -3166,6 +3263,15 @@ def render_dashboards_bundle_json(
             if container is not None:
                 if container not in resource_index:
                     resource_index[container] = len(resource_index)
+    # A pin_to_world AlertList binds vSphere World through the same table.
+    # Registered in a second pass so every other widget keeps the slot it
+    # had before AlertList pins were registered here (the AlertList used to
+    # write slot 0 literally and register nothing).
+    if ALERT_LIST_WORLD_PIN not in resource_index and any(
+        w.type == "AlertList" and w.alert_list_config and w.alert_list_config.pin_to_world
+        for d in dashboards for w in d.widgets
+    ):
+        resource_index[ALERT_LIST_WORLD_PIN] = len(resource_index)
 
     entries_resource_kind = [
         {
@@ -3216,10 +3322,19 @@ def render_dashboards_bundle_json(
             obj["adapterName"] = owning_adapter_kind
         return obj
 
+    dashboards_json = [_build_dashboard_with_adapter(d) for d in dashboards]
+    problems = widget_resource_shape_problems(dashboards_json)
+    if problems:
+        raise WidgetResourceShapeError(
+            "rendered widget config.resource breaks the product's shape rule "
+            "(an array element is {id, name}; a single object is {resourceId, "
+            "resourceName}). Importing it would break the dashboard export "
+            "for the whole owner: " + "; ".join(problems)
+        )
     return json.dumps(
         {
             "uuid": _envelope_uuid,
             "entries": entries,
-            "dashboards": [_build_dashboard_with_adapter(d) for d in dashboards],
+            "dashboards": dashboards_json,
         }
     )
